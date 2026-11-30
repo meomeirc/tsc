@@ -1,5 +1,9 @@
 hi hello for bugs and feedbacks ping me (@phigos)
 
+# 0.0.67
+
+- updated the updater
+
 # 0.0.66
 
 - i forgot to push the skin lmao
