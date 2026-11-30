@@ -27,5 +27,8 @@ release-assets/
 !/Skins/*.cs
 !/Skins/Default/
 !/Skins/Default/**
+!/Skins/Neo-Classic/
+!/Skins/Neo-Classic/**
 
 /Skins/Default/skinSettings.json
+/Skins/Neo-Classic/skinSettings.json
