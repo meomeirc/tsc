@@ -1,5 +1,12 @@
 hi hello for bugs and feedbacks ping me (@phigos)
 
+# 0.0.65
+
+- added Neo-Classic skin
+- expanded skin api (not fully documented but ig the demo skins are enough to get the idea)
+- fixed font sizing
+- a lot of other fixes i forgot
+
 # 0.0.64
 
 - added note style setting example
