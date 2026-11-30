@@ -267,9 +267,11 @@ internal static class TscTemporaryStorage
             UserDataPaths.CrashLogPath + ".trim.tmp",
             UserDataPaths.GetPath("Logs", "song_select_debug.log.trim.tmp"),
             UserDataPaths.GetPath("Logs", "superFlick_debug.log.trim.tmp"),
+            UserDataPaths.GetPath("Logs", "skin_debug.log.trim.tmp"),
             Path.Combine(UserDataPaths.RootDirectory, "Logs", "tsc_crash.log.trim.tmp"),
             Path.Combine(UserDataPaths.RootDirectory, "Logs", "song_select_debug.log.trim.tmp"),
             Path.Combine(UserDataPaths.RootDirectory, "Logs", "superFlick_debug.log.trim.tmp"),
+            Path.Combine(UserDataPaths.RootDirectory, "Logs", "skin_debug.log.trim.tmp"),
             Path.Combine(UserDataPaths.RootDirectory, "Logs", "ffmpeg-download.log.trim.tmp")
         };
 

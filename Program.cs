@@ -32,9 +32,11 @@ public static class Program
         EnforceExistingLogSizeLimit(UserDataPaths.CrashLogPath);
         EnforceExistingLogSizeLimit(UserDataPaths.GetPath("Logs", "song_select_debug.log"));
         EnforceExistingLogSizeLimit(UserDataPaths.GetPath("Logs", "superFlick_debug.log"));
+        EnforceExistingLogSizeLimit(UserDataPaths.GetPath("Logs", "skin_debug.log"));
         EnforceExistingLogSizeLimit(Path.Combine(UserDataPaths.RootDirectory, "Logs", "tsc_crash.log"));
         EnforceExistingLogSizeLimit(Path.Combine(UserDataPaths.RootDirectory, "Logs", "song_select_debug.log"));
         EnforceExistingLogSizeLimit(Path.Combine(UserDataPaths.RootDirectory, "Logs", "superFlick_debug.log"));
+        EnforceExistingLogSizeLimit(Path.Combine(UserDataPaths.RootDirectory, "Logs", "skin_debug.log"));
         EnforceExistingLogSizeLimit(Path.Combine(UserDataPaths.RootDirectory, "Logs", "ffmpeg-download.log"));
         LogRuntime("START");
 #if TSC_WINDOWS_DX12
@@ -87,6 +89,8 @@ public static class Program
             var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}";
             Console.Error.WriteLine(line);
             AppendCrashLog(line);
+            if (IsSkinDiagnosticMessage(message))
+                AppendSkinLogLine(line);
         }
         catch
         {
@@ -94,10 +98,44 @@ public static class Program
         }
     }
 
+    /// <summary>
+    /// Writes skin diagnostics to a dedicated bounded file in the installation Logs
+    /// directory. This remains available in Publish builds where the interactive
+    /// skin debug console is intentionally not compiled.
+    /// </summary>
+    internal static void LogSkin(string message)
+    {
+        try
+        {
+            var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}";
+            Console.Error.WriteLine(line);
+            System.Diagnostics.Debug.WriteLine(line);
+            AppendSkinLogLine(line);
+        }
+        catch
+        {
+            // Skin diagnostics must never be able to crash the game.
+        }
+    }
+
+    private static bool IsSkinDiagnosticMessage(string message)
+        => message.Contains("SKIN", StringComparison.OrdinalIgnoreCase) ||
+           message.Contains("[skin]", StringComparison.OrdinalIgnoreCase);
+
+    private static void AppendSkinLogLine(string line)
+        => AppendBoundedLog(UserDataPaths.GetPath("Logs", "skin_debug.log"), line);
+
     internal static void LogFatal(string source, Exception ex)
     {
-        LogFatalText(source, ex.ToString());
+        var details = ex.ToString();
+        if (IsSkinDiagnosticSource(source) || IsSkinDiagnosticMessage(details))
+            LogSkin($"[skin] FATAL source={source}{Environment.NewLine}{details}");
+        LogFatalText(source, details);
     }
+
+    private static bool IsSkinDiagnosticSource(string source)
+        => source.Contains("SKIN", StringComparison.OrdinalIgnoreCase) ||
+           source.Contains("LUA", StringComparison.OrdinalIgnoreCase);
 
     private static void LogFatalText(string source, string details)
     {

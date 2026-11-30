@@ -561,7 +561,7 @@ public static class SkinConfigStore
         var defaultEntryPoint = SkinScriptPathResolver.Preferred(defaultSkinDirectory, "skin.lua");
         if (!File.Exists(defaultEntryPoint))
         {
-            Program.LogRuntime($"DEFAULT_SKIN_ENTRYPOINT_MISSING path={defaultEntryPoint} root={root} cwd={Environment.CurrentDirectory} appBase={AppContext.BaseDirectory}");
+            Program.LogSkin($"DEFAULT_SKIN_ENTRYPOINT_MISSING path={defaultEntryPoint} root={root} cwd={Environment.CurrentDirectory} appBase={AppContext.BaseDirectory}");
         }
 
         var gameConfig = LoadOrCreateGameConfig(UserDataPaths.GameConfigPath);
@@ -576,7 +576,7 @@ public static class SkinConfigStore
             requestedSkin = "Default";
 #endif
         var skinDirectory = Path.Combine(skinsDirectory, requestedSkin);
-        Program.LogRuntime($"SKIN_ROOT root={root} skins={skinsDirectory} selected={requestedSkin} skinDirectory={skinDirectory} defaultEntryPoint={defaultEntryPoint}");
+        Program.LogSkin($"SKIN_ROOT root={root} skins={skinsDirectory} selected={requestedSkin} skinDirectory={skinDirectory} defaultEntryPoint={defaultEntryPoint}");
         if (!Directory.Exists(skinDirectory) && !requestedSkin.Equals("Default", StringComparison.OrdinalIgnoreCase))
         {
             var fallback = defaultSkinDirectory;

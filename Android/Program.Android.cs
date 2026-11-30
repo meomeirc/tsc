@@ -13,10 +13,10 @@ public static class Program
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
         {
             Game1.TryCaptureEditorRecoveryForUnhandledException();
-            var details = args.ExceptionObject is Exception exception
-                ? exception.ToString()
-                : Convert.ToString(args.ExceptionObject) ?? "<unknown>";
-            LogFatalText("UNHANDLED_EXCEPTION", details);
+            if (args.ExceptionObject is Exception exception)
+                LogFatal("UNHANDLED_EXCEPTION", exception);
+            else
+                LogFatalText("UNHANDLED_EXCEPTION", Convert.ToString(args.ExceptionObject) ?? "<unknown>");
         };
 
         TaskScheduler.UnobservedTaskException += (_, args) =>
@@ -33,6 +33,8 @@ public static class Program
             var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}";
             Console.Error.WriteLine(line);
             AppendBoundedLog(UserDataPaths.CrashLogPath, line);
+            if (IsSkinDiagnosticMessage(message))
+                AppendBoundedLog(UserDataPaths.GetPath("Logs", "skin_debug.log"), line);
         }
         catch
         {
@@ -40,11 +42,49 @@ public static class Program
         }
     }
 
+    internal static void LogSkin(string message)
+    {
+        try
+        {
+            var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}";
+            Console.Error.WriteLine(line);
+            AppendBoundedLog(UserDataPaths.GetPath("Logs", "skin_debug.log"), line);
+        }
+        catch
+        {
+            // Skin diagnostics must never prevent the game from opening.
+        }
+    }
+
+    private static bool IsSkinDiagnosticMessage(string message)
+        => message.Contains("SKIN", StringComparison.OrdinalIgnoreCase) ||
+           message.Contains("[skin]", StringComparison.OrdinalIgnoreCase);
+
     internal static void LogFatal(string source, Exception exception)
-        => LogFatalText(source, exception?.ToString() ?? "<null exception>");
+    {
+        var details = exception?.ToString() ?? "<null exception>";
+        if (IsSkinDiagnosticSource(source) || IsSkinDiagnosticMessage(details))
+            LogSkin($"[skin] FATAL source={source}{Environment.NewLine}{details}");
+        LogFatalText(source, details);
+    }
+
+    private static bool IsSkinDiagnosticSource(string source)
+        => source.Contains("SKIN", StringComparison.OrdinalIgnoreCase) ||
+           source.Contains("LUA", StringComparison.OrdinalIgnoreCase);
 
     private static void LogFatalText(string source, string details)
-        => LogRuntime($"FATAL source={source}{Environment.NewLine}{details}");
+    {
+        try
+        {
+            var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] FATAL source={source}{Environment.NewLine}{details}";
+            Console.Error.WriteLine(line);
+            AppendBoundedLog(UserDataPaths.CrashLogPath, line);
+        }
+        catch
+        {
+            // Last-resort logging is best-effort.
+        }
+    }
 
     internal static void AppendBoundedLog(string path, string text)
     {

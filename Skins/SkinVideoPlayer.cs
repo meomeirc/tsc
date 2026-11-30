@@ -129,7 +129,7 @@ internal sealed class SkinVideoPlayer : IDisposable
 
             var player = new SkinVideoPlayer(ffmpeg, sourcePath, texture, firstFrame.FrameRate);
             texture = null; // Ownership transfers to the player.
-            Program.LogRuntime(
+            Program.LogSkin(
                 $"SKIN_VIDEO_STARTED path={sourcePath} size={player.Width}x{player.Height} fps={player.FrameRate.ToString("0.###", CultureInfo.InvariantCulture)} loop=true audio=false");
             return player;
         }
@@ -137,7 +137,7 @@ internal sealed class SkinVideoPlayer : IDisposable
         {
             texture?.Dispose();
             error = ex.Message;
-            Program.LogRuntime($"SKIN_VIDEO_LOAD_FAILED path={sourcePath} error={ex}");
+            Program.LogSkin($"SKIN_VIDEO_LOAD_FAILED path={sourcePath}{Environment.NewLine}{ex}");
             return null;
         }
     }

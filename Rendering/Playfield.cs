@@ -4653,6 +4653,10 @@ public sealed partial class Playfield
                 _projection.SongBaseBpm = _chart.MetadataBpm;
         }
         InitializeEditorDifficultySession();
+        // FPK metadata is merged after LoadChartObject creates the chart runtime view.
+        // Publish again after difficulty-session initialization so song.json/FPK
+        // title, artist, level, and difficulty are never left at the raw ARES values.
+        RefreshGameplaySkinSongMetadata();
         // Keep the parsed package only through chart preparation and sibling
         // difficulty discovery. The editor states retain the decoded chart data;
         // keeping the full compressed FPK buffer for the whole session would only
@@ -6812,6 +6816,10 @@ public sealed partial class Playfield
         // not the user's original save file. Keep the editor dirty until a normal
         // save or an explicit discard clears the recovery checkpoint.
         MarkEditorDirty(auxiliaryChange: true);
+        // Recovery may replace the active difficulty after the initial TSTS load.
+        // Re-publish metadata from the final restored chart, not the first chart
+        // selected from the recovery archive.
+        RefreshGameplaySkinSongMetadata();
         _statusMessage = "Recovered interrupted editor session. Save to write changes to the original source.";
         Program.LogRuntime(
             $"EDITOR_RECOVERY_CONTEXT_APPLIED template={originalTemplate} activeDifficulty={activeCode} " +
@@ -13118,6 +13126,7 @@ public sealed partial class Playfield
             _skinRuntime.SetPanelTracks(_chart, _tempo);
             _pauseSkinRuntime.SetPanelTracks(_chart, _tempo);
             _resultSkinRuntime.SetPanelTracks(_chart, _tempo);
+            RefreshGameplaySkinSongMetadata();
             if (_gameplayResultActive)
                 RefreshResultSongInfo();
         }

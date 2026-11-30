@@ -420,7 +420,7 @@ public sealed class SkinDisplaySettingsView
             }
             catch (Exception ex)
             {
-                Program.LogRuntime($"SKIN_SETTINGS_DEFINITION_LOAD_FAILED path={path} error={ex.Message}");
+                Program.LogSkin($"SKIN_SETTINGS_DEFINITION_LOAD_FAILED path={path}{Environment.NewLine}{ex}");
             }
         }
 
@@ -500,7 +500,7 @@ public sealed class SkinDisplaySettingsView
         }
         catch (Exception ex)
         {
-            Program.LogRuntime($"SKIN_DISPLAY_SETTINGS_LOAD_FAILED path={_path} error={ex.Message}");
+            Program.LogSkin($"SKIN_DISPLAY_SETTINGS_LOAD_FAILED path={_path}{Environment.NewLine}{ex}");
         }
     }
 
@@ -532,7 +532,7 @@ public sealed class SkinDisplaySettingsView
         }
         catch (Exception ex)
         {
-            Program.LogRuntime($"SKIN_DISPLAY_SETTINGS_SAVE_FAILED path={_path} error={ex.Message}");
+            Program.LogSkin($"SKIN_DISPLAY_SETTINGS_SAVE_FAILED path={_path}{Environment.NewLine}{ex}");
         }
     }
 }
@@ -1826,7 +1826,7 @@ internal sealed class SkinAssetStore : IDisposable
             handle.UpdateVideo();
             var playbackError = handle.TakeVideoPlaybackError();
             if (!string.IsNullOrWhiteSpace(playbackError))
-                Program.LogRuntime($"SKIN_VIDEO_PLAYBACK_FAILED path={handle.path} error={playbackError}");
+                Program.LogSkin($"SKIN_VIDEO_PLAYBACK_FAILED path={handle.path} error={playbackError}");
         }
     }
 
@@ -2261,7 +2261,7 @@ internal sealed class SkinFontStore : IDisposable
             {
 #if TSC_ANDROID
                 var handle = BuildFontAndroid(fullPath, pathKey, rasterSize, characters);
-                Program.LogRuntime(
+                Program.LogSkin(
                     $"SKIN_FONT_LOAD_OK path=\"{pathKey}\" raster={rasterSize} " +
                     $"atlas={handle.Texture.Width}x{handle.Texture.Height}");
 #else
@@ -2273,28 +2273,17 @@ internal sealed class SkinFontStore : IDisposable
             }
             catch (Exception ex)
             {
-#if TSC_ANDROID
-                Program.LogRuntime(
+                Program.LogSkin(
                     $"SKIN_FONT_LOAD_FAILED path=\"{pathKey}\" fullPath=\"{fullPath}\" " +
-                    $"raster={rasterSize} error={ex.GetBaseException().Message}");
-#endif
-                Console.WriteLine(
-                    $"[skin] fonts.raster FAILED: path=\"{pathKey}\", " +
-                    $"fullPath=\"{fullPath}\", rasterSize={rasterSize}, " +
-                    $"chars=\"{characters}\"\n{ex}");
+                    $"raster={rasterSize} chars=\"{characters}\"\n{ex}");
                 // Try the matching Default font when the custom font exists but
                 // cannot be opened or rasterized.
             }
         }
 
-#if TSC_ANDROID
-        Program.LogRuntime(
+        Program.LogSkin(
             $"SKIN_FONT_NOT_FOUND path=\"{pathKey}\" raster={rasterSize} " +
             $"primary=\"{_fontsDirectory}\" fallback=\"{_fallbackFontsDirectory ?? string.Empty}\"");
-#endif
-        Console.WriteLine(
-            $"[skin] fonts.raster failed: font file not found or readable. " +
-            $"path=\"{pathKey}\", rasterSize={rasterSize}, chars=\"{characters}\"");
         _fonts[key] = null;
         _fontRequestCache[requestKey] = null;
         return null;
@@ -2331,10 +2320,10 @@ internal sealed class SkinFontStore : IDisposable
         }
         catch (Exception ex)
         {
-            Console.WriteLine(
-                $"[skin] fonts.shadow FAILED: path=\"{baseFont.path}\", " +
-                $"fullPath=\"{baseFont.FullPath}\", rasterSize={baseFont.RasterSize}, " +
-                $"chars=\"{baseFont.RasterCharacters}\", blur={blurKey}, expand={expandKey}\n{ex}");
+            Program.LogSkin(
+                $"SKIN_FONT_SHADOW_FAILED path=\"{baseFont.path}\" " +
+                $"fullPath=\"{baseFont.FullPath}\" raster={baseFont.RasterSize} " +
+                $"chars=\"{baseFont.RasterCharacters}\" blur={blurKey} expand={expandKey}\n{ex}");
             _shadowFonts[key] = null;
             return null;
         }
@@ -4734,7 +4723,7 @@ public sealed class SkinRuntime : IDisposable
         }
         catch (Exception ex)
         {
-            WriteLog($"[gameConfig] save failed: {ex.Message}");
+            WriteLog($"[gameConfig] save failed:{Environment.NewLine}{ex}");
         }
     }
 
@@ -11524,7 +11513,7 @@ public sealed class SkinRuntime : IDisposable
         catch (Exception ex)
         {
             error = ex.Message;
-            WriteLog($"[skin] playfield config failed ({view}): {ex.Message}");
+            WriteLog($"[skin] playfield config failed ({view}):{Environment.NewLine}{ex}");
             return false;
         }
     }
@@ -12109,7 +12098,7 @@ public sealed class SkinRuntime : IDisposable
             _nativeNotePlanOwner = null;
             _nativeNotePlanHasComponents = false;
             SetNativeNoteRendererReady(_script, false);
-            WriteLog($"[skin] native note component plan rejected: {ex.Message}");
+            WriteLog($"[skin] native note component plan rejected:{Environment.NewLine}{ex}");
             hasNativePlan = false;
         }
         if (measure)
@@ -17624,8 +17613,5 @@ public sealed class SkinRuntime : IDisposable
     }
 
     private static void WriteLog(string message)
-    {
-        Console.WriteLine(message);
-        Debug.WriteLine(message);
-    }
+        => Program.LogSkin(message);
 }

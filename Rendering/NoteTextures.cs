@@ -186,9 +186,9 @@ public sealed class NoteTextures : IDisposable
         if (texture is null)
         {
             if (lastError is not null)
-                Program.LogRuntime($"SKIN_TEXTURE_LOAD_FAILED path={failedPath} error={lastError}");
+                Program.LogSkin($"SKIN_TEXTURE_LOAD_FAILED path={failedPath} error={lastError}");
             else
-                Program.LogRuntime($"SKIN_TEXTURE_MISSING path={Path.Combine(_textureDirectory, relativePath)}");
+                Program.LogSkin($"SKIN_TEXTURE_MISSING path={Path.Combine(_textureDirectory, relativePath)}");
         }
 
         _textures[key] = texture;
@@ -311,9 +311,9 @@ public sealed class NoteTextures : IDisposable
             var normalized = relativePath.Replace(Path.DirectorySeparatorChar, '/');
             missing.Add(normalized);
             if (lastError is not null)
-                Program.LogRuntime($"SKIN_TEXTURE_LOAD_FAILED path={failedPath} error={lastError}");
+                Program.LogSkin($"SKIN_TEXTURE_LOAD_FAILED path={failedPath} error={lastError}");
             else
-                Program.LogRuntime($"SKIN_TEXTURE_MISSING path={Path.Combine(_textureDirectory, relativePath)}");
+                Program.LogSkin($"SKIN_TEXTURE_MISSING path={Path.Combine(_textureDirectory, relativePath)}");
         }
     }
 
@@ -349,7 +349,7 @@ public sealed class NoteTextures : IDisposable
             catch (Exception ex)
             {
                 failedPath = path;
-                lastError = ex.Message;
+                lastError = ex.ToString();
                 // Continue to the matching Default texture when a custom file is
                 // present but unreadable.
             }

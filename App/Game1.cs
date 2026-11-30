@@ -3992,7 +3992,7 @@ public sealed class Game1 : Game
         }
         catch (Exception ex)
         {
-            Program.LogRuntime($"SETTINGS_SKIN_LIST_FAILED {ex.Message}");
+            Program.LogSkin($"SETTINGS_SKIN_LIST_FAILED{Environment.NewLine}{ex}");
             return new[] { "Default" };
         }
     }

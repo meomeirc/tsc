@@ -63,16 +63,16 @@ internal sealed class SkinShaderStore : IDisposable
         {
             program = SkinGlShaderProgram.Compile(vertexFullPath, fragmentFullPath, vertexSource, fragmentSource);
 #if TSC_ANDROID
-            Program.LogRuntime(
+            Program.LogSkin(
                 $"SKIN_GLSL_LOAD_OK vertex=\"{Path.GetFileName(vertexFullPath)}\" " +
                 $"fragment=\"{Path.GetFileName(fragmentFullPath)}\" api=OpenGL_ES_2_0");
 #endif
         }
         catch (Exception ex)
         {
-            Program.LogRuntime(
-                $"SKIN_GLSL_LOAD_FAILED vertex=\"{Path.GetFileName(vertexFullPath)}\" " +
-                $"fragment=\"{Path.GetFileName(fragmentFullPath)}\" error={ex.GetBaseException().Message}");
+            Program.LogSkin(
+                $"SKIN_GLSL_LOAD_FAILED vertex=\"{vertexFullPath}\" " +
+                $"fragment=\"{fragmentFullPath}\"\n{ex}");
             throw;
         }
         var handle = new SkinShaderHandle(program);
