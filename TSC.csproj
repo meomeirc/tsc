@@ -101,7 +101,7 @@
   </ItemGroup>
   <!-- Final install layout: backend-specific framework-dependent game hosts live in
        data/DesktopGL, data/DesktopVK, and data/WindowsDX12. One shared .NET 8 runtime,
-       the Native AOT launcher, user files, Default skin, and tools stay at the install root. -->
+       the Native AOT launcher, user files, shipped skins, and tools stay at the install root. -->
   <PropertyGroup Condition="'$(Configuration)' == 'Publish'">
     <TSCInstallRoot Condition="'$(TSCInstallRoot)' == ''">$(MSBuildProjectDirectory)\bin\Publish\win-x64\</TSCInstallRoot>
     <TSCLauncherStage>$(MSBuildProjectDirectory)\obj\tsc-launcher-publish</TSCLauncherStage>
@@ -130,8 +130,8 @@
           Condition="'@(_TscPackageFiles)' != ''" />
     <!-- LAN testing is implemented in TSC now; remove helper scripts left by older publishes. -->
     <RemoveDir Directories="$(TSCInstallRoot)data\LanEditorServer;$(PublishDir)LanEditorServer" />
-    <!-- Never ship a second copy of the skin under data/. -->
-    <RemoveDir Directories="$(PublishDir)Skins\Default;$(PublishDir)Skins;$(PublishDir)updater;$(PublishDir)updater.next;$(PublishDir)updater.old;$(TSCInstallRoot)updater;$(TSCInstallRoot)updater.next;$(TSCInstallRoot)updater.old" />
+    <!-- Skins are shipped beside the launcher, never duplicated under data/. -->
+    <RemoveDir Directories="$(PublishDir)Skins;$(PublishDir)updater;$(PublishDir)updater.next;$(PublishDir)updater.old;$(TSCInstallRoot)updater;$(TSCInstallRoot)updater.next;$(TSCInstallRoot)updater.old" />
 
     <!-- Include project tools beside the launcher, preserving nested folders but
          excluding FFmpeg and the legacy Python LAN helper sources. The in-process LAN
@@ -151,14 +151,20 @@
     <Delete Files="@(_TscPublishedToolFiles)" />
     <RemoveDir Directories="$(PublishDir)tools" />
 
-    <!-- Refresh only the shipped Default skin folder; custom skins stay separate. -->
-    <RemoveDir Directories="$(TSCInstallRoot)Skins\Default" />
-    <MakeDir Directories="$(TSCInstallRoot)Skins\Default" />
+    <!-- Stage the two shipped skins beside the launcher without deleting local skin settings.
+         Other custom skins and user-generated skinSettings.json files remain user-owned. -->
+    <MakeDir Directories="$(TSCInstallRoot)Skins\Default;$(TSCInstallRoot)Skins\Neo-Classic" />
     <ItemGroup>
-      <_TscDefaultSkinFiles Include="$(MSBuildProjectDirectory)\Skins\Default\**\*" />
+      <_TscDefaultSkinFiles Include="$(MSBuildProjectDirectory)\Skins\Default\**\*"
+                            Exclude="$(MSBuildProjectDirectory)\Skins\Default\skinSettings.json" />
+      <_TscNeoClassicSkinFiles Include="$(MSBuildProjectDirectory)\Skins\Neo-Classic\**\*"
+                               Exclude="$(MSBuildProjectDirectory)\Skins\Neo-Classic\skinSettings.json" />
     </ItemGroup>
     <Copy SourceFiles="@(_TscDefaultSkinFiles)"
           DestinationFiles="@(_TscDefaultSkinFiles->'$(TSCInstallRoot)Skins\Default\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(_TscNeoClassicSkinFiles)"
+          DestinationFiles="@(_TscNeoClassicSkinFiles->'$(TSCInstallRoot)Skins\Neo-Classic\%(RecursiveDir)%(Filename)%(Extension)')"
           SkipUnchangedFiles="true" />
 
     <!-- Publish a self-contained Native AOT launcher. It needs no .NET runtime and has no sidecar files. -->
@@ -188,10 +194,12 @@
     <Error Condition="!Exists('$(TSCAdbDestination)\adb.exe')" Text="Android Debug Bridge was not bundled. Check the Platform-Tools download and checksum in build/Prepare-Adb.ps1." />
   </Target>
 
-  <Target Name="VerifyDefaultSkinBuildOutput" AfterTargets="Build"
+  <Target Name="VerifyShippedSkinBuildOutput" AfterTargets="Build"
           Condition="'$(Configuration)' != 'Publish'">
     <Error Condition="!Exists('$(OutDir)Skins\Default\scripts\skin.lua')"
            Text="The Default skin entry point was not copied to the build output. Expected: $(OutDir)Skins\Default\scripts\skin.lua. Check the Skins\Default content items in TSC.csproj." />
+    <Error Condition="!Exists('$(OutDir)Skins\Neo-Classic\scripts\playfieldConfig.lua')"
+           Text="The Neo Classic playfield configuration was not copied to the build output. Expected: $(OutDir)Skins\Neo-Classic\scripts\playfieldConfig.lua. Check the Skins\Neo-Classic content items in TSC.csproj." />
   </Target>
 
   <Target Name="RemoveLegacyLanEditorHelperOutput" AfterTargets="Build"
@@ -204,18 +212,25 @@
   </ItemGroup>
   <ItemGroup>
     <None Update="Samples\**\*" CopyToOutputDirectory="PreserveNewest" />
-    <!-- Developer builds run from either the project root or bin/. Keep the full Default skin
-         beside the executable so launches from bin/ can resolve scripts/skin.lua and its modules. -->
-    <None Update="Skins\Default\**\*" Condition="'$(Configuration)' != 'Publish'" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Developer builds run from either the project root or bin/. Keep both shipped skins
+         beside the executable so launches from bin/ can resolve their entry points and modules. -->
+    <None Remove="Skins\Default\skinSettings.json;Skins\Neo-Classic\skinSettings.json" />
+    <None Update="Skins\Default\**\*;Skins\Neo-Classic\**\*" Condition="'$(Configuration)' != 'Publish'" CopyToOutputDirectory="PreserveNewest" />
     <!-- Preserve compatibility for old developer-only root-level Lua files. -->
     <None Update="*.lua" Condition="'$(Configuration)' != 'Publish'" CopyToOutputDirectory="PreserveNewest" />
     <None Update="*.lua" Condition="'$(Configuration)' == 'Publish'" CopyToOutputDirectory="Never" CopyToPublishDirectory="Never" />
-    <!-- Publish the shipped Default skin tree. Use the directory's actual casing,
-         remove the SDK's default None items, and re-add the files as publishable Content. -->
-    <None Remove="Skins\Default\**\*" Condition="'$(Configuration)' == 'Publish'" />
-    <Content Include="Skins\Default\**\*" Condition="'$(Configuration)' == 'Publish'">
+    <!-- Publish the two shipped skin trees. The final-layout target stages them beside
+         the launcher; they must not be copied into each backend's data/ directory. -->
+    <None Remove="Skins\Default\**\*;Skins\Neo-Classic\**\*" Condition="'$(Configuration)' == 'Publish'" />
+    <Content Include="Skins\Default\**\*" Exclude="Skins\Default\skinSettings.json" Condition="'$(Configuration)' == 'Publish'">
       <Link>Skins\Default\%(RecursiveDir)%(Filename)%(Extension)</Link>
       <TargetPath>Skins\Default\%(RecursiveDir)%(Filename)%(Extension)</TargetPath>
+      <CopyToOutputDirectory>Never</CopyToOutputDirectory>
+      <CopyToPublishDirectory>Never</CopyToPublishDirectory>
+    </Content>
+    <Content Include="Skins\Neo-Classic\**\*" Exclude="Skins\Neo-Classic\skinSettings.json" Condition="'$(Configuration)' == 'Publish'">
+      <Link>Skins\Neo-Classic\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <TargetPath>Skins\Neo-Classic\%(RecursiveDir)%(Filename)%(Extension)</TargetPath>
       <CopyToOutputDirectory>Never</CopyToOutputDirectory>
       <CopyToPublishDirectory>Never</CopyToPublishDirectory>
     </Content>

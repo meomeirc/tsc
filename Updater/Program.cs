@@ -955,7 +955,7 @@ internal sealed class UpdateEngine
             Files = result.ManagedFiles
         };
         await WriteUpdaterStateAsync(StateFileName, JsonSerializer.Serialize(newState, JsonOptions)).ConfigureAwait(true);
-        var skinFiles = newState.Files.Where(f => IsDefaultSkinPath(f.Path)).ToList();
+        var skinFiles = newState.Files.Where(f => IsBundledSkinPath(f.Path)).ToList();
         await WriteUpdaterStateAsync(SkinStateFileName, JsonSerializer.Serialize(new SkinState
         {
             Version = result.Manifest.Version,
@@ -1138,13 +1138,13 @@ internal sealed class UpdateEngine
 
     private async Task SaveSkinStateAsync(IEnumerable<string> currentPaths, string? commit, string version)
     {
-        var state = new SkinState { Version = version, Commit = commit, Files = currentPaths.Where(IsDefaultSkinPath).OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList() };
+        var state = new SkinState { Version = version, Commit = commit, Files = currentPaths.Where(IsBundledSkinPath).OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList() };
         await WriteUpdaterStateAsync(SkinStateFileName, JsonSerializer.Serialize(state, JsonOptions)).ConfigureAwait(true);
     }
 
     private async Task SaveSkinStateFromPackageAsync(IEnumerable<ManagedFile> files, string version)
     {
-        await SaveSkinStateAsync(files.Where(f => IsManagedFile(f) && IsDefaultSkinPath(f.Path)).Select(f => f.Path), null, version).ConfigureAwait(true);
+        await SaveSkinStateAsync(files.Where(f => IsManagedFile(f) && IsBundledSkinPath(f.Path)).Select(f => f.Path), null, version).ConfigureAwait(true);
     }
 
     private static string GetUpdaterStatePath(string fileName) =>
@@ -1425,6 +1425,8 @@ internal sealed class UpdateEngine
             string[] protectedFiles = ["gameconfig.json", "keybinds.json", "tsc_crash.log", "info.md", "version.txt", StateFileName, SkinStateFileName];
             if (protectedFiles.Contains(parts[0], StringComparer.OrdinalIgnoreCase)) return true;
         }
+        if (parts.Length >= 3 && parts[0].Equals("skins", StringComparison.OrdinalIgnoreCase) &&
+            parts[^1].Equals("skinSettings.json", StringComparison.OrdinalIgnoreCase)) return true;
         return parts.Length >= 2 &&
                parts[0].Equals("tools", StringComparison.OrdinalIgnoreCase) &&
                parts[^1].Equals("ffmpeg.exe", StringComparison.OrdinalIgnoreCase);
@@ -1445,11 +1447,16 @@ internal sealed class UpdateEngine
             parts[0].Equals("logs", StringComparison.OrdinalIgnoreCase) ||
             parts[0].Equals("state", StringComparison.OrdinalIgnoreCase)) return true;
         if (parts[0].Equals("skins", StringComparison.OrdinalIgnoreCase) &&
-            (parts.Length < 3 || !parts[1].Equals("Default", StringComparison.OrdinalIgnoreCase))) return true;
+            (parts.Length < 3 || !IsBundledSkinPath(normalized))) return true;
         return false;
     }
 
-    private static bool IsDefaultSkinPath(string path) => path.Replace('\\', '/').StartsWith("Skins/Default/", StringComparison.OrdinalIgnoreCase);
+    private static bool IsBundledSkinPath(string path)
+    {
+        var normalized = path.Replace('\\', '/');
+        return normalized.StartsWith("Skins/Default/", StringComparison.OrdinalIgnoreCase) ||
+               normalized.StartsWith("Skins/Neo-Classic/", StringComparison.OrdinalIgnoreCase);
+    }
 
     private static string NormalizeArchivePath(string path)
     {

@@ -56,6 +56,7 @@ function Test-ReservedPath([string]$RelativePath) {
     $p = $RelativePath.Replace('\', '/')
     $parts = $p.Split('/')
     if ($parts.Count -eq 1 -and $parts[0] -in @('gameConfig.json', 'keybinds.json', 'tsc_crash.log', 'info.md', 'version.txt', '.tsc-update-state.json', '.tsc-skin-state.json')) { return $true }
+    if ($parts.Count -ge 3 -and $parts[0] -ieq 'skins' -and $parts[-1] -ieq 'skinSettings.json') { return $true }
     if ($parts[0] -ieq 'tools' -and $parts[-1] -ieq 'ffmpeg.exe') { return $true }
     return $false
 }
@@ -277,7 +278,7 @@ try {
         'data/DesktopGL/TSC.exe', 'data/DesktopGL/TSC.dll', 'data/DesktopGL/TSC.deps.json', 'data/DesktopGL/TSC.runtimeconfig.json',
         'data/DesktopVK/TSC.exe', 'data/DesktopVK/TSC.dll', 'data/DesktopVK/TSC.deps.json', 'data/DesktopVK/TSC.runtimeconfig.json',
         'data/WindowsDX12/TSC.exe', 'data/WindowsDX12/TSC.dll', 'data/WindowsDX12/TSC.deps.json', 'data/WindowsDX12/TSC.runtimeconfig.json',
-        'Skins/Default/scripts/skin.lua'
+        'Skins/Default/scripts/skin.lua', 'Skins/Neo-Classic/scripts/playfieldConfig.lua'
     )) {
         $requiredPath = Join-Path $publish ($required.Replace('/', [IO.Path]::DirectorySeparatorChar))
         if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf)) {
@@ -314,10 +315,30 @@ try {
     Get-ChildItem -LiteralPath $output -File -Filter 'TSC-win-x64-*-minimal-manifest.json' -ErrorAction SilentlyContinue |
         Remove-Item -Force
 
+    $neoSkinFiles = @($fullManifest.files | Where-Object { ([string]$_.path).StartsWith('Skins/Neo-Classic/', [StringComparison]::OrdinalIgnoreCase) })
+    if ($neoSkinFiles.Count -eq 0) {
+        throw 'The release manifest contains no Neo Classic skin files. Check the publish layout and package file policy.'
+    }
+    $skinSettingsPayloads = @($fullManifest.files | Where-Object {
+        ([string]$_.path) -match '(?i)^Skins/(Default|Neo-Classic)/skinSettings\.json$'
+    })
+    if ($skinSettingsPayloads.Count -gt 0) {
+        throw 'The release manifest must not include player-generated skinSettings.json files.'
+    }
+
     $fullZip = Join-Path $output "TSC-win-x64-$Version.zip"
     Write-AssetZip $fullRoot $fullZip
     Assert-NoEmbeddedManifest $fullZip '.tsc-package-manifest.json'
-    Write-Host "Created $fullZip"
+    $fullArchive = [IO.Compression.ZipFile]::OpenRead($fullZip)
+    try {
+        foreach ($skinFile in $neoSkinFiles) {
+            if ($null -eq $fullArchive.GetEntry([string]$skinFile.path)) {
+                throw "The full release ZIP is missing Neo Classic payload '$($skinFile.path)'."
+            }
+        }
+    }
+    finally { $fullArchive.Dispose() }
+    Write-Host "Created $fullZip with $($neoSkinFiles.Count) Neo Classic skin files."
 
     # The release manifest contains the full package and, when available, its patch.
     # New releases no longer publish or select a minimal package.

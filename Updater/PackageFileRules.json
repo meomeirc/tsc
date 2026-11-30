@@ -1,4 +1,10 @@
 {
   "schemaVersion": 1,
-  "rules": []
+  "rules": [
+    {
+      "path": "Skins/Neo-Classic/*",
+      "ownership": "application",
+      "updateMode": "replace"
+    }
+  ]
 }

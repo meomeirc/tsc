@@ -1,6 +1,6 @@
 # TSC Updater
 
-The Windows x64 updater is built into each game backend. It checks GitHub Releases for the newest stable release, verifies package manifests and supported GitHub SHA-256 asset digests, and updates application files without overwriting player settings, scores, logs, songs, custom skins, or `tools/ffmpeg.exe`.
+The Windows x64 updater is built into each game backend. It checks GitHub Releases for the newest stable release, verifies package manifests and supported GitHub SHA-256 asset digests, and updates application files, including the bundled Default and Neo Classic skins, without overwriting player settings, scores, logs, songs, other custom skins, or `tools/ffmpeg.exe`.
 
 ## Make release assets
 

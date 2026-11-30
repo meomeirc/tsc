@@ -55,7 +55,8 @@ jobs:
             (Join-Path $publishRoot "TSC.exe"),
             (Join-Path $publishRoot "songs/README.txt"),
             (Join-Path $publishRoot "songs/ownership-policy-check.txt"),
-            (Join-Path $publishRoot "Skins/Default/scripts/skin.lua")
+            (Join-Path $publishRoot "Skins/Default/scripts/skin.lua"),
+            (Join-Path $publishRoot "Skins/Neo-Classic/scripts/playfieldConfig.lua")
           )
           foreach ($backend in @('DesktopGL', 'DesktopVK', 'WindowsDX12')) {
             $backendDir = Join-Path $dataDir $backend
@@ -67,6 +68,13 @@ jobs:
           foreach ($path in $requiredFiles) {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
               throw "Expected publish file is missing: $path"
+            }
+          }
+
+          foreach ($skin in @('Default', 'Neo-Classic')) {
+            $settingsPath = Join-Path $publishRoot ("Skins/$skin/skinSettings.json")
+            if (Test-Path -LiteralPath $settingsPath) {
+              throw "Player-generated skin settings must not be published: $settingsPath"
             }
           }
 
@@ -105,8 +113,10 @@ jobs:
             }
           }
           foreach ($backend in @('DesktopGL', 'DesktopVK', 'WindowsDX12')) {
-            if (Test-Path -LiteralPath (Join-Path (Join-Path $dataDir $backend) 'Skins/Default')) {
-              throw "Default skin is duplicated under data/$backend instead of staying beside the launcher."
+            foreach ($skin in @('Default', 'Neo-Classic')) {
+              if (Test-Path -LiteralPath (Join-Path (Join-Path $dataDir $backend) ("Skins/$skin"))) {
+                throw "$skin skin is duplicated under data/$backend instead of staying beside the launcher."
+              }
             }
           }
 
@@ -138,36 +148,52 @@ jobs:
           $fixtureRelative = 'songs/ownership-policy-check.txt'
           $fixturePath = Join-Path $publishRoot ($fixtureRelative.Replace('/', [IO.Path]::DirectorySeparatorChar))
 
-          function Test-LegacyUpdaterCanInstall([string]$Path) {
+          function Test-UpdaterLegacyManifestCanInstall([string]$Path) {
             $normalized = $Path.Replace('\', '/')
             if ($normalized -ieq 'songs/README.txt') { return $true }
             $parts = $normalized.Split('/')
             if ($parts[0] -in @('songs', 'save', 'logs', 'state')) { return $false }
-            if ($parts[0] -ieq 'skins' -and ($parts.Count -lt 3 -or $parts[1] -ine 'Default')) { return $false }
+            if ($parts.Count -ge 3 -and $parts[0] -ieq 'skins' -and $parts[-1] -ieq 'skinSettings.json') { return $false }
+            if ($parts[0] -ieq 'skins' -and ($parts.Count -lt 3 -or $parts[1] -notin @('Default', 'Neo-Classic'))) { return $false }
             if ($parts.Count -eq 1 -and $parts[0] -in @('gameconfig.json', 'keybinds.json', 'tsc_crash.log', 'info.md', 'version.txt', '.tsc-update-state.json', '.tsc-skin-state.json')) { return $false }
             if ($parts[0] -ieq 'tools' -and $parts[-1] -ieq 'ffmpeg.exe') { return $false }
             return $true
           }
 
           try {
+            if (-not (Test-UpdaterLegacyManifestCanInstall 'Skins/Default/scripts/skin.lua') -or
+                -not (Test-UpdaterLegacyManifestCanInstall 'Skins/Neo-Classic/scripts/playfieldConfig.lua')) {
+              throw 'A bundled skin is incorrectly classified as protected by legacy-manifest updater handling.'
+            }
+            if (Test-UpdaterLegacyManifestCanInstall 'Skins/OtherCustomSkin/scripts/skin.lua') {
+              throw 'A non-bundled custom skin must remain protected from legacy-manifest updates.'
+            }
+            if (Test-UpdaterLegacyManifestCanInstall 'Skins/Neo-Classic/skinSettings.json') {
+              throw 'Player-generated skin settings must remain protected from updater packages.'
+            }
             if (-not (Test-Path -LiteralPath $sourceFixture -PathType Leaf) -or -not (Test-Path -LiteralPath $fixturePath -PathType Leaf)) {
               throw 'The PackageFiles fixture was not staged into songs/ by the publish target.'
             }
 
-            # Keep the future-only fixture out of the bridge package: an older updater
-            # must be able to install the bridge before it learns ownership metadata.
+            # Keep the future-only fixture out of the legacy-manifest compatibility package.
+            # The built-in Default and Neo Classic skins are explicitly recognized by the
+            # updater's legacy-manifest path policy; other custom skins remain protected.
             Remove-Item -LiteralPath $fixturePath -Force
             $bridgeOutput = Join-Path $outputRoot 'bridge'
             & $packager -Version $version -PublishDirectory $publishRoot -OutputDirectory $bridgeOutput
             $bridgeManifestPath = Join-Path $bridgeOutput "TSC-win-x64-$version-manifest.json"
             $bridgeManifest = Get-Content -LiteralPath $bridgeManifestPath -Raw | ConvertFrom-Json
             foreach ($entry in $bridgeManifest.full.files) {
-              if (-not (Test-LegacyUpdaterCanInstall ([string]$entry.path))) {
-                throw "Bridge package contains a path that an older updater cannot install: $($entry.path)"
+              if (-not (Test-UpdaterLegacyManifestCanInstall ([string]$entry.path))) {
+                throw "Legacy-manifest compatibility package contains a protected path: $($entry.path)"
               }
               if ([string]::IsNullOrWhiteSpace([string]$entry.ownership)) {
                 throw "Bridge manifest is missing ownership metadata for '$($entry.path)'."
               }
+            }
+            $neoSkinEntry = @($bridgeManifest.full.files | Where-Object { $_.path -ieq 'Skins/Neo-Classic/scripts/playfieldConfig.lua' })
+            if ($neoSkinEntry.Count -ne 1 -or $neoSkinEntry[0].ownership -ne 'application' -or $neoSkinEntry[0].updateMode -ne 'replace') {
+              throw 'Neo Classic playfield configuration is missing or is not marked as application-owned in the release manifest.'
             }
 
             Copy-Item -LiteralPath $sourceFixture -Destination $fixturePath -Force
@@ -196,7 +222,7 @@ jobs:
               if (Test-Path -LiteralPath $fixturePath) { Remove-Item -LiteralPath $fixturePath -Force }
             }
 
-            Write-Host 'Verified the bridge manifest remains readable by the legacy updater and future owned files can be packaged inside songs/.'
+            Write-Host 'Verified built-in skin paths, legacy-manifest protection, and ownership-based packaging for future application files.'
           }
           finally {
             if (Test-Path -LiteralPath $sourceFixture) { Remove-Item -LiteralPath $sourceFixture -Force }

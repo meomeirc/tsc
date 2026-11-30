@@ -76,7 +76,8 @@ jobs:
           $requiredFiles = @(
             (Join-Path $publishRoot 'TSC.exe'),
             (Join-Path $publishRoot 'songs/README.txt'),
-            (Join-Path $publishRoot 'Skins/Default/scripts/skin.lua')
+            (Join-Path $publishRoot 'Skins/Default/scripts/skin.lua'),
+            (Join-Path $publishRoot 'Skins/Neo-Classic/scripts/playfieldConfig.lua')
           )
           foreach ($backend in @('DesktopGL', 'DesktopVK', 'WindowsDX12')) {
             $backendDir = Join-Path $dataDir $backend
@@ -88,6 +89,13 @@ jobs:
           foreach ($path in $requiredFiles) {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
               throw "Expected publish file is missing: $path"
+            }
+          }
+
+          foreach ($skin in @('Default', 'Neo-Classic')) {
+            $settingsPath = Join-Path $publishRoot ("Skins/$skin/skinSettings.json")
+            if (Test-Path -LiteralPath $settingsPath) {
+              throw "Player-generated skin settings must not be published: $settingsPath"
             }
           }
 
@@ -127,8 +135,10 @@ jobs:
             }
           }
           foreach ($backend in @('DesktopGL', 'DesktopVK', 'WindowsDX12')) {
-            if (Test-Path -LiteralPath (Join-Path (Join-Path $dataDir $backend) 'Skins/Default')) {
-              throw "Default skin is duplicated under data/$backend instead of staying beside the launcher."
+            foreach ($skin in @('Default', 'Neo-Classic')) {
+              if (Test-Path -LiteralPath (Join-Path (Join-Path $dataDir $backend) ("Skins/$skin"))) {
+                throw "$skin skin is duplicated under data/$backend instead of staying beside the launcher."
+              }
             }
           }
           if (Test-Path -LiteralPath (Join-Path $publishRoot 'updater')) {
