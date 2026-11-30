@@ -23,12 +23,12 @@ return {
         label = "BACKGROUND",
         column = "left",
         settings = {
-            { id = "background_character_panels", label = "CHARACTER PANELS", type = "toggle", default = true },
-            { id = "background_stage_lights", label = "STAGE LIGHTS", type = "toggle", default = true },
-            { id = "background_crowds", label = "CROWDS", type = "toggle", default = true },
+            { id = "background_character_panels", label = "CHARACTER PANELS", type = "toggle", default = false },
+            { id = "background_stage_lights", label = "STAGE LIGHTS", type = "toggle", default = false },
+            { id = "background_crowds", label = "CROWDS", type = "toggle", default = false },
             { id = "background_sky", label = "BACKGROUND VIDEO", type = "toggle", default = true },
-            { id = "background_window", label = "WINDOW", type = "toggle", default = true },
-            { id = "background_floor", label = "FLOOR", type = "toggle", default = true },
+            { id = "background_window", label = "WINDOW", type = "toggle", default = false },
+            { id = "background_floor", label = "FLOOR", type = "toggle", default = false },
             { id = "default_dim", label = "DEFAULT DIM", type = "slider", default = 50, min = 0, max = 100, step = 1, format = "%.0f%%" },
             { id = "rank_up_dim", label = "RANK UP DIM", type = "slider", default = 10, min = 0, max = 100, step = 1, format = "%.0f%%" },
         }
