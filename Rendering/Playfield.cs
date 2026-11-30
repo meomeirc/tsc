@@ -125,8 +125,12 @@ public sealed partial class Playfield
     private int _editorProblemWarningCount;
 
     private readonly record struct ChartEventKey(int Tick, int Track, int EventIndex);
+    private readonly record struct SkinPlayfieldRoleSizeReferenceKey(
+        string NoteType, int Track, int Tick, int EventIndex, string Role);
     private readonly record struct SkinSuperFlickComponentKey(int Track, int Tick, int EventIndex, string Component);
     private readonly record struct SuperFlickVisualKey(int Tick, string Side, string Bank, SuperFlickFamily Family, string TrackSide, int Direction);
+    private readonly Dictionary<SkinPlayfieldRoleSizeReferenceKey, Vector2> _skinPlayfieldRoleSizeReferences = new();
+    private readonly HashSet<SkinPlayfieldRoleSizeReferenceKey> _skinPlayfieldRoleSizeReferenceNeeds = new();
 
     private readonly record struct TexturedBodyCommand(
         Texture2D Texture,
@@ -173,7 +177,9 @@ public sealed partial class Playfield
         bool Simultaneous = false,
         int GeometryTrack = -1,
         bool SkinMissed = false,
-        StandingNoteBasis? LaneBasis = null);
+        StandingNoteBasis? LaneBasis = null,
+        int GeometrySourceTrack = -1,
+        bool IsTerminalLinkTail = false);
 
     private readonly record struct LaneTextureMeshCommand(
         Texture2D Texture,
@@ -188,7 +194,15 @@ public sealed partial class Playfield
         float NearDepth = 0f,
         float Opacity = 1f,
         Color? Tint = null,
-        int Layer = 0);
+        int Layer = 0,
+        float SurfaceScaleX = 1f,
+        float SurfaceScaleY = 1f,
+        float SurfaceOffsetX = 0f,
+        float SurfaceOffsetY = 0f,
+        float SurfaceAnchorX = 0.5f,
+        float SurfaceAnchorY = 0.5f,
+        string Blend = "normal",
+        bool Preprojected = false);
 
     private VertexPositionColorTexture[] _laneTextureBatchScratch = Array.Empty<VertexPositionColorTexture>();
 #if TSC_WINDOWS_DX12
@@ -206,6 +220,7 @@ public sealed partial class Playfield
     private readonly List<LaneTextureMeshCommand> _skinLaneCommandScratch = new(18);
     private readonly List<LaneTextureMeshCommand> _skinLineCommandScratch = new(18);
     private readonly List<LaneTextureMeshCommand> _laneLayerScratch = new(18);
+    private readonly List<LaneTextureMeshCommand> _laneLayerAdditiveScratch = new(18);
     private readonly List<LaneTextureMeshCommand> _lineLayerScratch = new(18);
     private readonly List<VertexPositionColorTexture[]> _skinReplacedLaneVertices = new(36);
     private readonly List<(float Depth, ChartEvent Event, ProjectedPoint Point, float Radius, Color Color)> _fallbackHeadScratch = new();
@@ -270,6 +285,12 @@ public sealed partial class Playfield
         public double PressedAtSeconds { get; set; } = -1.0;
         public double ReleasedAtSeconds { get; set; } = -1.0;
         public bool IsAutoplay { get; set; }
+        // The skin uses this to tint the lane highlight from the latest result.
+        // A new press resets it to "empty" until a note judgement arrives.
+        public string Judgement { get; set; } = "empty";
+        // Signed timing offset for the visual result: negative is early, positive is late.
+        public double JudgementOffsetMs { get; set; }
+        public double JudgementAtSeconds { get; set; } = -1.0;
         // Retained only for the native compatibility renderer used by older skins.
         public float RiseDepth { get; set; }
     }
@@ -883,7 +904,6 @@ public sealed partial class Playfield
     {
         public required string Action { get; init; }
         public required double Seconds { get; init; }
-        public required bool IsPress { get; init; }
         public bool Consumed { get; set; }
     }
     private readonly List<GameplayLaneInputEdge> _gameplayLaneInputEdges = new(32);
@@ -939,17 +959,20 @@ public sealed partial class Playfield
     };
     private readonly List<(float Depth, ChartEvent Event, ProjectedPoint Point, string Side, string Bank, SuperFlickFamily Family)> _editorSuperFlickPreviewScratch = new(1);
     private readonly List<(float Depth, ChartEvent Event, ProjectedPoint Point, string Side, string Bank, SuperFlickFamily Family)> _superFlickCommands = new();
+    private readonly List<SkinSuperFlickWarningSnapshot> _superFlickWarningScratch = new(2);
+    private readonly Dictionary<string, float> _superFlickWarningEdgeCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly VertexPositionColorTexture[] _quadVertexBuffer = new VertexPositionColorTexture[6];
 
     // Static lane geometry is cached per side/bank. During a bank-switch only
     // the destination bank actually changes, so the transition frame rebuilds
     // only that bank while reusing the other cached meshes.
     private readonly Dictionary<(string Side, string Bank), (List<LaneTextureMeshCommand> Lane, List<LaneTextureMeshCommand> Line)> _laneBankMeshCache = new();
-    // Per-frame caches for 3D note/hold geometry. A bank surface and its
-    // judge-center basis are identical for every note rendered in the same frame.
+    // Per-frame caches for 3D note/hold geometry. Bank surfaces and explicit
+    // bank-center lookups are bank-scoped; plane-note height calibration is
+    // track-scoped so it matches connector endpoint projection during rotation.
     private readonly Dictionary<(string Side, string Bank), BankSurface> _noteSurfaceCache = new();
     private readonly Dictionary<(string Side, string Bank), StandingNoteBasis> _bankJudgeBasisCache = new();
-    private readonly Dictionary<(string Side, string Bank, float TargetHalfHeightPixels, float StandAngleDegrees), float> _judgeHalfHeightCache = new();
+    private readonly Dictionary<(int Track, string Side, string Bank, float TargetHalfHeightPixels, float StandAngleDegrees), float> _judgeHalfHeightCache = new();
     private readonly Dictionary<(string Side, string Bank), (float AcrossPixelsPerWorld, float AlongPixelsPerWorld)> _bankJudgePixelScaleCache = new();
     private VertexPositionColorTexture[] _texturedBatchScratch = Array.Empty<VertexPositionColorTexture>();
     private readonly Stack<VertexPositionColorTexture[]> _quad3DVertexPool = new();
@@ -1032,26 +1055,10 @@ public sealed partial class Playfield
         public double NextComboTick { get; set; }
         public int NextScoreTickIndex { get; set; }
         public int CurrentNodeIndex { get; set; }
-        // A wrong-lane press can correct a LinkTail timing input, but only gives
-        // the player until that tail's window closes to move onto the authored lane.
-        public int? CurrentInputTrackOverride { get; set; }
-        public double? InputCorrectionDeadlineSeconds { get; set; }
-        // Give the player time to switch lanes inside a LinkTail's timing window.
-        // Releases never judge a tail by themselves.
-        public bool AllowUnheldUntilNextTailWindow { get; set; }
-        // A LinkTail press can be released and retried on the same lane. The
-        // deadline starts at the tail's original late timing edge. Every release
-        // inside the original timing window adds one more leniency window; releases
-        // after that original window can still use earned time but cannot extend it.
-        public double? LinkTailRepressDeadlineSeconds { get; set; }
-        // Timestamp of the most recent press or release edge processed for this tail.
-        public double LinkTailLastPressSeconds { get; set; }
-        public bool LinkTailRepressPending { get; set; }
-        // A manual LinkHead/LinkTail press may auto-hit exactly the next LinkTail
-        // when that tail's authored time falls inside the GOOD window of the press.
-        // An auto-hit consumes this allowance and never renews it.
-        public bool CanAutoHitNextLinkTail { get; set; }
-        public double LastManualLinkPressSeconds { get; set; }
+        // Time of the most recent physical press that opened/refreshed LinkTail
+        // assistance. Auto-judged tails never move this timestamp, so a single
+        // press cannot cascade through a long, tightly spaced link trill.
+        public double CurrentNodeAssistPressSeconds { get; set; }
         public bool AccuracyCompletionReserved { get; set; }
         public bool AccuracyCompletionResolved { get; set; }
         public double AccuracyCompletionWeight { get; set; }
@@ -1068,6 +1075,11 @@ public sealed partial class Playfield
     private readonly HashSet<ChartEventKey> _gameplayIgnoredEvents = new();
     private readonly HashSet<SuperFlickVisualKey> _superFlickResolvedThisFrame = new();
     private readonly HashSet<SuperFlickVisualKey> _resolvedSuperFlicks = new();
+    // Once an incoming SuperFlick warning is shown, keep it alive through its
+    // authored timing and short exit animation even if that SuperFlick switches
+    // the active bank at the same instant.
+    private readonly Dictionary<SuperFlickVisualKey, double> _neoClassicSuperFlickWarningExpiry = new();
+    private readonly List<SuperFlickVisualKey> _neoClassicSuperFlickWarningExpiredScratch = new();
     private readonly List<ChartEvent> _pendingSuperFlickStateChanges = new();
     private bool _superFlickDebugEnabled;
     private readonly Queue<string> _superFlickDebugRecent = new();
@@ -1173,7 +1185,7 @@ public sealed partial class Playfield
     private const double HardMinimumPerfectRecovery = 0.0375;
 
     // Defaults for charts without saved per-difficulty timing windows.
-    private const double DefaultPerfectPlusWindowMs = 25.0;
+    private const double DefaultPerfectPlusWindowMs = 30.0;
     private const double DefaultPerfectWindowMs = 70.0;
     private const double DefaultGoodWindowMs = 120.0;
 
@@ -1183,7 +1195,7 @@ public sealed partial class Playfield
     private double PerfectWindowMs => _chart?.PerfectWindowMs ?? DefaultPerfectWindowMs;
     private double GoodWindowMs => _chart?.GoodWindowMs ?? DefaultGoodWindowMs;
     private double GameplayHitWindowSeconds => GoodWindowMs / 1000.0;
-    private double LinkTailLeniencyWindowSeconds => GameplayHitWindowSeconds * 2.0;
+    private double LinkAssistWindowSeconds => GameplayHitWindowSeconds;
 
     private const double EasyMissPenalty = 2.0;
     private const double EasyLongMissPenalty = 0.5;
@@ -1213,6 +1225,11 @@ public sealed partial class Playfield
     public bool Playing => _playing;
     public bool MainMenuPlayMode => _lockMenuPlayMode;
     private bool IsAutoplayRun => _lockMenuPlayMode && !_gameplayMode && !_chartEditorMode;
+    // Keep editor overlays, selection, hover, and live update behavior distinct from
+    // gameplay note visuals. Manual editor gameplay uses the normal gameplay travel,
+    // judgement, and hold/link rendering paths without switching off editor UI.
+    private bool UsesInteractiveGameplayRendering => _gameplayMode && !_chartEditorMode;
+    private bool UsesGameplayNoteRendering => _gameplayMode;
     public bool GameplayPaused => _gameplayPaused;
     /// <summary>True while the global screen is showing the gameplay result view.</summary>
     public bool GameplayResultActive => _gameplayResultActive;
@@ -4869,6 +4886,22 @@ public sealed partial class Playfield
         return null;
     }
 
+    private void RefreshGameplaySkinSongMetadata()
+    {
+        if (_chart is null)
+            return;
+
+        var fallbackName = Path.GetFileNameWithoutExtension(_loadedSourcePath ?? _sourceName ?? "Unknown song");
+        var songName = string.IsNullOrWhiteSpace(_chart.Name) ? fallbackName : _chart.Name;
+        var difficulty = _chart.Difficulty;
+        if (string.IsNullOrWhiteSpace(difficulty))
+            difficulty = GetEditorDifficultyCode(_sourceName, _loadedSourcePath);
+        var artist = _chart.Artist ?? string.Empty;
+
+        _skinRuntime.SetGameplaySongMetadata(songName, artist, difficulty, _chart.Level);
+        _pauseSkinRuntime.SetGameplaySongMetadata(songName, artist, difficulty, _chart.Level);
+    }
+
     private void RefreshResultSongInfo()
     {
         using var loadTiming = new LoadTimingScope("result_song_artwork_prepare");
@@ -4880,6 +4913,8 @@ public sealed partial class Playfield
         var difficulty = _chart.Difficulty;
         if (string.IsNullOrWhiteSpace(difficulty))
             difficulty = GetEditorDifficultyCode(_sourceName, _loadedSourcePath);
+        var artist = _chart.Artist ?? string.Empty;
+        RefreshGameplaySkinSongMetadata();
 
         var overrideAlbumPath = MakeResultArtworkPathUsable(_resultArtworkAlbumPathOverride);
         var overrideAlbumBigPath = MakeResultArtworkPathUsable(_resultArtworkAlbumBigPathOverride);
@@ -4892,7 +4927,7 @@ public sealed partial class Playfield
             ?? albumPath;
         _resultSkinRuntime.SetResultSongInfo(
             songName,
-            _chart.Artist ?? string.Empty,
+            artist,
             difficulty ?? string.Empty,
             _chart.Level,
             albumPath,
@@ -5065,6 +5100,7 @@ public sealed partial class Playfield
         _skinRuntime.SetPanelTracks(_chart, _tempo);
         _pauseSkinRuntime.SetPanelTracks(_chart, _tempo);
         _resultSkinRuntime.SetPanelTracks(_chart, _tempo);
+        RefreshGameplaySkinSongMetadata();
         // Result artwork discovery/conversion is deferred until the result screen
         // opens; it is not needed for chart parsing or the first gameplay frame.
         using (new LoadTimingScope("chart_render_event_cache"))
@@ -6965,11 +7001,11 @@ public sealed partial class Playfield
 
     private static readonly (string Code, double PerfectPlus, double Perfect, double Good)[] DefaultBundleJudgementWindows =
     {
-        ("ez", 25.0, 70.0, 120.0),
-        ("nm", 25.0, 70.0, 120.0),
-        ("hd", 25.0, 70.0, 120.0),
-        ("ex", 25.0, 70.0, 120.0),
-        ("xt", 25.0, 70.0, 120.0)
+        ("ez", 30.0, 70.0, 120.0),
+        ("nm", 30.0, 70.0, 120.0),
+        ("hd", 30.0, 70.0, 120.0),
+        ("ex", 30.0, 70.0, 120.0),
+        ("xt", 30.0, 70.0, 120.0)
     };
 
     private static bool IsBundleMetadataEntry(string name)
@@ -12015,6 +12051,7 @@ public sealed partial class Playfield
         _skinRuntime.SetPanelTracks(_chart, _tempo);
         _pauseSkinRuntime.SetPanelTracks(_chart, _tempo);
         _resultSkinRuntime.SetPanelTracks(_chart, _tempo);
+        RefreshGameplaySkinSongMetadata();
         RebuildRenderEventCache();
         _simultaneousCountsCache.Clear();
         InvalidateLaneMeshCache();
@@ -13191,7 +13228,7 @@ public sealed partial class Playfield
         // Advance lazy chart diagnostics from the update loop, never while the
         // Lua/C# UI state is being assembled or rendered. One chunk per update
         // keeps the cost bounded even for large charts.
-        if (_chartEditorMode && _editorProblemsExpanded && !_editorDiagnosticsSkipThisUpdate)
+        if (_chartEditorMode && !_editorDiagnosticsSkipThisUpdate)
             RefreshEditorDiagnostics();
         if (_audioLoadFailed && (_playing || _playbackStartPending))
         {
@@ -13924,6 +13961,8 @@ public sealed partial class Playfield
         _gameplaySeenActiveEvents.Clear();
         _gameplayIgnoredEvents.Clear();
         _resolvedSuperFlicks.Clear();
+        _neoClassicSuperFlickWarningExpiry.Clear();
+        _neoClassicSuperFlickWarningExpiredScratch.Clear();
         _pendingSuperFlickStateChanges.Clear();
         _gameplayConsumedPressedKeys.Clear();
         _gameplayLaneInputEdges.Clear();

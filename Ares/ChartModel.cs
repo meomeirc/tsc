@@ -195,7 +195,7 @@ public sealed class AresChart
     // Per-difficulty judgement timing windows (milliseconds). These are stored
     // in song.json for TSC, TSTS, and BOLD bundles. BOLD also retains its FPK
     // metadata entry for compatibility with the editor's package metadata.
-    public double PerfectPlusWindowMs { get; set; } = 25.0;
+    public double PerfectPlusWindowMs { get; set; } = 30.0;
     public double PerfectWindowMs { get; set; } = 70.0;
     public double GoodWindowMs { get; set; } = 120.0;
     public int? Level { get; set; }

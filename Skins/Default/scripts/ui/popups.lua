@@ -41,9 +41,9 @@ function UI.draw_confirmation(options)
     -- multi-line message therefore gets smaller as more lines are added. Draw
     -- each line separately so its font size stays the same as every other
     -- confirmation, and grow the panel to make room for the extra lines.
-    local message_size = modal_number("message_size", 19) * scale
+    local message_size = modal_number("message_size", 13) * scale
     local message_line_spacing = modal_number(
-        "message_line_spacing", modal_number("message_size", 19) * 1.35) * scale
+        "message_line_spacing", modal_number("message_size", 13) * 1.35) * scale
     local message_extra_height = math.max(0, #message_lines - 1) * message_line_spacing
     local max_panel_height = math.max(1, height - 32 * scale)
     local base_panel_height = modal_number("panel_height", 232) * scale
@@ -91,7 +91,7 @@ function UI.draw_confirmation(options)
     draw.text(options.title or "CONFIRM", {
         parent = panel_id,
         x = panel_w * 0.5, y = modal_number("title_y", 36) * scale,
-        size = modal_number("title_size", 30) * scale,
+        size = modal_number("title_size", 20) * scale,
         color = modal_value("title_color", UI.colors.text),
         font = modal_value("title_font", UI.fonts.bold),
         anchor = "center",
@@ -118,7 +118,7 @@ function UI.draw_confirmation(options)
         x = button_x, y = button_y,
         width = button_w, height = button_h,
         label = options.cancel_label or "CANCEL",
-        text_size = modal_number("button_text_size", 20) * scale,
+        text_size = modal_number("button_text_size", 13) * scale,
         font = modal_value("button_font", UI.fonts.bold),
         action = options.cancel_action,
         variant = modal_value("cancel_variant", "secondary"),
@@ -129,7 +129,7 @@ function UI.draw_confirmation(options)
         x = button_x + button_w + button_gap, y = button_y,
         width = button_w, height = button_h,
         label = options.confirm_label or "CONFIRM",
-        text_size = modal_number("button_text_size", 20) * scale,
+        text_size = modal_number("button_text_size", 13) * scale,
         font = modal_value("button_font", UI.fonts.bold),
         action = options.confirm_action,
         variant = modal_value("confirm_variant", "primary"),

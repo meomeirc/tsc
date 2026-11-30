@@ -11,8 +11,13 @@ namespace TSC.Rendering;
 /// </summary>
 public static class UnicodeTextRenderer
 {
-    private sealed record FontInfo(float LogicalScale);
+    private sealed record FontInfo(float SizePixels, float LogicalScale);
     private static readonly ConditionalWeakTable<SpriteFont, FontInfo> FontInfos = new();
+
+    public static float GetLogicalFontSize(SpriteFont font)
+        => FontInfos.TryGetValue(font, out var info)
+            ? Math.Max(1f, info.SizePixels * info.LogicalScale)
+            : Math.Max(1f, font.LineSpacing);
 
     public static float GetLogicalLineSpacing(SpriteFont font)
         => font.LineSpacing * GetLogicalFontScale(font);
@@ -20,9 +25,11 @@ public static class UnicodeTextRenderer
     public static void RegisterFont(SpriteFont font, string familyName, float sizePixels,
         string? fontFilePath = null, float logicalScale = 1f)
     {
-        _ = familyName; _ = sizePixels; _ = fontFilePath;
+        _ = familyName; _ = fontFilePath;
         FontInfos.Remove(font);
-        FontInfos.Add(font, new FontInfo(float.IsFinite(logicalScale) ? Math.Max(0.01f, logicalScale) : 1f));
+        FontInfos.Add(font, new FontInfo(
+            Math.Max(1f, float.IsFinite(sizePixels) ? sizePixels : font.LineSpacing),
+            float.IsFinite(logicalScale) ? Math.Max(0.01f, logicalScale) : 1f));
     }
 
     public static Vector2 MeasureString(SpriteFont font, string? text)

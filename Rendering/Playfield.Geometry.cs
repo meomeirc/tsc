@@ -83,10 +83,9 @@ public sealed partial class Playfield
         return basis;
     }
 
-    // Match the ordinary-note path: use the chart's baked per-track motion
-    // samples whenever the lane is not inside an animated bank-switch
-    // transition. Link chains are built outside the ordinary event path, so
-    // they must explicitly opt into the same fast projection path.
+    // Use the baked per-track motion samples for fixed-layout callers when
+    // requested. Gameplay tail cards can opt out so their basis is calculated
+    // from the current lane surface, matching the live long-note body path.
     private StandingNoteBasis GetTrackNoteBasis(
         int track,
         string side,
@@ -94,9 +93,10 @@ public sealed partial class Playfield
         float normalizedX,
         float travelPixels,
         out StandingNoteBasis judgeBasis,
-        BankSurface? surfaceOverride = null)
+        BankSurface? surfaceOverride = null,
+        bool allowPrecomputedPath = true)
     {
-        if (!surfaceOverride.HasValue &&
+        if (allowPrecomputedPath && !surfaceOverride.HasValue &&
             _projection.TryGetPrecomputedNoteMotionPath(track, side, bank, out var precomputedPath))
         {
             judgeBasis = precomputedPath.JudgeBasis;
@@ -317,13 +317,16 @@ public sealed partial class Playfield
 
         if (!hasStandingAngle)
         {
-            // Flat notes are the common hot path. Their judge-plane physical height
-            // is identical for every note in a bank, so cache the inverse projection
-            // once instead of solving it for every note. There is no standing-angle
-            // aspect correction to perform when angle=0.
-            if (!hasPrecomputedStandingAxis)
-                standingAxis = along;
-            var nativeHalfHeightKey = (side, bank ?? string.Empty, targetHalfHeightPixels, 0f);
+            // Flat notes are the common hot path. Cache the inverse projection per
+            // track because the judge reference follows that track's lane basis, just
+            // like horizontal connector endpoints. During a bank rotation, tracks can
+            // have different judge depths and therefore different native world heights.
+            // There is no standing-angle aspect correction to perform when angle=0.
+            // Flat endpoint cards (hold tails) are aligned to the lane travel
+            // axis. The cached basis also stores the configured note-head
+            // standing axis; do not reuse that angle for a 0-degree tail card.
+            standingAxis = along;
+            var nativeHalfHeightKey = (track, side, bank ?? string.Empty, targetHalfHeightPixels, 0f);
             if (!_judgeHalfHeightCache.TryGetValue(nativeHalfHeightKey, out var nativeHalfHeight3D))
             {
                 nativeHalfHeight3D = _projection.WorldHalfExtentForScreenPixels(
@@ -349,7 +352,7 @@ public sealed partial class Playfield
             else
                 judgeStandingAxis.Normalize();
 
-            var standingHalfHeightKey = (side, bank ?? string.Empty, targetHalfHeightPixels, standAngleDegrees);
+            var standingHalfHeightKey = (track, side, bank ?? string.Empty, targetHalfHeightPixels, standAngleDegrees);
             if (!_judgeHalfHeightCache.TryGetValue(standingHalfHeightKey, out var nativeHalfHeight3D))
             {
                 nativeHalfHeight3D = _projection.WorldHalfExtentForScreenPixels(
@@ -580,15 +583,24 @@ public sealed partial class Playfield
         Color? tint = null,
         int layer = 0,
         float rotationRadians = 0f,
-        bool flipU = false)
+        bool flipU = false,
+        string componentOverride = "endpoint",
+        int geometrySourceTrack = -1,
+        bool isTerminalLinkTail = false)
     {
         var position = GearState.Position(track);
         var side = position?.Side ?? (point.Position.X < _projection.JudgeX ? "left" : "right");
         var bank = position?.Bank;
         var normalizedX = _projection.LaneNormalizedX(track);
         var surface = GetNoteSurface(side, bank);
+        // Endpoint cards must use the same per-track motion basis as the note
+        // position path. Gameplay hold bodies use the live lane surface, but
+        // their endpoint position and ordinary note cards are sampled from the
+        // precomputed path when it is available. Keep the tail card on that same
+        // path so gameplay does not mix a live basis with a cached endpoint pose.
         var currentBasis = GetTrackNoteBasis(
-            track, side, bank, normalizedX, travelPixels, out var judgeBasis);
+            track, side, bank, normalizedX, travelPixels,
+            out var judgeBasis);
         var vertices = BuildCardVertices(
             texture,
             point,
@@ -626,11 +638,13 @@ public sealed partial class Playfield
             noteContext?.Attr ?? 0,
             noteContext?.Duration ?? 0,
             noteContext is null ? string.Empty : GetSkinPlayfieldNoteType(noteContext),
-            "endpoint",
+            componentOverride,
             _skinNoteSimultaneousContext,
             track,
             _skinNoteMissedContext,
-            laneBasis);
+            laneBasis,
+            geometrySourceTrack,
+            isTerminalLinkTail);
     }
 
     private Textured3DQuadCommand BuildBodyCommand(
@@ -1551,7 +1565,10 @@ public sealed partial class Playfield
                 batchTransitionVertices += count;
                 if (_performanceDebugInstrumentFrame)
                     batchArea += ScreenTriangleListArea(vertices);
+            }
 
+            if (command.IsTransition || command.Preprojected)
+            {
                 for (var vertexIndex = 0; vertexIndex < count; vertexIndex++)
                     maxCameraDistance = Math.Max(
                         maxCameraDistance, -_laneTextureBatchScratch[writeOffset + vertexIndex].Position.Z);
@@ -1570,6 +1587,20 @@ public sealed partial class Playfield
                         nearDepth: command.NearDepth,
                         vertexOffset: writeOffset));
             }
+
+            TransformLaneQuadInPlane(
+                _laneTextureBatchScratch,
+                writeOffset,
+                count,
+                command.SurfaceScaleX,
+                command.SurfaceScaleY,
+                command.SurfaceOffsetX,
+                command.SurfaceOffsetY,
+                command.SurfaceAnchorX,
+                command.SurfaceAnchorY);
+            for (var vertexIndex = 0; vertexIndex < count; vertexIndex++)
+                maxCameraDistance = Math.Max(maxCameraDistance,
+                    -_laneTextureBatchScratch[writeOffset + vertexIndex].Position.Z);
 
             writeOffset += count;
         }
@@ -1727,7 +1758,7 @@ public sealed partial class Playfield
                 }
                 else
                 {
-                    if (isTransition)
+                    if (isTransition || commands[commandIndex].Preprojected)
                     {
                         for (var v = 0; v < vertexCount; v++)
                             maxCameraDistance = Math.Max(maxCameraDistance, -_laneTextureBatchScratch[v].Position.Z);
@@ -1743,6 +1774,24 @@ public sealed partial class Playfield
                             commands[commandIndex].HalfNormalizedWidth,
                             commands[commandIndex].IsLine,
                             commands[commandIndex].NearDepth);
+                    }
+
+                    if (!commands[commandIndex].IsLine)
+                    {
+                        var surfaceCommand = commands[commandIndex];
+                        TransformLaneQuadInPlane(
+                            _laneTextureBatchScratch,
+                            0,
+                            vertexCount,
+                            surfaceCommand.SurfaceScaleX,
+                            surfaceCommand.SurfaceScaleY,
+                            surfaceCommand.SurfaceOffsetX,
+                            surfaceCommand.SurfaceOffsetY,
+                            surfaceCommand.SurfaceAnchorX,
+                            surfaceCommand.SurfaceAnchorY);
+                        for (var vertexIndex = 0; vertexIndex < vertexCount; vertexIndex++)
+                            maxCameraDistance = Math.Max(maxCameraDistance,
+                                -_laneTextureBatchScratch[vertexIndex].Position.Z);
                     }
 
                     var viewportWidth = Math.Max(1f, (float)_graphics.Viewport.Width);
@@ -1955,6 +2004,67 @@ public sealed partial class Playfield
                 _debugTexturedSubmitMs += ElapsedMilliseconds(submitStartTimestamp);
 
             commandIndex = end;
+        }
+    }
+
+    private static void TransformLaneQuadInPlane(
+        VertexPositionColorTexture[] vertices,
+        int vertexOffset,
+        int vertexCount,
+        float scaleX,
+        float scaleY,
+        float offsetX,
+        float offsetY,
+        float anchorX,
+        float anchorY)
+    {
+        if (vertexCount < 6 ||
+            (MathF.Abs(scaleX - 1f) < 0.0001f &&
+             MathF.Abs(scaleY - 1f) < 0.0001f &&
+             MathF.Abs(offsetX) < 0.0001f &&
+             MathF.Abs(offsetY) < 0.0001f &&
+             MathF.Abs(anchorX - 0.5f) < 0.0001f &&
+             MathF.Abs(anchorY - 0.5f) < 0.0001f))
+            return;
+
+        var topLeft = vertices[vertexOffset].Position;
+        var topRight = vertices[vertexOffset + 1].Position;
+        var bottomRight = vertices[vertexOffset + 2].Position;
+        var bottomLeft = vertices[vertexOffset + 5].Position;
+        var center = (topLeft + topRight + bottomRight + bottomLeft) * 0.25f;
+        var across = (topRight - topLeft) + (bottomRight - bottomLeft);
+        var along = (bottomLeft - topLeft) + (bottomRight - topRight);
+        if (across.LengthSquared() < 0.000001f || along.LengthSquared() < 0.000001f)
+            return;
+
+        var axisX = Vector3.Normalize(across);
+        along -= axisX * Vector3.Dot(along, axisX);
+        if (along.LengthSquared() < 0.000001f)
+            return;
+        var axisY = Vector3.Normalize(along);
+        var normal = Vector3.Normalize(Vector3.Cross(axisX, axisY));
+        var fullWidth = across.Length() * 0.5f;
+        var fullHeight = along.Length() * 0.5f;
+        var safeAnchorX = Math.Clamp(anchorX, 0f, 1f);
+        var safeAnchorY = Math.Clamp(anchorY, 0f, 1f);
+        var anchorLocalX = (safeAnchorX - 0.5f) * fullWidth;
+        var anchorLocalY = (safeAnchorY - 0.5f) * fullHeight;
+
+        for (var i = 0; i < vertexCount; i++)
+        {
+            var vertexIndex = vertexOffset + i;
+            var vertex = vertices[vertexIndex];
+            var delta = vertex.Position - center;
+            var x = Vector3.Dot(delta, axisX);
+            var y = Vector3.Dot(delta, axisY);
+            var depth = Vector3.Dot(delta, normal);
+            var transformedX = anchorLocalX + (x - anchorLocalX) * scaleX + offsetX * fullWidth;
+            var transformedY = anchorLocalY + (y - anchorLocalY) * scaleY + offsetY * fullHeight;
+            vertex.Position = center +
+                axisX * transformedX +
+                axisY * transformedY +
+                normal * depth;
+            vertices[vertexIndex] = vertex;
         }
     }
 
@@ -2519,7 +2629,8 @@ public sealed partial class Playfield
             var eventIndex = renderEventIndices[renderIndex];
             var ev = _orderedRenderableEvents[eventIndex];
             if (!ShouldRenderTrackInCurrentEditorPass(ev.Track, currentState) ||
-                (_gameplayMode && ev.NoteType is NoteType.SingleLong or NoteType.Vibrato or NoteType.LinkHead or NoteType.LinkTail) ||
+                (UsesGameplayNoteRendering && ev.NoteType is (NoteType.SingleLong or NoteType.Vibrato or NoteType.LinkHead or NoteType.LinkTail)) ||
+                (UsesGameplayNoteRendering && IsHit(ev)) ||
                 !ShouldIncludeRenderableEvent(ev, currentState) || ev.IsSuperFlick)
                 continue;
             var point = _projection.ProjectAtTicks(ev.Track, ev.Tick, currentTick, currentState);

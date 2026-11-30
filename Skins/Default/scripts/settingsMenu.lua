@@ -212,6 +212,64 @@ local function draw_plain_row(options)
     })
 end
 
+local function draw_dropdown_row(options)
+    local button_x = options.width - options.padding - options.button_width
+    local button_y = (options.height - options.button_height) * 0.5
+    local trigger_x = (options.origin_x or 0) + options.x + button_x
+    local trigger_y = (options.origin_y or 0) + options.y + button_y
+
+    UI.draw_panel({
+        id = options.id,
+        parent = options.parent,
+        x = options.x,
+        y = options.y,
+        width = options.width,
+        height = options.height,
+        color = UI.colors.panel,
+        alpha = 0.92,
+        layer = 10,
+    })
+    draw.text(options.label, {
+        parent = options.id,
+        x = options.padding,
+        y = options.height * 0.5,
+        size = UI.sizes.body,
+        color = UI.colors.text,
+        font = UI.fonts.medium,
+        anchor = "left",
+        layer = 12,
+    })
+
+    UI.draw_dropdown({
+        id = options.dropdown_id or (options.control_id .. "_dropdown"),
+        x = trigger_x,
+        y = trigger_y,
+        width = options.button_width,
+        height = options.button_height,
+        popup_width = options.popup_width or options.button_width,
+        row_height = options.dropdown_row_height or 44,
+        max_height = options.dropdown_max_height or 260,
+        placement = options.placement or "auto",
+        selected = options.selected,
+        options = options.options or {},
+        action = options.option_action,
+        layer = options.dropdown_layer or 60,
+        trigger = {
+            id = options.control_id,
+            x = trigger_x,
+            y = trigger_y,
+            width = options.button_width,
+            height = options.button_height,
+            label = tostring(options.button_label or "") .. "  ▼",
+            text_size = UI.sizes.body,
+            font = UI.fonts.bold,
+            variant = "secondary",
+            clip = options.clip,
+            layer = 13,
+        },
+    })
+end
+
 local function draw_skin_toggle(options)
     UI.draw_panel({
         id = options.id, parent = options.parent,
@@ -248,6 +306,119 @@ local function draw_skin_section_header(options)
         width = options.width, height = 1, color = UI.colors.accent_dim,
         clip = options.clip, layer = 11,
     })
+end
+
+local function draw_skin_settings_tab_groups(options)
+    local y = options.y
+    local row_height = options.row_height
+    local row_gap = options.row_gap
+    local width = options.width
+    local x = options.x
+    local parent = options.parent or "settings_panel"
+    local padding = options.padding or 24
+
+    for _, group in ipairs(options.groups or {}) do
+        draw_skin_section_header({
+            parent = parent, x = x, y = y, width = width,
+            height = row_height, label = tostring(group.label or group.id or "SETTINGS"),
+        })
+        y = y + row_height + row_gap
+
+        for _, setting in ipairs(group.settings or {}) do
+            local setting_id = tostring(setting.id or "setting")
+            if setting.type == "slider" then
+                local current = tonumber(setting.value or setting.minimum or 0) or 0
+                local minimum = tonumber(setting.minimum or 0) or 0
+                local maximum = tonumber(setting.maximum or 100) or 100
+                local format_string = tostring(setting.format or "%.2f")
+                draw_slider_row({
+                    parent = parent,
+                    id = "skin_setting_" .. setting_id .. "_row",
+                    control_id = "skin_setting_" .. setting_id,
+                    setting_key = "skin:" .. setting_id,
+                    x = x, y = y, width = width, height = row_height,
+                    label = tostring(setting.label or setting_id),
+                    current = current, minimum = minimum, maximum = maximum,
+                    step = tonumber(setting.step or 0) or 0,
+                    -- Match the normal Settings-tab slider layout. These groups
+                    -- are embedded in General/Audio/Display, so use the same
+                    -- label, slider, and value-field dimensions as built-in rows.
+                    padding = padding,
+                    action = "set_skin_setting_" .. setting_id,
+                    value_label = value_text(format_string, current, tostring(current)),
+                })
+            elseif setting.type == "toggle" then
+                draw_skin_toggle({
+                    parent = parent,
+                    id = "skin_toggle_" .. setting_id,
+                    x = x, y = y, width = width, height = row_height,
+                    padding = padding, button_width = 92,
+                    button_height = math.max(24, math.min(40, row_height - 6)),
+                    label = tostring(setting.label or setting_id),
+                    setting = setting_id,
+                    enabled = setting.value == true,
+                })
+            elseif setting.type == "choice" then
+                local row_id = "skin_setting_" .. setting_id .. "_row"
+                local button_width = math.min(220, math.max(140, width * 0.26))
+                local button_height = math.max(24, math.min(40, row_height - 6))
+                UI.draw_panel({
+                    id = row_id, parent = parent,
+                    x = x, y = y, width = width, height = row_height,
+                    color = UI.colors.panel, alpha = 0.92, layer = 10,
+                })
+                draw.text(tostring(setting.label or setting_id), {
+                    parent = row_id, x = padding, y = row_height * 0.5,
+                    size = UI.sizes.body, color = UI.colors.text, font = UI.fonts.medium,
+                    anchor = "left", layer = 12,
+                })
+                local choices = setting.options or {}
+                if #choices > 2 then
+                    local dropdown_options = {}
+                    for _, option in ipairs(choices) do
+                        local value = tostring(option)
+                        dropdown_options[#dropdown_options + 1] = {
+                            label = string.upper(value),
+                            value = value,
+                            action = "set_skin_choice:" .. setting_id,
+                        }
+                    end
+                    local trigger_x = options.panel_x + x + width - padding - button_width
+                    local trigger_y = options.panel_top + y + (row_height - button_height) * 0.5
+                    UI.draw_dropdown({
+                        id = "skin_choice_" .. setting_id,
+                        x = trigger_x, y = trigger_y,
+                        width = button_width, height = button_height,
+                        popup_width = button_width,
+                        row_height = 40, max_height = 240,
+                        placement = "auto", selected = tostring(setting.value or ""),
+                        options = dropdown_options, layer = 60,
+                        trigger = {
+                            id = "skin_choice_" .. setting_id .. "_trigger",
+                            x = trigger_x, y = trigger_y,
+                            width = button_width, height = button_height,
+                            label = string.upper(tostring(setting.value or "")) .. "  ▼",
+                            text_size = UI.sizes.body, font = UI.fonts.bold,
+                            variant = "secondary", layer = 13,
+                        },
+                    })
+                else
+                    UI.draw_button({
+                        id = "skin_choice_" .. setting_id, parent = row_id,
+                        x = width - padding - button_width,
+                        y = (row_height - button_height) * 0.5,
+                        width = button_width, height = button_height,
+                        label = string.upper(tostring(setting.value or "")),
+                        text_size = UI.sizes.body, font = UI.fonts.bold,
+                        action = "cycle_skin_choice", value = setting_id,
+                        selected = false, variant = "secondary", layer = 13,
+                    })
+                end
+            end
+            y = y + row_height + row_gap
+        end
+    end
+    return y
 end
 
 local function draw_skin_dropdown(width, height, scale)
@@ -612,7 +783,7 @@ local function draw_keybinds_page(width, height)
         draw.rect({ x = 0, y = 0, width = width, height = height, color = { r = 0, g = 0, b = 0, a = 190 }, layer = 200 })
         local preview = tostring(menu.keybind_capture_preview or "PRESS KEYS / MOUSE")
         if preview == "" then preview = "PRESS KEYS / MOUSE" end
-        draw.text(preview, { x = width * 0.5, y = height * 0.46, size = math.min(height * 0.085, 92), color = UI.colors.text, font = UI.fonts.bold, anchor = "center", layer = 202 })
+        draw.text(preview, { x = width * 0.5, y = height * 0.46, size = math.min(height * 0.0566666667, 61), color = UI.colors.text, font = UI.fonts.bold, anchor = "center", layer = 202 })
         draw.text("RELEASE TO CONFIRM  ·  HOLD ESC FOR 2 SECONDS TO CANCEL", { x = width * 0.5, y = height * 0.56, size = UI.sizes.button, color = UI.colors.muted, font = UI.fonts.medium, anchor = "center", layer = 202 })
     end
 end
@@ -644,8 +815,17 @@ local function render_settings_menu()
     local link_volume = tonumber(settings.link_volume or 1.0) or 1.0
     local lane_volume = tonumber(settings.lane_switch_volume or 1.0) or 1.0
     local metronome_volume = tonumber(settings.metronome_volume or 1.0) or 1.0
-    local early_late = tonumber(settings.early_late_minimum_offset_ms or 25) or 25
-    local timing_offset = tonumber(settings.timing_offset_minimum_offset_ms or 25) or 25
+    local early_late_judgement = tostring(settings.early_late_judgement_threshold or "perfect"):lower()
+    local timing_offset_judgement = tostring(settings.timing_offset_judgement_threshold or "perfect"):lower()
+    local judgement_threshold_options = {
+        { label = "PERFECT+", value = "perfect_plus" },
+        { label = "PERFECT", value = "perfect" },
+        { label = "GOOD", value = "good" },
+        { label = "MISS", value = "miss" },
+    }
+    local judgement_threshold_labels = {
+        perfect_plus = "PERFECT+", perfect = "PERFECT", good = "GOOD", miss = "MISS",
+    }
     local max_frame_rate = tonumber(settings.max_frame_rate or 0) or 0
     local vsync = settings.vsync == true
     local display_mode = tostring(settings.display_mode or "borderless"):lower()
@@ -655,16 +835,26 @@ local function render_settings_menu()
     local graphics_api_label = graphics_api == "windowsdx12" and "DIRECT3D 12"
         or ((graphics_api == "desktopvk" or graphics_api == "vulkan" or graphics_api == "vk") and "VULKAN" or "OPENGL")
 
-    local skin_groups = menu.skin_settings_groups or {}
+    local skin_groups = {}
+    local tab_skin_groups = {}
     local skin_column_rows = { left = 0, right = 0 }
-    for _, group in ipairs(skin_groups) do
-        local column = tostring(group.column or "left"):lower()
-        if column ~= "right" then column = "left" end
-        skin_column_rows[column] = skin_column_rows[column] + 1 + #(group.settings or {})
+    local custom_tab_rows = 0
+    for _, group in ipairs(menu.skin_settings_groups or {}) do
+        local group_tab = tostring(group.tab or "skin"):lower()
+        if group_tab == "skin" then
+            table.insert(skin_groups, group)
+            local column = tostring(group.column or "left"):lower()
+            if column ~= "right" then column = "left" end
+            skin_column_rows[column] = skin_column_rows[column] + 1 + #(group.settings or {})
+        elseif group_tab == tab then
+            table.insert(tab_skin_groups, group)
+            custom_tab_rows = custom_tab_rows + 1 + #(group.settings or {})
+        end
     end
     local skin_content_rows = math.max(skin_column_rows.left, skin_column_rows.right)
     local updates_row_count = menu.update_available == true and 7 or 6
-    local row_count = tab == "general" and 6 or (tab == "skin" and 10 or (tab == "updates" and updates_row_count or 5))
+    local base_row_count = tab == "general" and 6 or (tab == "skin" and 10 or (tab == "updates" and updates_row_count or 5))
+    local row_count = base_row_count + custom_tab_rows
     local available_panel_height = math.max(1, height - panel_top - (tonumber(style.panel_bottom_padding or 115) or 115))
     row_height = math.min(row_height, math.max(24, (available_panel_height - padding * 2 - row_gap * (row_count - 1)) / row_count))
     -- The skin page grows to fit the declared settings when possible. On shorter
@@ -738,15 +928,21 @@ local function render_settings_menu()
             button_label = tostring(settings.gauge or "hard"):upper() == "HARD" and "GAUGE: HARD" or "GAUGE: EASY",
             action = "toggle_gauge", selected = tostring(settings.gauge or "hard"):upper() == "HARD" })
         next_row()
-        draw_slider_row({ parent = "settings_panel", id = "setting_early_late_row", control_id = "setting_early_late",
-            setting_key = "early_late_minimum_offset_ms", x = row_x, y = row_y, width = row_width, height = row_height,
-            label = "SKIN EARLY/LATE THRESHOLD", current = early_late, minimum = 0, maximum = 250, step = 5,
-            action = "set_early_late_minimum_offset_ms", value_label = value_text("%.0f ms", early_late, "25 ms") })
+        draw_dropdown_row({ parent = "settings_panel", id = "setting_early_late_row", control_id = "setting_early_late",
+            dropdown_id = "settings_early_late_judgement", origin_x = panel_x, origin_y = panel_top,
+            x = row_x, y = row_y, width = row_width, height = row_height, padding = padding,
+            label = "EARLY/LATE MINIMUM JUDGEMENT", button_width = 360, button_height = math.min(48, row_height - 4),
+            button_label = judgement_threshold_labels[early_late_judgement] or "PERFECT",
+            selected = early_late_judgement, option_action = "set_early_late_judgement_threshold",
+            placement = "auto", options = judgement_threshold_options })
         next_row()
-        draw_slider_row({ parent = "settings_panel", id = "setting_timing_offset_row", control_id = "setting_timing_offset",
-            setting_key = "timing_offset_minimum_offset_ms", x = row_x, y = row_y, width = row_width, height = row_height,
-            label = "SKIN TIMING OFFSET THRESHOLD", current = timing_offset, minimum = 0, maximum = 250, step = 5,
-            action = "set_timing_offset_minimum_offset_ms", value_label = value_text("%.0f ms", timing_offset, "25 ms") })
+        draw_dropdown_row({ parent = "settings_panel", id = "setting_timing_offset_row", control_id = "setting_timing_offset",
+            dropdown_id = "settings_timing_offset_judgement", origin_x = panel_x, origin_y = panel_top,
+            x = row_x, y = row_y, width = row_width, height = row_height, padding = padding,
+            label = "TIMING OFFSET MINIMUM JUDGEMENT", button_width = 360, button_height = math.min(48, row_height - 4),
+            button_label = judgement_threshold_labels[timing_offset_judgement] or "PERFECT",
+            selected = timing_offset_judgement, option_action = "set_timing_offset_judgement_threshold",
+            placement = "auto", options = judgement_threshold_options })
         next_row()
         draw_plain_row({ parent = "settings_panel", id = "setting_keybinds_row", control_id = "setting_keybinds_open",
             x = row_x, y = row_y, width = row_width, height = row_height, padding = padding,
@@ -848,16 +1044,48 @@ local function render_settings_menu()
                 size = UI.sizes.small, color = UI.colors.text, font = UI.fonts.medium,
                 anchor = "left", clip = clip, layer = 12,
             })
-            UI.draw_button({
-                id = "skin_choice_" .. setting.id, parent = row_id,
-                x = width - skin_padding - button_width,
-                y = (row_height - button_height) * 0.5,
-                width = button_width, height = button_height,
-                label = string.upper(tostring(setting.value or "")),
-                text_size = UI.sizes.small, font = UI.fonts.bold,
-                action = "cycle_skin_choice", value = setting.id,
-                selected = false, variant = "secondary", clip = clip, layer = 13,
-            })
+            local choices = setting.options or {}
+            if #choices > 2 then
+                local dropdown_options = {}
+                for _, option in ipairs(choices) do
+                    local value = tostring(option)
+                    dropdown_options[#dropdown_options + 1] = {
+                        label = string.upper(value),
+                        value = value,
+                        action = "set_skin_choice:" .. tostring(setting.id),
+                    }
+                end
+                local trigger_x = panel_x + x + width - skin_padding - button_width
+                local trigger_y = panel_top + y + (row_height - button_height) * 0.5
+                UI.draw_dropdown({
+                    id = "skin_choice_" .. setting.id,
+                    x = trigger_x, y = trigger_y,
+                    width = button_width, height = button_height,
+                    popup_width = button_width,
+                    row_height = 40, max_height = 240,
+                    placement = "auto", selected = tostring(setting.value or ""),
+                    options = dropdown_options, layer = 60,
+                    trigger = {
+                        id = "skin_choice_" .. setting.id .. "_trigger",
+                        x = trigger_x, y = trigger_y,
+                        width = button_width, height = button_height,
+                        label = string.upper(tostring(setting.value or "")) .. "  ▼",
+                        text_size = UI.sizes.small, font = UI.fonts.bold,
+                        variant = "secondary", clip = clip, layer = 13,
+                    },
+                })
+            else
+                UI.draw_button({
+                    id = "skin_choice_" .. setting.id, parent = row_id,
+                    x = width - skin_padding - button_width,
+                    y = (row_height - button_height) * 0.5,
+                    width = button_width, height = button_height,
+                    label = string.upper(tostring(setting.value or "")),
+                    text_size = UI.sizes.small, font = UI.fonts.bold,
+                    action = "cycle_skin_choice", value = setting.id,
+                    selected = false, variant = "secondary", clip = clip, layer = 13,
+                })
+            end
             return y + row_height + row_gap
         end
 
@@ -957,15 +1185,29 @@ local function render_settings_menu()
             label = "VERTICAL SYNC", button_width = 360, button_height = math.min(48, row_height - 4),
             button_label = vsync and "V-SYNC: ON" or "V-SYNC: OFF", action = "toggle_vsync", selected = vsync })
         next_row()
-        draw_plain_row({ parent = "settings_panel", id = "setting_display_mode_row", control_id = "setting_display_mode",
+        draw_dropdown_row({ parent = "settings_panel", id = "setting_display_mode_row", control_id = "setting_display_mode",
+            dropdown_id = "settings_display_mode", origin_x = panel_x, origin_y = panel_top,
             x = row_x, y = row_y, width = row_width, height = row_height, padding = padding,
             label = "DISPLAY MODE", button_width = 360, button_height = math.min(48, row_height - 4),
-            button_label = display_mode_label, action = "toggle_display_mode", selected = display_mode ~= "windowed" })
+            button_label = display_mode_label, selected = display_mode,
+            option_action = "set_display_mode", placement = "auto",
+            options = {
+                { label = "WINDOWED", value = "windowed" },
+                { label = "BORDERLESS WINDOW", value = "borderless" },
+                { label = "FULLSCREEN", value = "fullscreen" },
+            } })
         next_row()
-        draw_plain_row({ parent = "settings_panel", id = "setting_graphics_api_row", control_id = "setting_graphics_api",
+        draw_dropdown_row({ parent = "settings_panel", id = "setting_graphics_api_row", control_id = "setting_graphics_api",
+            dropdown_id = "settings_graphics_api", origin_x = panel_x, origin_y = panel_top,
             x = row_x, y = row_y, width = row_width, height = row_height, padding = padding,
             label = "GRAPHICS API", button_width = 360, button_height = math.min(48, row_height - 4),
-            button_label = graphics_api_label, action = "toggle_graphics_api", selected = graphics_api ~= "desktopgl" and graphics_api ~= "opengl" })
+            button_label = graphics_api_label, selected = graphics_api,
+            option_action = "set_graphics_api", placement = "auto",
+            options = {
+                { label = "OPENGL", value = "desktopgl" },
+                { label = "VULKAN", value = "desktopvk" },
+                { label = "DIRECT3D 12", value = "windowsdx12" },
+            } })
         next_row()
         draw_plain_row({ parent = "settings_panel", id = "setting_skin_row", control_id = "setting_skin_dropdown",
             x = row_x, y = row_y, width = row_width, height = row_height, padding = padding,
@@ -973,6 +1215,21 @@ local function render_settings_menu()
             button_label = tostring(menu.skin or settings.skin or "Default") .. "  ▼",
             action = "toggle_skin_dropdown", selected = menu.skin_dropdown_open == true })
         next_row()
+    end
+
+    if tab ~= "skin" and tab ~= "updates" and #tab_skin_groups > 0 then
+        draw_skin_settings_tab_groups({
+            parent = "settings_panel",
+            groups = tab_skin_groups,
+            x = row_x,
+            y = padding + base_row_count * (row_height + row_gap),
+            width = row_width,
+            row_height = row_height,
+            row_gap = row_gap,
+            padding = padding,
+            panel_x = panel_x,
+            panel_top = panel_top,
+        })
     end
 
     UI.draw_button({

@@ -807,7 +807,8 @@ public sealed partial class Playfield
                 }
                 if (leftPressed || touchPressed)
                 {
-                    var hitLuaControl = _chartEditorInterfaceRuntime.HandleUiPointerPressed(point.X, point.Y);
+                    var hitLuaControl = _chartEditorInterfaceRuntime.HandleUiPointerPressed(
+                        point.X, point.Y, allowDropdownContentDrag: touchPressed);
                     var action = _chartEditorInterfaceRuntime.ConsumeUiAction();
                     if (hitLuaControl)
                     {
@@ -815,7 +816,7 @@ public sealed partial class Playfield
                         return;
                     }
                 }
-                else if (leftDown && _chartEditorInterfaceRuntime.HandleUiPointerDrag(point.X, point.Y))
+                else if ((leftDown || touchActive) && _chartEditorInterfaceRuntime.HandleUiPointerDrag(point.X, point.Y))
                 {
                     DispatchChartEditorInterfaceAction(_chartEditorInterfaceRuntime.ConsumeUiAction(), virtualWidth, virtualHeight);
                     return;
@@ -1436,7 +1437,7 @@ public sealed partial class Playfield
                 if (!_editorNoteGroupPlacementArmed)
                     ApplyEditorNoteGroupSelectionForAnchor(existingNote);
                 _statusMessage = existingNote.IsSuperFlick
-                    ? $"SuperFlick direction → {GetEditorSuperFlickTargetLabel(existingNote)} (attr {existingNote.Attr}), tick {existingNote.Tick}, track {existingNote.Track}."
+                    ? $"SuperFlick direction → {GetSuperFlickTargetBankLabel(existingNote)} (attr {existingNote.Attr}), tick {existingNote.Tick}, track {existingNote.Track}."
                     : existingHoldEnd is not null
                         ? $"Selected hold end: tick {GetEditorNextLinkPoint(existingNote)?.Tick ?? existingNote.EndTick}, track {existingNote.Track}; drag to resize."
                         : $"Selected note: tick {existingNote.Tick} track {existingNote.Track}; drag to move.";
@@ -1616,7 +1617,7 @@ public sealed partial class Playfield
             else
                 _editorSelectReferenceLineTick = null;
             _statusMessage = note.IsSuperFlick
-                ? $"SuperFlick direction → {GetEditorSuperFlickTargetLabel(note)} (attr {note.Attr}), tick {note.Tick}, track {note.Track}."
+                ? $"SuperFlick direction → {GetSuperFlickTargetBankLabel(note)} (attr {note.Attr}), tick {note.Tick}, track {note.Track}."
                 : holdEndNote is not null
                     ? $"Selected hold end: tick {note.EndTick}, track {note.Track}; drag to resize."
                     : $"Selected note: tick {note.Tick}  track {note.Track}  attr {note.Attr}; drag to move.";
@@ -8035,7 +8036,7 @@ public sealed partial class Playfield
         _ => bank
     };
 
-    private static string GetEditorSuperFlickTargetLabel(ChartEvent ev)
+    private static string GetSuperFlickTargetBankLabel(ChartEvent ev)
     {
         var sourceBank = ev.GetSuperFlickSourceBank();
         var targetBank = (ev.Attr, sourceBank) switch
@@ -9891,7 +9892,7 @@ public sealed partial class Playfield
             var ev = _orderedRenderableEvents[eventIndex];
             if (!IsRenderableNoteEvent(ev))
                 continue;
-            if (_compact && _gameplayMode && !IsActiveEvent(ev, currentState))
+            if (_compact && UsesInteractiveGameplayRendering && !IsActiveEvent(ev, currentState))
                 continue;
             if (!ShouldIncludeRenderableEvent(ev, currentState))
                 continue;

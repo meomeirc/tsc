@@ -37,11 +37,10 @@ public sealed class GameConfig
     public static int NormalizeMaxFrameRate(int value)
         => value <= 0 ? 0 : Math.Clamp(value, 1, 1000);
 
-    // Timing feedback visibility thresholds. The indicators are shown only when
-    // the absolute hit offset is greater than these values. A default of 25ms
-    // keeps them hidden for the entire current Perfect+ window (<= 25ms).
-    public float EarlyLateMinimumOffsetMs { get; set; } = 25.0f;
-    public float TimingOffsetMinimumOffsetMs { get; set; } = 25.0f;
+    // Timing feedback visibility thresholds are judgement tiers. A selected
+    // tier also includes every worse judgement (for example GOOD includes MISS).
+    public string EarlyLateJudgementThreshold { get; set; } = "perfect";
+    public string TimingOffsetJudgementThreshold { get; set; } = "perfect";
 
     // Song preview-video visualizer settings are editor preferences, shared by
     // the live preview and exported video. Defaults preserve the original look.
@@ -52,6 +51,16 @@ public sealed class GameConfig
     public int PreviewVideoVisualizerGap { get; set; } = 2;
     public int PreviewVideoVisualizerImagePulse { get; set; } = 0;
     public int PreviewVideoVisualizerFftSize { get; set; } = 2048;
+
+    public static string NormalizeJudgementThreshold(string? value)
+        => value?.Trim().ToLowerInvariant() switch
+        {
+            "perfect_plus" or "perfect+" or "p+" => "perfect_plus",
+            "perfect" or "p" => "perfect",
+            "good" or "g" => "good",
+            "miss" or "m" => "miss",
+            _ => "perfect"
+        };
 
     public static string NormalizeScrollMode(string? value)
         => value?.Trim().ToLowerInvariant() switch
@@ -231,19 +240,29 @@ public sealed class SkinSettingsView
         }
     }
 
-    public double early_late_minimum_offset_ms
+    public string early_late_judgement_threshold
     {
-        get => _config.EarlyLateMinimumOffsetMs;
-        set => SetFloat(_config.EarlyLateMinimumOffsetMs, (float)value, 0.0f, float.MaxValue, v => _config.EarlyLateMinimumOffsetMs = v);
+        get => GameConfig.NormalizeJudgementThreshold(_config.EarlyLateJudgementThreshold);
+        set => SetJudgementThreshold(_config.EarlyLateJudgementThreshold, value, v => _config.EarlyLateJudgementThreshold = v);
     }
 
-    public double timing_offset_minimum_offset_ms
+    public string timing_offset_judgement_threshold
     {
-        get => _config.TimingOffsetMinimumOffsetMs;
-        set => SetFloat(_config.TimingOffsetMinimumOffsetMs, (float)value, 0.0f, float.MaxValue, v => _config.TimingOffsetMinimumOffsetMs = v);
+        get => GameConfig.NormalizeJudgementThreshold(_config.TimingOffsetJudgementThreshold);
+        set => SetJudgementThreshold(_config.TimingOffsetJudgementThreshold, value, v => _config.TimingOffsetJudgementThreshold = v);
     }
 
     public void save() => _save();
+
+    private void SetJudgementThreshold(string current, string? value, Action<string> apply)
+    {
+        var normalized = GameConfig.NormalizeJudgementThreshold(value);
+        if (!string.Equals(GameConfig.NormalizeJudgementThreshold(current), normalized, StringComparison.Ordinal))
+        {
+            apply(normalized);
+            _save();
+        }
+    }
 
     private void SetFloat(float current, float value, float min, float max, Action<float> apply)
     {

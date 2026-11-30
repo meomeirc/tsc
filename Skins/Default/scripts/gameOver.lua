@@ -30,7 +30,7 @@ local stage_font = nil
 
 local POP_TIME = 0.32
 local START_SCALE = 2.1
-local FOOTER_SIZE = 28
+local FOOTER_SIZE = 19
 local FOOTER_HEIGHT_RATIO = 0.034
 
 local function clamp(value, low, high)
@@ -81,7 +81,7 @@ function render(continue_keybind, retry_keybind)
     })
     draw.text("GAME OVER", {
         x = width * 0.5, y = height * 0.43,
-        size = 256 * ref * scale,
+        size = 171 * ref * scale,
         color = "#FFFFFF", alpha = alpha,
         font = stage_font or "Roboto-Black.ttf",
         anchor = "center", align = "center", layer = 10001,

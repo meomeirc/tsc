@@ -2749,6 +2749,9 @@ public sealed class Game1 : Game
         var wheelDelta = mouse.ScrollWheelValue - previousMouse.ScrollWheelValue;
         var logicalLineSpacing = _font is null ? 21.0 : UnicodeTextRenderer.GetLogicalLineSpacing(_font);
         var wheelPixelsPerNotch = SmoothScrollHandler.GetWheelPixelsPerNotch(logicalLineSpacing);
+        var dropdownWheelConsumed = wheelDelta != 0 &&
+            _settingsMenuRuntime.HandleUiScrollWheel(mouse.Position.X, mouse.Position.Y,
+                wheelDelta, wheelPixelsPerNotch);
         var settingsRowsForScroll = KeybindSettings.GetUiRows(_keybindCategory, _keybindEditorSubcategory);
         var keybindScrollMetrics = GetSettingsKeybindScrollMetrics(settingsRowsForScroll.Count);
         _keybindScrollState.SetMaximum(Math.Max(0.0, keybindScrollMetrics.ContentExtent - keybindScrollMetrics.ViewportExtent));
@@ -2840,7 +2843,7 @@ public sealed class Game1 : Game
 
         if (!handlingKeybindCapture && _keybindCaptureAction is null && _settingsKeybindsOpen)
         {
-            if (wheelDelta != 0)
+            if (wheelDelta != 0 && !dropdownWheelConsumed)
                 _keybindScrollState.HandleWheel(wheelDelta, wheelPixelsPerNotch);
             if (KeybindSettings.IsPressed("menu_up"))
                 _keybindScrollState.ScrollBy(-keybindScrollMetrics.RowPitch);
@@ -2849,12 +2852,12 @@ public sealed class Game1 : Game
         }
         else if (_settingsSkinDropdownOpen)
         {
-            if (wheelDelta != 0)
+            if (wheelDelta != 0 && !dropdownWheelConsumed)
                 _skinDropdownScrollState.HandleWheel(wheelDelta, wheelPixelsPerNotch);
         }
         else if (string.Equals(_settingsTab, "skin", StringComparison.OrdinalIgnoreCase))
         {
-            if (wheelDelta != 0)
+            if (wheelDelta != 0 && !dropdownWheelConsumed)
                 _settingsSkinScrollState.HandleWheel(wheelDelta, wheelPixelsPerNotch);
             if (KeybindSettings.IsPressed("menu_up"))
                 _settingsSkinScrollState.ScrollBy(-skinSettingsScrollMetrics.RowPitch);
@@ -3059,6 +3062,28 @@ public sealed class Game1 : Game
             "DesktopVK" => "WindowsDX12",
             _ => "DesktopGL"
         };
+
+    private void SetGraphicsApiSetting(string requestedApi)
+    {
+        var config = _skin?.GameConfig;
+        if (config is null)
+            return;
+
+        var previousApi = config.GraphicsApi;
+        config.GraphicsApi = GameConfig.NormalizeGraphicsApi(requestedApi);
+        try
+        {
+            SkinConfigStore.SaveGameConfig(UserDataPaths.GameConfigPath, config);
+            var apiName = GetGraphicsApiDisplayName(config.GraphicsApi);
+            _errorMessage = $"Graphics API set to {apiName}. Leave Settings to restart TSC.";
+        }
+        catch (Exception ex)
+        {
+            config.GraphicsApi = previousApi;
+            _errorMessage = $"Could not save graphics API: {ex.Message}";
+            Program.LogFatal("GRAPHICS_API_SAVE", ex);
+        }
+    }
 
     private static string GetGraphicsApiDisplayName(string? value)
         => GameConfig.NormalizeGraphicsApi(value) switch
@@ -3350,8 +3375,6 @@ public sealed class Game1 : Game
         "link_volume" => "setting_link_volume_value",
         "lane_switch_volume" => "setting_lane_switch_volume_value",
         "metronome_volume" => "setting_metronome_volume_value",
-        "early_late_minimum_offset_ms" => "setting_early_late_value",
-        "timing_offset_minimum_offset_ms" => "setting_timing_offset_value",
         "max_frame_rate" => "setting_max_frame_rate_value",
         _ => string.Empty
     };
@@ -3573,11 +3596,26 @@ public sealed class Game1 : Game
                 ReloadActiveSkinFromSettings();
             return;
         }
+        const string setSkinChoicePrefix = "set_skin_choice:";
+        if (name.StartsWith(setSkinChoicePrefix, StringComparison.Ordinal) &&
+            action.Value is string selectedSkinChoice)
+        {
+            var settingId = name[setSkinChoicePrefix.Length..];
+            if (_settingsMenuRuntime.SetSkinDisplayChoice(settingId, selectedSkinChoice))
+                ReloadActiveSkinFromSettings();
+            return;
+        }
 
         if (name == "toggle_vsync")
         {
             var enabled = _skin?.GameConfig.VSync ?? false;
             _settingsMenuRuntime.SetGameSetting("vsync", !enabled);
+            return;
+        }
+
+        if (name == "set_display_mode" && action.Value is string selectedDisplayMode)
+        {
+            ApplyDisplayMode(GameConfig.NormalizeDisplayMode(selectedDisplayMode), persistConfiguration: true);
             return;
         }
 
@@ -3594,26 +3632,29 @@ public sealed class Game1 : Game
             return;
         }
 
+        if (name == "set_graphics_api" && action.Value is string selectedGraphicsApi)
+        {
+            SetGraphicsApiSetting(selectedGraphicsApi);
+            return;
+        }
+        if (name == "set_early_late_judgement_threshold" && action.Value is string earlyLateThreshold)
+        {
+            _settingsMenuRuntime.SetGameSetting("early_late_judgement_threshold", earlyLateThreshold);
+            return;
+        }
+
+        if (name == "set_timing_offset_judgement_threshold" && action.Value is string timingOffsetThreshold)
+        {
+            _settingsMenuRuntime.SetGameSetting("timing_offset_judgement_threshold", timingOffsetThreshold);
+            return;
+        }
+
+
         if (name == "toggle_graphics_api")
         {
             var config = _skin?.GameConfig;
-            if (config is null)
-                return;
-
-            var previousApi = config.GraphicsApi;
-            config.GraphicsApi = NextGraphicsApi(config.GraphicsApi);
-            try
-            {
-                SkinConfigStore.SaveGameConfig(UserDataPaths.GameConfigPath, config);
-                var apiName = GetGraphicsApiDisplayName(config.GraphicsApi);
-                _errorMessage = $"Graphics API set to {apiName}. Leave Settings to restart TSC.";
-            }
-            catch (Exception ex)
-            {
-                config.GraphicsApi = previousApi;
-                _errorMessage = $"Could not save graphics API: {ex.Message}";
-                Program.LogFatal("GRAPHICS_API_SAVE", ex);
-            }
+            if (config is not null)
+                SetGraphicsApiSetting(NextGraphicsApi(config.GraphicsApi));
             return;
         }
 
@@ -3879,8 +3920,6 @@ public sealed class Game1 : Game
             "link_volume" => (config.LinkVolume * 100.0f).ToString("0.##", CultureInfo.InvariantCulture),
             "lane_switch_volume" => (config.LaneSwitchVolume * 100.0f).ToString("0.##", CultureInfo.InvariantCulture),
             "metronome_volume" => (config.MetronomeVolume * 100.0f).ToString("0.##", CultureInfo.InvariantCulture),
-            "early_late_minimum_offset_ms" => config.EarlyLateMinimumOffsetMs.ToString("0.##", CultureInfo.InvariantCulture),
-            "timing_offset_minimum_offset_ms" => config.TimingOffsetMinimumOffsetMs.ToString("0.##", CultureInfo.InvariantCulture),
             "max_frame_rate" => config.MaxFrameRate.ToString(CultureInfo.InvariantCulture),
             _ => string.Empty
         };
@@ -3913,8 +3952,6 @@ public sealed class Game1 : Game
             value = Math.Clamp(value, 0.25, 9.0);
         else if (settingKey is "music_volume" or "tap_volume" or "link_volume" or "lane_switch_volume" or "metronome_volume")
             value = Math.Clamp(value / 100.0, 0.0, 1.0);
-        else if (settingKey is "early_late_minimum_offset_ms" or "timing_offset_minimum_offset_ms")
-            value = Math.Clamp(value, 0.0, 250.0);
         else if (settingKey == "max_frame_rate")
             value = Math.Clamp(value, 0.0, 1000.0);
 

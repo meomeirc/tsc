@@ -23,6 +23,29 @@ public sealed partial class Playfield
         return BankEdges(side, bank);
     }
 
+    private float GetSuperFlickWarningOuterEdgeScreenX(string side)
+    {
+        if (_superFlickWarningEdgeCache.TryGetValue(side, out var cached))
+            return cached;
+
+        // Forward is the outermost bank on both sides in the full three-bank
+        // layout. Use its neutral judge-plane surface so the HUD warning remains
+        // anchored to the lane's resting position instead of following an active
+        // bank-switch rotation.
+        const string outermostBank = "Forward";
+        var edges = _projection.LaneBankEdgesNormalized(side, outermostBank);
+        var outerEdge = side.Equals("left", StringComparison.OrdinalIgnoreCase)
+            ? edges.Left
+            : edges.Right;
+        var surface = _projection.BuildBankSurfaceNeutral(side, outermostBank);
+        var context = _projection.BuildStandingNoteTravelContext(
+            surface, outerEdge, side, outermostBank);
+        var basis = _projection.BuildStandingNoteBasis(context, 0f);
+        var screen = _projection.ScreenPositionFromCameraSpace(basis.Center);
+        _superFlickWarningEdgeCache[side] = screen.X;
+        return screen.X;
+    }
+
     private SkinPlayfieldSpriteSpanSnapshot? BuildSuperFlickSpriteSpanSnapshot(
         (float Depth, ChartEvent Event, ProjectedPoint Point, string Side, string Bank, SuperFlickFamily Family) flick,
         double currentTick)
@@ -143,7 +166,17 @@ public sealed partial class Playfield
                 axis.X * sine + axis.Y * cosine);
         }
 
-        var center = _projection.ScreenPositionFromCameraSpace(basis.Center);
+        var center = _projection.ScreenPositionFromCameraSpace(basis.Center) +
+            new Vector2(request.SpanOffsetX, request.SpanOffsetY);
+        if (MathF.Abs(request.SpanOffsetNormal) > 0.001f)
+        {
+            var normal = new Vector2(-axis.Y, axis.X);
+            if (normal.Y > 0f)
+                normal = -normal;
+            if (MathF.Abs(normal.Y) < 0.001f)
+                normal = new Vector2(0f, -1f);
+            center += normal * request.SpanOffsetNormal;
+        }
         var alpha = request.Alpha * Math.Clamp(span.BankOpacity, 0f, 1f);
         AddSkinSpriteQuad(
             request,
@@ -1571,7 +1604,36 @@ public sealed partial class Playfield
             highlight.PressedAtSeconds = -1.0;
             highlight.ReleasedAtSeconds = -1.0;
             highlight.IsAutoplay = false;
+            highlight.Judgement = "empty";
+            highlight.JudgementOffsetMs = 0.0;
+            highlight.JudgementAtSeconds = -1.0;
             highlight.RiseDepth = 0f;
+        }
+    }
+
+    private void SetLaneHighlightJudgement(int track, JudgementTier tier, double offsetMs)
+    {
+        if ((uint)track >= (uint)_laneHighlights.Length)
+            return;
+
+        var highlight = _laneHighlights[track];
+        highlight.Judgement = tier switch
+        {
+            JudgementTier.PerfectPlus => "perfect_plus",
+            JudgementTier.Perfect => "perfect",
+            JudgementTier.Good => "good",
+            _ => "miss"
+        };
+        highlight.JudgementOffsetMs = offsetMs;
+        highlight.JudgementAtSeconds = _uiTimeSeconds;
+
+        // Judged events without a held input still produce a short result-colored
+        // flash. If the track is held, its existing press/release animation owns
+        // the highlight and simply adopts the new judgement tint.
+        if (!highlight.Held && !highlight.AutoplayHeld)
+        {
+            highlight.PressedAtSeconds = _uiTimeSeconds;
+            highlight.ReleasedAtSeconds = _uiTimeSeconds;
         }
     }
 
@@ -1631,7 +1693,16 @@ public sealed partial class Playfield
                 // renderer receives only the input transition timestamp and can
                 // choose any visual response it wants.
                 if (!h.Held)
+                {
                     h.PressedAtSeconds = _uiTimeSeconds;
+                    // If a note judgement was emitted earlier in this same
+                    // update, preserve it instead of replacing it with white.
+                    if (h.JudgementAtSeconds < _uiTimeSeconds - 0.000001)
+                    {
+                        h.Judgement = "empty";
+                        h.JudgementOffsetMs = 0.0;
+                    }
+                }
                 h.Held = true;
                 h.AutoplayHeld = false;
                 h.AutoplayHoldUntilSeconds = 0.0;
@@ -1710,6 +1781,9 @@ public sealed partial class Playfield
         h.Held = true;
         h.PressedAtSeconds = _uiTimeSeconds;
         h.ReleasedAtSeconds = -1.0;
+        h.Judgement = "empty";
+        h.JudgementOffsetMs = 0.0;
+        h.JudgementAtSeconds = -1.0;
         h.IsAutoplay = true;
         h.RiseDepth = 0f;
 
@@ -1850,6 +1924,10 @@ public sealed partial class Playfield
                 ownedVertices.Add(vertices);
 
                 var highlight = _laneHighlights[track];
+                var judgeLineAnchorY = Math.Clamp(
+                    judgeTravel / Math.Max(0.0001f, judgeTravel - postJudgeTravel),
+                    0f,
+                    1f);
                 geometry.Add(new SkinPlayfieldSurfaceGeometrySnapshot(
                     vertices,
                     depth,
@@ -1866,7 +1944,10 @@ public sealed partial class Playfield
                     highlight.Held,
                     highlight.IsAutoplay,
                     highlight.PressedAtSeconds,
-                    highlight.ReleasedAtSeconds));
+                    highlight.ReleasedAtSeconds,
+                    JudgeLineAnchorY: judgeLineAnchorY,
+                    Judgement: highlight.Judgement,
+                    JudgementOffsetMs: highlight.JudgementOffsetMs));
             }
         }
     }
@@ -1931,6 +2012,48 @@ public sealed partial class Playfield
         }
     }
 
+    private static float ComputeSurfaceAspectScaleY(
+        VertexPositionColorTexture[] source,
+        float judgeLineAnchorY,
+        Texture2D texture)
+    {
+        if (source.Length < 6 || texture.Width <= 0 || texture.Height <= 0)
+            return 1f;
+
+        // The source quad covers the entire visible lane plus its post-judge
+        // extension. Fit the texture to the physical track width at the judge
+        // line, rather than stretching it over that whole length.
+        var topLeft = source[0].Position;
+        var topRight = source[1].Position;
+        var bottomRight = source[2].Position;
+        var bottomLeft = source[5].Position;
+        var anchor = Math.Clamp(judgeLineAnchorY, 0f, 1f);
+        var leftAtJudge = Vector3.Lerp(topLeft, bottomLeft, anchor);
+        var rightAtJudge = Vector3.Lerp(topRight, bottomRight, anchor);
+        var across = rightAtJudge - leftAtJudge;
+        var acrossLength = across.Length();
+        if (!float.IsFinite(acrossLength) || acrossLength <= 0.0001f)
+            return 1f;
+
+        var topCenter = (topLeft + topRight) * 0.5f;
+        var bottomCenter = (bottomLeft + bottomRight) * 0.5f;
+        var along = bottomCenter - topCenter;
+        var acrossDirection = across / acrossLength;
+        // Use the lane-plane component perpendicular to its across axis so the
+        // texture's world-space aspect remains stable on angled bank surfaces.
+        var alongPerpendicular = along - acrossDirection * Vector3.Dot(along, acrossDirection);
+        var fullLength = alongPerpendicular.Length();
+        if (!float.IsFinite(fullLength) || fullLength <= 0.0001f)
+            return 1f;
+
+        var textureAspect = texture.Width / (float)texture.Height;
+        if (!float.IsFinite(textureAspect) || textureAspect <= 0.0001f)
+            return 1f;
+
+        var desiredLength = acrossLength / textureAspect;
+        return Math.Clamp(desiredLength / fullLength, 0.001f, 100f);
+    }
+
     private void DrawSkinPlayfieldSurfaceEffectRequests()
     {
         var requests = _skinRuntime.PlayfieldSurfaceDrawRequests;
@@ -1988,11 +2111,18 @@ public sealed partial class Playfield
                 {
                     // Lane highlights follow a perspective-projected bank surface.
                     // Remap their UVs over the two actual lane edges so release
-                    // scaling scrolls along the lane without peeling off it.
+                    // scaling stays on the lane instead of peeling away from it.
+                    var scaleY = request.ScaleY;
+                    if (request.PreserveAspectRatio && request.Asset is not null)
+                    {
+                        scaleY *= ComputeSurfaceAspectScaleY(
+                            source, snapshot.JudgeLineAnchorY, request.Asset.Texture);
+                    }
+
                     TransformPlayfieldQuadOnSurface(
                         vertices,
                         request.ScaleX,
-                        request.ScaleY,
+                        scaleY,
                         request.OffsetX,
                         request.OffsetY,
                         request.AnchorX,

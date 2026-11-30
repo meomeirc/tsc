@@ -44,6 +44,8 @@ public sealed partial class Playfield
 #endif
 
         var tier = GetJudgementTier(offsetMs);
+        if (eventForScore is not null)
+            SetLaneHighlightJudgement(eventForScore.Track, tier, offsetMs);
         ApplyJudgement(tier, offsetMs, eventForScore);
         RecordHitDelta(offsetMs, tier);
         RecordAccuracy(tier, offsetMs, eventForScore);
@@ -83,8 +85,16 @@ public sealed partial class Playfield
         return JudgementTier.Miss;
     }
 
-    private void ShowJudgement(JudgementTier tier, ChartEvent? eventForScore = null)
+    private void ShowJudgement(
+        JudgementTier tier,
+        ChartEvent? eventForScore = null,
+        double? laneHighlightOffsetMs = null)
     {
+        if (eventForScore is not null)
+        {
+            var offsetMs = laneHighlightOffsetMs ?? GetCurrentOffsetMs(eventForScore) ?? 0.0;
+            SetLaneHighlightJudgement(eventForScore.Track, tier, offsetMs);
+        }
         ApplyJudgement(tier, null, eventForScore);
         if (tier != JudgementTier.Miss && eventForScore is not null)
             AwardEventScore(eventForScore, tier);
@@ -511,6 +521,7 @@ public sealed partial class Playfield
             BeginHardGaugeGameOver();
         if (ev is not null)
         {
+            SetLaneHighlightJudgement(ev.Track, JudgementTier.Miss, offsetMs ?? 0.0);
             RefreshSkinGameState();
             _skinRuntime.OnNoteMiss(BuildSkinNoteView(ev, hit: false, missed: true), offsetMs ?? 0.0);
             _skinRuntime.OnComboChanged(_combo);

@@ -56,7 +56,7 @@ local CHART_PANEL_STYLE = {
     stream_color = "#FF6991",
     travel_color = "#E6CD55",
     border_width = 1.6,
-    header_size = 15,
+    header_size = 10,
     background_bleed = 2,
 }
 
@@ -64,19 +64,19 @@ local CHART_PANEL_STYLE = {
 local LAYOUT = {
     selected_panel = {
         x = 0, y = 0, anchor = "top-left", width = 655, scale = 0.86,
-        empty_title = { x = 32, y = 48, anchor = "left", size = 41 },
+        empty_title = { x = 32, y = 48, anchor = "left", size = 27 },
         art_inset = 0, art_max_size = 655, metadata_height = 150,
         series = { x = 29, y = 18, anchor = "left", max_chars = 34 },
-        title = { x = 29, y = 51, anchor = "left", size = 50, max_chars = 24 },
-        artist = { x = 29, y = 103, anchor = "left", size = 32, max_chars = 34 },
-        bpm_label = { right = 142, y = 104, anchor = "left", size = 24 },
-        bpm_value = { right = 94, y = 104, anchor = "left", size = 42 },
-        tabs = { anchor = "top-left", top_gap = 5, width = 131, height = 72, gap = 2, label_y = 36, label_size = 34 },
+        title = { x = 29, y = 51, anchor = "left", size = 33, max_chars = 24 },
+        artist = { x = 29, y = 103, anchor = "left", size = 21, max_chars = 34 },
+        bpm_label = { right = 142, y = 104, anchor = "left", size = 16 },
+        bpm_value = { right = 94, y = 104, anchor = "left", size = 28 },
+        tabs = { anchor = "top-left", top_gap = 5, width = 131, height = 72, gap = 2, label_y = 36, label_size = 23 },
         score = {
             anchor = "center", height = 205,
-            label_size = 42,
+            label_size = 28,
             horizontal_padding = 20, vertical_padding = 20,
-            label_value_gap = 2, value_size = 90,
+            label_value_gap = 2, value_size = 60,
         },
 -- Minimum breathing room reserved for the ACC/GRADE/CLEAR block.
         min_stats_height = 155,
@@ -89,7 +89,7 @@ local LAYOUT = {
             value_y = 104,
             grade_value_y = 104,
             clear_value_y = 104,
-            label_size = 31, accuracy_size = 64, grade_size = 64, clear_size = 62,
+            label_size = 21, accuracy_size = 43, grade_size = 43, clear_size = 41,
         },
     },
     card = {
@@ -98,11 +98,11 @@ local LAYOUT = {
         bottom_reserved = 142, background_x = 94, background_right_margin = 769,
         shadow_y = 5, shadow_blur = 14,
         info_height = 66,
-        title = { x = 14, y = 252, anchor = "left", size = 28, max_chars = 22 },
-        artist = { x = 14, y = 280, anchor = "left", size = 24, max_chars = 26 },
-        series = { x = 12, y = 14, anchor = "top-left", size = 20, max_chars = 16 },
-        level = { anchor = "top-right", right = 4, top = 4, size = 41, text_x_from_right = 24.5, text_y = 25, text_size = 32 },
-        grade = { right = 14, y = 270, anchor = "right", size = 28 },
+        title = { x = 14, y = 252, anchor = "left", size = 19, max_chars = 22 },
+        artist = { x = 14, y = 280, anchor = "left", size = 16, max_chars = 26 },
+        series = { x = 12, y = 14, anchor = "top-left", size = 13, max_chars = 16 },
+        level = { anchor = "top-right", right = 4, top = 4, size = 41, text_x_from_right = 24.5, text_y = 25, text_size = 21 },
+        grade = { right = 14, y = 270, anchor = "right", size = 19 },
         selected_border = 3,
     },
     gallery = {
@@ -127,8 +127,8 @@ local LAYOUT = {
             sort = { weight = 0.38 },
             order = { weight = 0.24 },
         },
-        label_y = 20, label_size = 20,
-        value_y = 48, value_size = 28,
+        label_y = 20, label_size = 13,
+        value_y = 48, value_size = 19,
         underline_y = 82, underline_height = 3,
     },
     popups = {

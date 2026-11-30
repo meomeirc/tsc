@@ -1484,25 +1484,13 @@ public sealed partial class Playfield
                 _gameplayLaneInputEdges.Add(new GameplayLaneInputEdge
                 {
                     Action = action,
-                    Seconds = currentSeconds,
-                    IsPress = true
-                });
-            }
-            if (KeybindSettings.IsReleased(action))
-            {
-                _gameplayLaneInputEdges.Add(new GameplayLaneInputEdge
-                {
-                    Action = action,
-                    Seconds = currentSeconds,
-                    IsPress = false
+                    Seconds = currentSeconds
                 });
             }
         }
 
-        // Only a small amount of recent input history is useful for link tails.
-        // Keep enough history to cover their timing window without growing for
-        // the entire song.
-        var oldestUsefulInput = currentSeconds - Math.Max(0.5, LinkTailLeniencyWindowSeconds * 3.0);
+        // Retain only enough press history to cover the single Link Assist Window.
+        var oldestUsefulInput = currentSeconds - Math.Max(0.5, LinkAssistWindowSeconds * 3.0);
         for (var i = _gameplayLaneInputEdges.Count - 1; i >= 0; i--)
         {
             if (_gameplayLaneInputEdges[i].Seconds < oldestUsefulInput)
@@ -1520,13 +1508,20 @@ public sealed partial class Playfield
         var bestDistance = double.PositiveInfinity;
         foreach (var candidate in _gameplayLaneInputEdges)
         {
-            if (candidate.Consumed || !candidate.IsPress ||
+            if (candidate.Consumed ||
                 !string.Equals(candidate.Action, action, StringComparison.OrdinalIgnoreCase) ||
                 consumedPressedKeys.Contains(candidate.Action))
                 continue;
 
+            // A nearby note reserves this press only when its normal GOOD window
+            // contains the press and its authored timing is at least as close as
+            // the LinkTail. This prevents an on-time tail press from bleeding into
+            // a slightly-later note whose normal window happens to overlap it.
+            if (IsGameplayNoteStartPressReserved(action, candidate.Seconds, transitionSeconds))
+                continue;
+
             var distance = Math.Abs(candidate.Seconds - transitionSeconds);
-            if (distance > LinkTailLeniencyWindowSeconds + 1e-9 || distance >= bestDistance)
+            if (distance > LinkAssistWindowSeconds + 1e-9 || distance >= bestDistance)
                 continue;
 
             edge = candidate;
@@ -1538,15 +1533,12 @@ public sealed partial class Playfield
     private void ConsumeCurrentGameplayLanePressEdge(string action, double currentSeconds)
     {
         // Normal taps and hold heads consume their press edge too, so a press used
-        // for one note cannot be replayed from the history buffer to satisfy a
-        // nearby LinkTail on a later frame. This only marks the edge captured for
-        // the current input frame; earlier tail presses remain eligible until a
-        // real note has consumed them. Avoid LINQ allocations on this gameplay path.
+        // for one note cannot be replayed from history to satisfy a nearby LinkTail.
         GameplayLaneInputEdge? closest = null;
         var closestDistance = double.PositiveInfinity;
         foreach (var candidate in _gameplayLaneInputEdges)
         {
-            if (candidate.Consumed || !candidate.IsPress ||
+            if (candidate.Consumed ||
                 !string.Equals(candidate.Action, action, StringComparison.OrdinalIgnoreCase))
                 continue;
 
@@ -1562,250 +1554,187 @@ public sealed partial class Playfield
             closest.Consumed = true;
     }
 
-    private bool TryFindLinkRepressEdge(
+    private bool IsGameplayNoteStartPressReserved(
         string action,
-        double afterSeconds,
-        double deadlineSeconds,
-        HashSet<string> consumedPressedKeys,
-        out GameplayLaneInputEdge? edge)
+        double inputSeconds,
+        double linkTailTransitionSeconds)
     {
-        edge = null;
-        var earliestSeconds = double.PositiveInfinity;
-        foreach (var candidate in _gameplayLaneInputEdges)
+        if (_chart is null || _orderedRenderableEvents.Count == 0 ||
+            _eventSeconds.Count != _orderedRenderableEvents.Count)
+            return false;
+
+        // When a press overlaps both a LinkTail assist window and another note's
+        // normal GOOD window, assign it to whichever authored head is closer in
+        // time. In particular, a press timed for the LinkTail must not be handed
+        // to a slightly-later note merely because that note's normal window also
+        // happens to overlap the press. Exact ties retain ordinary-note priority.
+        var first = LowerBound(_eventSeconds, inputSeconds - GameplayHitWindowSeconds - 1e-9);
+        var last = UpperBound(_eventSeconds, inputSeconds + GameplayHitWindowSeconds + 1e-9);
+        for (var eventIndex = first; eventIndex < last; eventIndex++)
         {
-            if (candidate.Consumed || !candidate.IsPress ||
-                !string.Equals(candidate.Action, action, StringComparison.OrdinalIgnoreCase) ||
-                consumedPressedKeys.Contains(candidate.Action) ||
-                candidate.Seconds <= afterSeconds + 1e-9 ||
-                candidate.Seconds > deadlineSeconds + 1e-9 ||
-                candidate.Seconds >= earliestSeconds)
+            var ev = _orderedRenderableEvents[eventIndex];
+            if ((_chart.PlayTick > 0 && ev.Tick > _chart.PlayTick) || ev.IsSuperFlick ||
+                ev.NoteType is not (NoteType.Single or NoteType.SingleLong or NoteType.Vibrato or NoteType.LinkHead))
                 continue;
 
-            edge = candidate;
-            earliestSeconds = candidate.Seconds;
+            var key = KeyOf(ev);
+            if (_hitEvents.Contains(key) || _missedEvents.Contains(key) || _gameplayIgnoredEvents.Contains(key))
+                continue;
+
+            var matchesAction = string.Equals(
+                KeybindSettings.GetActionForTrack(ev.Track), action,
+                StringComparison.OrdinalIgnoreCase);
+#if TSC_ANDROID
+            matchesAction |= string.Equals(
+                GetAndroidTouchActionForTrack(ev.Track), action,
+                StringComparison.OrdinalIgnoreCase);
+#endif
+            if (!matchesAction || !IsActiveEvent(ev, _gameplayState))
+                continue;
+
+            var noteDistance = Math.Abs(_eventSeconds[eventIndex] - inputSeconds);
+            var linkTailDistance = Math.Abs(linkTailTransitionSeconds - inputSeconds);
+            if (noteDistance <= GameplayHitWindowSeconds + 1e-9 &&
+                noteDistance <= linkTailDistance + 1e-9)
+                return true;
         }
 
-        return edge is not null;
+        return false;
     }
 
-    private bool TryFindLinkReleaseEdge(
-        string action,
-        double afterSeconds,
-        double deadlineSeconds,
-        out GameplayLaneInputEdge? edge)
+    private void ConsumeAlreadyJudgedLinkTailPressEdges(
+        double currentSeconds,
+        HashSet<string> consumedPressedKeys,
+        GearState frameGameplayState)
     {
-        edge = null;
-        var earliestReleaseSeconds = double.PositiveInfinity;
-        foreach (var candidate in _gameplayLaneInputEdges)
+        if (_gameplayLaneInputEdges.Count == 0 ||
+            _eventSeconds.Count == 0 ||
+            _eventSeconds.Count != _orderedRenderableEvents.Count)
+            return;
+
+        // A LinkHead/LinkTail may auto-judge its next LinkTail before the player
+        // physically presses that destination lane. A later physical press near
+        // that already-judged tail belongs to the tail: reserve the edge and use
+        // it to refresh the press-owned assist window before nearby notes or the
+        // early-press miss detector can reuse it. Keep closer-note priority.
+        foreach (var edge in _gameplayLaneInputEdges)
         {
-            if (candidate.IsPress ||
-                !string.Equals(candidate.Action, action, StringComparison.OrdinalIgnoreCase) ||
-                candidate.Seconds <= afterSeconds + 1e-9 ||
-                candidate.Seconds > deadlineSeconds + 1e-9 ||
-                candidate.Seconds >= earliestReleaseSeconds)
+            if (edge.Consumed)
                 continue;
 
-            edge = candidate;
-            earliestReleaseSeconds = candidate.Seconds;
-        }
+            var first = LowerBound(_eventSeconds, edge.Seconds - LinkAssistWindowSeconds - 1e-9);
+            var last = UpperBound(_eventSeconds, edge.Seconds + LinkAssistWindowSeconds + 1e-9);
+            var closestTailDistance = double.PositiveInfinity;
+            var closestTailSeconds = 0.0;
+            ChartEvent? closestTail = null;
 
-        return edge is not null;
+            for (var eventIndex = first; eventIndex < last; eventIndex++)
+            {
+                var candidate = _orderedRenderableEvents[eventIndex];
+                if (candidate.NoteType != NoteType.LinkTail ||
+                    !_hitEvents.Contains(KeyOf(candidate)) ||
+                    !IsActiveEvent(candidate, frameGameplayState))
+                    continue;
+
+                var matchesAction = string.Equals(
+                    KeybindSettings.GetActionForTrack(candidate.Track), edge.Action,
+                    StringComparison.OrdinalIgnoreCase);
+#if TSC_ANDROID
+                matchesAction |= string.Equals(
+                    GetAndroidTouchActionForTrack(candidate.Track), edge.Action,
+                    StringComparison.OrdinalIgnoreCase);
+#endif
+                if (!matchesAction)
+                    continue;
+
+                var distance = Math.Abs(_eventSeconds[eventIndex] - edge.Seconds);
+                if (distance > LinkAssistWindowSeconds + 1e-9 || distance >= closestTailDistance)
+                    continue;
+
+                closestTailDistance = distance;
+                closestTailSeconds = _eventSeconds[eventIndex];
+                closestTail = candidate;
+            }
+
+            if (closestTail is null ||
+                IsGameplayNoteStartPressReserved(edge.Action, edge.Seconds, closestTailSeconds))
+                continue;
+
+            // A LinkTail may already have been auto-judged by an earlier press.
+            // A fresh physical press on that tail explicitly refreshes the assist
+            // window. The auto-judgement itself never refreshes it.
+            var root = FindLinkRootHead(closestTail);
+            if (root is not null &&
+                _holdStates.TryGetValue(KeyOf(root), out var runtime) &&
+                runtime.Started && !runtime.Dropped && !runtime.Completed)
+            {
+                for (var nodeIndex = 1;
+                     nodeIndex <= runtime.CurrentNodeIndex && nodeIndex < runtime.ChainNodes.Count;
+                     nodeIndex++)
+                {
+                    if (!ReferenceEquals(runtime.ChainNodes[nodeIndex], closestTail))
+                        continue;
+                    runtime.CurrentNodeAssistPressSeconds = edge.Seconds;
+                    // LinkTail judgement inherits the chain head's result. Keep
+                    // that same tint/direction when the player physically presses
+                    // a tail that was already accepted by the assist window.
+                    SetLaneHighlightJudgement(
+                        closestTail.Track,
+                        runtime.StartJudgement,
+                        runtime.StartOffsetMs);
+                    break;
+                }
+            }
+
+            edge.Consumed = true;
+            if (Math.Abs(edge.Seconds - currentSeconds) <= 1e-6)
+                consumedPressedKeys.Add(edge.Action);
+        }
     }
 
     private bool TryConsumeLinkTailInput(
-        HoldRuntime runtime,
-        ChartEvent currentNode,
         ChartEvent nextNode,
         double transitionSeconds,
+        double currentSeconds,
         HashSet<string> consumedPressedKeys,
-        out int inputTrack,
-        out bool usedCorrection,
         out string inputAction,
         out double inputSeconds)
     {
-        inputTrack = nextNode.Track;
-        usedCorrection = false;
         inputAction = string.Empty;
         inputSeconds = transitionSeconds;
 
-        // First prefer the correctly mapped destination lane. Input history lets
-        // Same-tick horizontal connections can use a destination press from the
-        // wider LinkTail leniency window, even if it arrived just before the head.
         var expectedAction = KeybindSettings.GetActionForTrack(nextNode.Track);
-        if (expectedAction is not null && TryFindLinkPressEdge(
-                expectedAction, transitionSeconds, consumedPressedKeys, out var expectedEdge) &&
+        if (!string.IsNullOrWhiteSpace(expectedAction) &&
+            TryFindLinkPressEdge(expectedAction, transitionSeconds, consumedPressedKeys, out var expectedEdge) &&
             expectedEdge is not null)
         {
             expectedEdge.Consumed = true;
-            inputTrack = nextNode.Track;
             inputAction = expectedAction;
             inputSeconds = expectedEdge.Seconds;
             consumedPressedKeys.Add(expectedAction);
             return true;
         }
 
-        // A same-bank wrong-lane press can temporarily bridge a lane switch. The
-        // authored lane must still be reached before the LinkTail leniency window closes.
-        var targetPosition = GearState.Position(nextNode.Track);
-        var currentInputTrack = ResolveHoldInputTrack(runtime, currentNode);
-        GameplayLaneInputEdge? bestCorrectionEdge = null;
-        var bestCorrectionTrack = -1;
-        var bestCorrectionDistance = double.PositiveInfinity;
-        if (targetPosition is not null)
+#if TSC_ANDROID
+        // Touch presses do not pass through the keyboard edge buffer. Apply the
+        // exact same assist window and note-head reservation to the current touch.
+        var touchAction = GetAndroidTouchActionForTrack(nextNode.Track);
+        if (!string.IsNullOrWhiteSpace(touchAction) &&
+            !consumedPressedKeys.Contains(touchAction) &&
+            IsAndroidTouchTrackPressed(nextNode.Track) &&
+            !IsAndroidTouchTrackInputConsumed(nextNode.Track, consumedPressedKeys) &&
+            !IsGameplayNoteStartPressReserved(touchAction, currentSeconds, transitionSeconds) &&
+            Math.Abs(currentSeconds - transitionSeconds) <= LinkAssistWindowSeconds + 1e-9)
         {
-            for (var candidateTrack = 0; candidateTrack < 16; candidateTrack++)
-            {
-                if (candidateTrack == nextNode.Track || candidateTrack == currentInputTrack)
-                    continue;
-
-                var candidatePosition = GearState.Position(candidateTrack);
-                if (candidatePosition is null ||
-                    !string.Equals(candidatePosition.Value.Side, targetPosition.Value.Side, StringComparison.OrdinalIgnoreCase) ||
-                    !string.Equals(candidatePosition.Value.Bank, targetPosition.Value.Bank, StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                var candidateAction = KeybindSettings.GetActionForTrack(candidateTrack);
-                if (string.IsNullOrWhiteSpace(candidateAction) ||
-                    string.Equals(candidateAction, expectedAction, StringComparison.OrdinalIgnoreCase) ||
-                    !TryFindLinkPressEdge(candidateAction, transitionSeconds, consumedPressedKeys, out var correctionEdge) ||
-                    correctionEdge is null)
-                    continue;
-
-                var distance = Math.Abs(correctionEdge.Seconds - transitionSeconds);
-                if (distance >= bestCorrectionDistance)
-                    continue;
-
-                bestCorrectionDistance = distance;
-                bestCorrectionEdge = correctionEdge;
-                bestCorrectionTrack = candidateTrack;
-                inputAction = candidateAction;
-            }
-        }
-
-        if (bestCorrectionEdge is not null && bestCorrectionTrack >= 0)
-        {
-            bestCorrectionEdge.Consumed = true;
-            inputTrack = bestCorrectionTrack;
-            usedCorrection = true;
-            inputSeconds = bestCorrectionEdge.Seconds;
-            consumedPressedKeys.Add(inputAction);
+            ConsumeAndroidTouchTrackInput(nextNode.Track, currentSeconds, consumedPressedKeys);
+            consumedPressedKeys.Add(touchAction);
+            inputAction = touchAction;
+            inputSeconds = currentSeconds;
             return true;
         }
+#endif
 
-        // A release is not a LinkTail hit. It only means the player may be
-        // switching lanes; UpdateHoldRuntime keeps the chain alive through the
-        // LinkTail's timing window and judges it only when a lane press is found.
         return false;
-    }
-
-    private bool UpdateLinkTailRepressGrace(
-        HoldRuntime runtime,
-        double currentSeconds,
-        HashSet<string> consumedPressedKeys)
-    {
-        if (runtime.LinkTailRepressDeadlineSeconds is not double deadline)
-            return true;
-
-        var nodes = runtime.ChainNodes;
-        var nodeIndex = Math.Clamp(runtime.CurrentNodeIndex, 0, nodes.Count - 1);
-        var currentNode = nodes[nodeIndex];
-        if (_tempo is null)
-            return true;
-
-        var transitionSeconds = _tempo.TickToSeconds(currentNode.Tick);
-        if (currentNode.NoteType != NoteType.LinkTail)
-        {
-            runtime.LinkTailRepressDeadlineSeconds = null;
-            runtime.LinkTailRepressPending = false;
-            return true;
-        }
-
-        var trackIsDown = IsTrackKeyDown(currentNode.Track);
-        var action = KeybindSettings.GetActionForTrack(currentNode.Track);
-        if (!string.IsNullOrWhiteSpace(action))
-        {
-            // The overshoot qualification window is fixed to the tail's original
-            // timing window. Each qualifying release adds another full leniency
-            // window to the current deadline; releases in already-earned recovery
-            // time still require a re-press, but cannot earn further time.
-            var originalEarlyEdgeSeconds =
-                transitionSeconds - LinkTailLeniencyWindowSeconds;
-            var originalLateEdgeSeconds =
-                transitionSeconds + LinkTailLeniencyWindowSeconds;
-
-            // Walk buffered input edges in order. A release starts a retry; a new
-            // press satisfies it. Advancing the cursor on both edges lets the same
-            // tail earn another recovery window after each fresh overshoot, without
-            // processing the same release more than once.
-            while (true)
-            {
-                if (!runtime.LinkTailRepressPending)
-                {
-                    if (!TryFindLinkReleaseEdge(
-                            action,
-                            runtime.LinkTailLastPressSeconds,
-                            deadline,
-                            out var releaseEdge) ||
-                        releaseEdge is null)
-                        break;
-
-                    runtime.LinkTailLastPressSeconds = releaseEdge.Seconds;
-                    runtime.LinkTailRepressPending = true;
-                    runtime.AllowUnheldUntilNextTailWindow = true;
-
-                    if (releaseEdge.Seconds >= originalEarlyEdgeSeconds - 1e-9 &&
-                        releaseEdge.Seconds <= originalLateEdgeSeconds + 1e-9)
-                    {
-                        deadline += LinkTailLeniencyWindowSeconds;
-                        runtime.LinkTailRepressDeadlineSeconds = deadline;
-                    }
-                }
-                else
-                {
-                    // Search after the release and use the current (possibly
-                    // extended) deadline. A quick buffered return can therefore
-                    // recover immediately, and another later release can earn time.
-                    if (!TryFindLinkRepressEdge(
-                            action,
-                            runtime.LinkTailLastPressSeconds,
-                            deadline,
-                            consumedPressedKeys,
-                            out var repressEdge) ||
-                        repressEdge is null)
-                        break;
-
-                    repressEdge.Consumed = true;
-                    runtime.LinkTailLastPressSeconds = repressEdge.Seconds;
-                    consumedPressedKeys.Add(action!);
-                    runtime.LinkTailRepressPending = false;
-                    runtime.AllowUnheldUntilNextTailWindow = !trackIsDown;
-                }
-            }
-        }
-
-        if (currentSeconds <= deadline + 1e-9)
-            return true;
-
-        var repressWasMissed = runtime.LinkTailRepressPending;
-        runtime.LinkTailRepressDeadlineSeconds = null;
-        runtime.LinkTailRepressPending = false;
-        if (repressWasMissed)
-        {
-            if (runtime.CurrentNodeIndex + 1 >= nodes.Count)
-            {
-                // A terminal tail has no later tail window to switch into. It
-                // must be re-pressed before its original or earned recovery deadline.
-                DropHold(runtime);
-                return false;
-            }
-
-            // A non-terminal chain may still move to its next authored tail.
-            // Keep the existing lane-switch grace, but do not allow a late retry
-            // of this already-expired tail.
-            runtime.AllowUnheldUntilNextTailWindow = true;
-        }
-
-        return true;
     }
 
     private void ProcessGameplayHits()
@@ -1831,9 +1760,14 @@ public sealed partial class Playfield
         var newlyStartedLinkRuntimes = _gameplayNewlyStartedLinkRuntimes;
         newlyStartedLinkRuntimes.Clear();
 
+        // A previously auto-judged LinkTail may receive a new physical press on
+        // this frame. Claim it and refresh the press-owned assist timestamp before
+        // hold chains evaluate whether another tail may auto-judge.
+        ConsumeAlreadyJudgedLinkTailPressEdges(currentSeconds, consumedPressedKeys, frameGameplayState);
+
         // First update already-started holds and link chains. Link input edges are
-        // captured before this pass so a release or a lane press within the tail
-        // window is available even when it happened one frame earlier.
+        // captured before this pass so a press within the tail window is available
+        // even when it happened one frame earlier.
         foreach (var runtime in _holdStates.Values)
         {
             if (_hardGaugeGameOverActive)
@@ -1842,6 +1776,10 @@ public sealed partial class Playfield
                 continue;
             UpdateHoldRuntime(runtime, currentSeconds, currentTick, consumedPressedKeys);
         }
+
+        // Also claim edges for tails that were auto-judged during this frame before
+        // ordinary note hits and early-miss detection can reuse those same edges.
+        ConsumeAlreadyJudgedLinkTailPressEdges(currentSeconds, consumedPressedKeys, frameGameplayState);
 
         for (var eventIndex = firstEvent; eventIndex < lastEvent; eventIndex++)
         {
@@ -2096,8 +2034,13 @@ public sealed partial class Playfield
             // two independently reachable intermediate states.
             if (_tempo is not null)
             {
-                var activationFirst = Math.Max(0, LowerBound(_eventSeconds, currentSeconds - 0.001));
-                var activationLast = Math.Min(ordered.Count, UpperBound(_eventSeconds, currentSeconds + GameplayHitWindowSeconds) + 1);
+                // Include notes whose timing windows are still open just before
+                // this switch. They were on an inactive route at their authored
+                // tick and must be ignored, not made hittable by the new bank.
+                var activationFirst = Math.Max(0, LowerBound(
+                    _eventSeconds, currentSeconds - GameplayHitWindowSeconds - 1e-9));
+                var activationLast = Math.Min(ordered.Count, UpperBound(
+                    _eventSeconds, currentSeconds + GameplayHitWindowSeconds) + 1);
                 for (var activationIndex = activationFirst; activationIndex < activationLast; activationIndex++)
                 {
                     var ev = ordered[activationIndex];
@@ -2115,13 +2058,28 @@ public sealed partial class Playfield
                     var eventSeconds = _eventSeconds[activationIndex];
 
                     // A bank switch takes effect strictly after the flick tick.
-                    // A normal note on the same tick is not playable on the newly
-                    // activated route, even when both sides switched atomically.
-                    if (!ev.IsSuperFlick && ev.Tick == pendingTick)
+                    // Notes from the newly activated bank at or before that tick
+                    // belonged to a route the player could not see when they were
+                    // authored. Ignore them even when their GOOD window is still
+                    // open at the moment the switch is judged.
+                    var precedesOrSharesSwitchTick = ev.Tick < pendingTick ||
+                        (!ev.IsSuperFlick && ev.Tick == pendingTick);
+                    if (precedesOrSharesSwitchTick)
                     {
-                        _gameplayIgnoredEvents.Add(key);
+                        if (ev.IsSuperFlick)
+                        {
+                            var superFlickKey = SuperFlickKeyOf(ev);
+                            MarkSuperFlickVisualIgnored(ordered, ev, _gameplayIgnoredEvents);
+                            _superFlickResolvedThisFrame.Add(superFlickKey);
+                            _resolvedSuperFlicks.Add(superFlickKey);
+                        }
+                        else
+                        {
+                            _gameplayIgnoredEvents.Add(key);
+                        }
+
                         if (_superFlickDebugEnabled)
-                            SuperFlickDebugLog($"JUDGEMENT IGNORE source=bank-activated-at-switch-tick eventTick={ev.Tick} track={ev.Track} type={ev.NoteType} currentTick={currentTick:0.###} before={before.LeftMode}/{before.RightMode} after={after.LeftMode}/{after.RightMode}");
+                            SuperFlickDebugLog($"JUDGEMENT IGNORE source=bank-activated-after-authored-tick eventTick={ev.Tick} track={ev.Track} type={ev.NoteType} switchTick={pendingTick} currentTick={currentTick:0.###} before={before.LeftMode}/{before.RightMode} after={after.LeftMode}/{after.RightMode}");
                         continue;
                     }
 
@@ -2164,168 +2122,69 @@ public sealed partial class Playfield
             return;
         }
 
-        // A wrong-lane correction is a one-window grace period, not a new lane
-        // assignment for the rest of the chain. If the player reaches the expected
-        // lane before the deadline, continue normally; otherwise drop after the
-        // original LinkTail window closes, even if the incorrect lane is still held.
-        if (runtime.InputCorrectionDeadlineSeconds is double correctionDeadline)
-        {
-            var expectedNode = nodes[Math.Min(runtime.CurrentNodeIndex, nodes.Count - 1)];
-            if (IsTrackKeyDown(expectedNode.Track))
-            {
-                runtime.CurrentInputTrackOverride = null;
-                runtime.InputCorrectionDeadlineSeconds = null;
-                runtime.AllowUnheldUntilNextTailWindow = false;
-            }
-            else if (currentSeconds > correctionDeadline + 1e-9)
-            {
-                DropHold(runtime);
-                return;
-            }
-        }
-
-        if (!UpdateLinkTailRepressGrace(runtime, currentSeconds, consumedPressedKeys))
-            return;
-
         var comboStep = Math.Max(1.0, _tempo.TicksPerBeat / 4.0);
         var totalEndTick = GetHoldEndTick(runtime.Root);
-
-        while (currentTick + 1e-9 >= runtime.NextComboTick && runtime.NextComboTick < totalEndTick && !runtime.Dropped && !runtime.Completed)
+        while (currentTick + 1e-9 >= runtime.NextComboTick &&
+               runtime.NextComboTick < totalEndTick &&
+               !runtime.Dropped && !runtime.Completed)
         {
             RegisterHoldTickJudgement(runtime, runtime.NextScoreTickIndex);
             runtime.NextScoreTickIndex++;
             runtime.NextComboTick += comboStep;
         }
 
+        // A link chain is a sequence of hold segments. Each LinkHead/LinkTail has
+        // one assist window: a press on the destination lane inside that window
+        // judges the next LinkTail, while a nearby preceding head can judge it
+        // automatically. No separate retry, overshoot, or wrong-lane state exists.
         while (runtime.CurrentNodeIndex + 1 < nodes.Count && !runtime.Dropped && !runtime.Completed)
         {
-            var currentNode = nodes[runtime.CurrentNodeIndex];
             var nextNode = nodes[runtime.CurrentNodeIndex + 1];
             var transitionSeconds = _tempo.TickToSeconds(nextNode.Tick);
             var deltaToTransition = currentSeconds - transitionSeconds;
 
-            var currentInputTrack = ResolveHoldInputTrack(runtime, currentNode);
-
-            // Before the destination tail enters its leniency window, the current
-            // body must still be held. Once the destination tail is actually hit,
-            // the transition below confirms this body and advances the chain.
-            if (deltaToTransition < -LinkTailLeniencyWindowSeconds - 1e-9)
-            {
-                if (!runtime.AllowUnheldUntilNextTailWindow && !IsTrackKeyDown(currentInputTrack))
-                    DropHold(runtime);
+            // Wait until the next tail's assist window opens before attempting
+            // its judgement. The active node's own assist window is also the only
+            // grace period for starting/re-establishing its hold on the authored lane.
+            if (deltaToTransition < -LinkAssistWindowSeconds - 1e-9)
                 break;
-            }
 
             if (TryConsumeLinkTailInput(
-                    runtime, currentNode, nextNode, transitionSeconds, consumedPressedKeys,
-                    out var acceptedInputTrack, out var usedCorrection, out var acceptedInputAction,
-                    out var acceptedInputSeconds))
+                    nextNode, transitionSeconds, currentSeconds, consumedPressedKeys,
+                    out var acceptedInputAction, out var acceptedInputSeconds))
             {
                 runtime.CurrentNodeIndex++;
-                // Only an actual press on the authored destination lane grants a
-                // one-tail auto-hit allowance. A temporary wrong-lane correction
-                // is not a manual hit on the LinkTail itself.
-                runtime.CanAutoHitNextLinkTail = !usedCorrection;
-                if (!usedCorrection)
-                    runtime.LastManualLinkPressSeconds = acceptedInputSeconds;
-
-                if (usedCorrection)
-                {
-                    // Keep the incorrect lane only as a temporary signal that the
-                    // correction key remains down. The authored destination lane is
-                    // still required before this LinkTail's timing window expires.
-                    runtime.CurrentInputTrackOverride = IsTrackKeyDown(acceptedInputTrack)
-                        ? acceptedInputTrack
-                        : null;
-                    runtime.InputCorrectionDeadlineSeconds = transitionSeconds + LinkTailLeniencyWindowSeconds;
-                    runtime.AllowUnheldUntilNextTailWindow = true;
-                    runtime.LinkTailRepressDeadlineSeconds = null;
-                    runtime.LinkTailRepressPending = false;
-                }
-                else
-                {
-                    runtime.CurrentInputTrackOverride = null;
-                    runtime.InputCorrectionDeadlineSeconds = null;
-                    // An early destination press completes the preceding body.
-                    // For another link segment (or a point tail), don't require
-                    // the destination lane to remain down merely to bridge the
-                    // early hit to its authored time. The next tail still has to
-                    // be hit in its own window, and explicit releases continue to
-                    // use this tail's re-press grace below. A terminal duration
-                    // body remains a real hold and still requires its lane.
-                    runtime.AllowUnheldUntilNextTailWindow =
-                        acceptedInputSeconds < transitionSeconds - 1e-9 &&
-                        (runtime.CurrentNodeIndex + 1 < nodes.Count || nextNode.Duration <= 6);
-                    // Re-press grace protects an active LinkTail body, not a
-                    // terminal point tail. A point tail has no lane hold after
-                    // its authored tick, so leaving the lane after its early hit
-                    // must not create a delayed chain-drop miss.
-                    var hasFollowingTail = runtime.CurrentNodeIndex + 1 < nodes.Count;
-                    var hasTerminalBody = !hasFollowingTail && nextNode.Duration > 6;
-                    if (hasFollowingTail || hasTerminalBody)
-                    {
-                        runtime.LinkTailRepressDeadlineSeconds = transitionSeconds + LinkTailLeniencyWindowSeconds;
-                        runtime.LinkTailLastPressSeconds = acceptedInputSeconds;
-                        runtime.LinkTailRepressPending = false;
-                    }
-                    else
-                    {
-                        runtime.LinkTailRepressDeadlineSeconds = null;
-                        runtime.LinkTailLastPressSeconds = acceptedInputSeconds;
-                        runtime.LinkTailRepressPending = false;
-                    }
-                }
+                runtime.CurrentNodeAssistPressSeconds = acceptedInputSeconds;
                 if (!string.IsNullOrWhiteSpace(acceptedInputAction))
                     consumedPressedKeys.Add(acceptedInputAction);
                 _hitEvents.Add(KeyOf(nextNode));
-                ShowJudgement(runtime.StartJudgement, nextNode);
+                ShowJudgement(runtime.StartJudgement, nextNode, runtime.StartOffsetMs);
                 PlayHitSound(nextNode);
                 runtime.NextTailSoundIndex = Math.Max(runtime.NextTailSoundIndex, runtime.CurrentNodeIndex + 1);
-
-                // A terminal LinkTail remains an authored-time endpoint. It is
-                // still completed at its actual endpoint instead of disappearing
-                // as soon as the input is accepted in the GOOD window.
                 continue;
             }
 
-            // A manual hit can also cover exactly one immediately-following tail
-            // when the manual input timestamp lies inside that tail's GOOD window.
-            // The allowance is consumed here and is deliberately not renewed by
-            // this automatic transition, so L1 -> L2 -> L3 only auto-hits L2 unless
-            // the player manually hits L2 first.
-            if (runtime.CanAutoHitNextLinkTail &&
-                Math.Abs(transitionSeconds - runtime.LastManualLinkPressSeconds) <=
-                    GameplayHitWindowSeconds + 1e-9)
+            // A physical press opens one bounded assist window. Every following
+            // LinkTail whose authored time falls inside that same window may be
+            // auto-judged, but auto-judging a tail never extends the window. Only
+            // another accepted physical press refreshes CurrentNodeAssistPressSeconds.
+            if (Math.Abs(transitionSeconds - runtime.CurrentNodeAssistPressSeconds) <=
+                LinkAssistWindowSeconds + 1e-9)
             {
                 runtime.CurrentNodeIndex++;
-                runtime.CanAutoHitNextLinkTail = false;
-                runtime.CurrentInputTrackOverride = null;
-                runtime.InputCorrectionDeadlineSeconds = null;
-                runtime.AllowUnheldUntilNextTailWindow = true;
-                runtime.LinkTailRepressDeadlineSeconds = null;
-                runtime.LinkTailRepressPending = false;
-
                 _hitEvents.Add(KeyOf(nextNode));
-                ShowJudgement(runtime.StartJudgement, nextNode);
+                ShowJudgement(runtime.StartJudgement, nextNode, runtime.StartOffsetMs);
                 PlayHitSound(nextNode);
                 runtime.NextTailSoundIndex = Math.Max(runtime.NextTailSoundIndex, runtime.CurrentNodeIndex + 1);
                 continue;
             }
 
-            if (deltaToTransition > LinkTailLeniencyWindowSeconds)
-            {
+            if (deltaToTransition > LinkAssistWindowSeconds + 1e-9)
                 DropHold(runtime);
-            }
             break;
         }
 
         if (runtime.Dropped || runtime.Completed)
-            return;
-
-        // The tail may have been accepted in the transition loop above. Give
-        // that newly active tail the same-frame chance to observe a release or
-        // a second press from the buffered input history.
-        if (!UpdateLinkTailRepressGrace(runtime, currentSeconds, consumedPressedKeys))
             return;
 
         var currentNodeAfterTransition = nodes[Math.Min(runtime.CurrentNodeIndex, nodes.Count - 1)];
@@ -2337,53 +2196,49 @@ public sealed partial class Playfield
 
         if (runtime.CurrentNodeIndex == nodes.Count - 1)
         {
-            // If the player released immediately after an early LinkTail press,
-            // wait for a fresh press on that lane until the tail's late timing
-            // boundary. Do not auto-complete the terminal hold while that retry
-            // is still pending.
-            if (runtime.LinkTailRepressPending && runtime.LinkTailRepressDeadlineSeconds.HasValue)
+            // A terminal point LinkTail has no hold body after its endpoint. It is
+            // still judged by the assist rule above, then completes at authored time.
+            if (currentNodeAfterTransition.NoteType == NoteType.LinkTail &&
+                currentNodeAfterTransition.Duration <= 6)
+            {
+                if (deltaToEnd >= 0)
+                    CompleteHold(runtime);
                 return;
+            }
 
-            // Once the end enters the GOOD window, releasing is safe, but the
-            // hold does not visually/physically complete until the actual end tick.
-            // This keeps the body clipped at judgement while it continues scrolling.
+            // Ordinary holds and duration-bearing terminal LinkTails retain normal
+            // sustain behavior; only their head judgement uses Link Assist.
             if (deltaToEnd >= 0)
             {
                 CompleteHold(runtime);
                 return;
             }
 
-            var terminalInputTrack = ResolveHoldInputTrack(runtime, currentNodeAfterTransition);
-            if (deltaToEnd < -GameplayHitWindowSeconds &&
-                !runtime.AllowUnheldUntilNextTailWindow &&
-                !IsTrackKeyDown(terminalInputTrack))
+            var headAssistWindow = currentNodeAfterTransition.NoteType is NoteType.LinkHead or NoteType.LinkTail
+                ? LinkAssistWindowSeconds
+                : GameplayHitWindowSeconds;
+            var headAssistWindowEnd = _tempo.TickToSeconds(currentNodeAfterTransition.Tick) + headAssistWindow;
+            if (currentSeconds >= headAssistWindowEnd - 1e-9 &&
+                deltaToEnd < -GameplayHitWindowSeconds - 1e-9 &&
+                !IsTrackKeyDown(currentNodeAfterTransition.Track))
                 DropHold(runtime);
             return;
         }
 
-        // A link chain may briefly have no key held before its next checkpoint,
-        // but only after the preceding tail has been accepted early. Otherwise the
-        // current segment still has to be held until the next tail window opens.
+        // A LinkHead/LinkTail can establish its hold on the authored lane until
+        // its own assist window closes. After that, the active lane must stay held
+        // until the next tail's assist window opens. This single timing rule also
+        // covers a release/re-press or a lane switch; no separate grace state is needed.
         var nextTransitionSeconds = _tempo.TickToSeconds(nodes[runtime.CurrentNodeIndex + 1].Tick);
-        var currentInputTrackAfterTransition = ResolveHoldInputTrack(runtime, currentNodeAfterTransition);
-        if (currentSeconds < nextTransitionSeconds - LinkTailLeniencyWindowSeconds - 1e-9 &&
-            !runtime.AllowUnheldUntilNextTailWindow &&
-            !IsTrackKeyDown(currentInputTrackAfterTransition))
+        var activeHeadAssistWindow = currentNodeAfterTransition.NoteType is NoteType.LinkHead or NoteType.LinkTail
+            ? LinkAssistWindowSeconds
+            : GameplayHitWindowSeconds;
+        var activeHeadAssistWindowEnd = _tempo.TickToSeconds(currentNodeAfterTransition.Tick) + activeHeadAssistWindow;
+        var nextAssistWindowStart = nextTransitionSeconds - LinkAssistWindowSeconds;
+        if (currentSeconds >= activeHeadAssistWindowEnd - 1e-9 &&
+            currentSeconds < nextAssistWindowStart - 1e-9 &&
+            !IsTrackKeyDown(currentNodeAfterTransition.Track))
             DropHold(runtime);
-    }
-
-    private int ResolveHoldInputTrack(HoldRuntime runtime, ChartEvent node)
-    {
-        // If the player has switched back to the authored lane after a correction,
-        // let that lane take over as the active hold source.
-        if (runtime.CurrentInputTrackOverride.HasValue && IsTrackKeyDown(node.Track))
-        {
-            runtime.CurrentInputTrackOverride = null;
-            runtime.InputCorrectionDeadlineSeconds = null;
-            runtime.AllowUnheldUntilNextTailWindow = false;
-        }
-
-        return runtime.CurrentInputTrackOverride ?? node.Track;
     }
 
     private void RegisterHoldTickJudgement(HoldRuntime runtime, int tickIndex)
@@ -2552,14 +2407,7 @@ public sealed partial class Playfield
         runtime.StartSeconds = _playSeconds;
         runtime.StartOffsetMs = deltaSeconds * 1000.0;
         runtime.CurrentNodeIndex = 0;
-        runtime.CurrentInputTrackOverride = null;
-        runtime.InputCorrectionDeadlineSeconds = null;
-        runtime.AllowUnheldUntilNextTailWindow = false;
-        runtime.LinkTailRepressDeadlineSeconds = null;
-        runtime.LinkTailLastPressSeconds = 0.0;
-        runtime.LinkTailRepressPending = false;
-        runtime.CanAutoHitNextLinkTail = true;
-        runtime.LastManualLinkPressSeconds = runtime.StartSeconds;
+        runtime.CurrentNodeAssistPressSeconds = runtime.StartSeconds;
         runtime.StartJudgement = RegisterHit(runtime.StartOffsetMs, runtime.Root);
         // Reserve the terminal hold-tick checkpoint. Until the hold completes or
         // drops, it is treated as an unresolved 100% result by GetAccuracyPercent().

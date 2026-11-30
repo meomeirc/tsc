@@ -16,7 +16,7 @@ local fallback_theme = {
         info = "#155A8A", info_hover = "#1D76AE", info_pressed = "#10456B",
         status_text = "#FFFFFF", error = "#FF7777", black = "#000000", transparent = { r = 0, g = 0, b = 0, a = 0 },
     },
-    sizes = { title = 38, heading = 29, button = 32, body = 24, description = 24, small = 24, tiny = 16 },
+    sizes = { title = 25, heading = 19, button = 21, body = 16, description = 16, small = 16, tiny = 11 },
     spacing = {
         page_padding = 80, content_max_width = 900, row_padding_x = 24, row_padding_y = 20,
         button_width = 320, button_height = 82, button_gap = 36,
@@ -25,7 +25,7 @@ local fallback_theme = {
     main_menu = { logo_width = 520, button_width = 280, button_height = 76, button_gap = 22, button_center_y = 0.78, page_padding = 48 },
     settings_menu = { panel_width = 1080, panel_top = 142, panel_bottom_padding = 115, panel_padding = 24,
         row_height = 66, row_gap = 7, label_width = 300, slider_right_padding = 70, slider_height = 26,
-        heading_y = 64, heading_size = 34, back_width = 260, back_height = 64, back_bottom = 30 },
+        heading_y = 64, heading_size = 23, back_width = 260, back_height = 64, back_bottom = 30 },
     modals = { default = {} },
 }
 
@@ -86,6 +86,7 @@ end
 
 load_component("ui/layout")
 load_component("ui/buttons")
+load_component("ui/dropdowns")
 load_component("ui/rows")
 load_component("ui/popups")
 
@@ -163,7 +164,7 @@ if type(UI.draw_button) ~= "function" then
         options = options or {}
         local id = assert(options.id, "UI.draw_button requires id")
         ui.button({ id = id, parent = options.parent, x = options.x or 0, y = options.y or 0,
-            width = options.width, height = options.height, action = options.action, value = options.value })
+            width = options.width, height = options.height, action = options.action, value = options.value, on_click = options.on_click })
         local state = ui.state(id)
         local frame_id = id .. "_frame"
         draw.rect({ id = frame_id, parent = options.parent, x = options.x or 0, y = options.y or 0,
@@ -233,9 +234,9 @@ local function fallback_confirmation(options)
     draw.rect({ id = id .. "_modal_panel", parent = parent, x = panel_x, y = panel_y,
         width = panel_w, height = panel_h, color = UI.colors.panel, layer = layer + 1 })
     draw.text(options.title or "CONFIRM", { parent = id .. "_modal_panel", x = panel_w * 0.5, y = 42,
-        size = 30, color = UI.colors.text, font = UI.fonts.bold, anchor = "center", layer = layer + 2 })
+        size = 20, color = UI.colors.text, font = UI.fonts.bold, anchor = "center", layer = layer + 2 })
     draw.text(options.message or "Are you sure?", { parent = id .. "_modal_panel", x = panel_w * 0.5, y = 82,
-        size = 19, color = UI.colors.muted, font = UI.fonts.regular, anchor = "center", layer = layer + 2 })
+        size = 13, color = UI.colors.muted, font = UI.fonts.regular, anchor = "center", layer = layer + 2 })
     local button_w, button_h, gap = math.max(1, (panel_w - 52) * 0.5), 46, 12
     local button_x, button_y = (panel_w - button_w * 2 - gap) * 0.5, panel_h - button_h - 16
     local function fallback_button(button_id, label, x, action, primary)

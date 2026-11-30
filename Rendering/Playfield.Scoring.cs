@@ -708,6 +708,7 @@ public sealed partial class Playfield
             {
                 StartHitAnimation(automaticEvent);
                 TriggerAutoplayLaneHighlight(automaticEvent);
+                SetLaneHighlightJudgement(automaticEvent.Track, JudgementTier.PerfectPlus, (_playSeconds - entry.Seconds) * 1000.0);
                 RefreshSkinGameState();
                 _skinRuntime.OnNoteHit(
                     BuildSkinNoteView(automaticEvent, hit: true, missed: false),
@@ -737,6 +738,7 @@ public sealed partial class Playfield
                     // Emit the visual hit against the bank that was active before
                     // the flick, then advance the editor's selected route.
                     TriggerAutoplayLaneHighlight(automaticSuperFlick);
+                    SetLaneHighlightJudgement(automaticSuperFlick.Track, JudgementTier.PerfectPlus, (_playSeconds - entry.Seconds) * 1000.0);
                     RefreshSkinGameState();
                     _skinRuntime.OnNoteHit(
                         BuildSkinNoteView(automaticSuperFlick, hit: true, missed: false),

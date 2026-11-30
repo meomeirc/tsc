@@ -1,21 +1,31 @@
 using Microsoft.Xna.Framework.Graphics;
 using TSC.Rendering;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace TSC;
 
 /// <summary>
-/// Decodes a looping, silent skin video to a small rolling RGBA frame buffer.
-/// FFmpeg reads at real-time speed on a worker thread; Texture2D updates happen
-/// only on the graphics thread when SkinAssetStore.Update is called.
+/// Decodes a looping, silent skin video ahead of playback into a small bounded
+/// RGBA frame queue. Frames are uploaded on the graphics thread when
+/// SkinAssetStore.Update is called.
 /// </summary>
 internal sealed class SkinVideoPlayer : IDisposable
 {
     private const int MaximumWidth = 1920;
     private const int MaximumHeight = 1080;
     private const int ProbeTimeoutMilliseconds = 15000;
+    private const int FrameBufferCount = 4;
+    private const double DefaultFrameRate = 30.0;
+    private const double MaximumFrameRate = 60.0;
+
+    private static readonly Regex FrameRatePattern = new(
+        @"(?<fps>\d+(?:\.\d+)?)\s+fps\b",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
     private static string InitialScaleFilter =>
         $"scale=w='min({MaximumWidth},iw)':h='min({MaximumHeight},ih)':force_original_aspect_ratio=decrease";
 
@@ -23,25 +33,31 @@ internal sealed class SkinVideoPlayer : IDisposable
     private readonly Task<string> _stderrTask;
     private readonly Thread _decoderThread;
     private readonly object _frameLock = new();
-    private byte[] _decodeBuffer;
-    private byte[] _pendingBuffer;
-    private bool _hasPendingFrame;
+    private readonly Queue<byte[]> _freeBuffers = new(FrameBufferCount);
+    private readonly Queue<DecodedFrame> _readyFrames = new(FrameBufferCount);
+    private readonly double _frameRate;
     private volatile bool _disposed;
     private string? _playbackError;
     private long _lastUpdateTimestamp;
+    private long _playbackElapsedTicks;
+    private long _nextDecodedFrameIndex;
+
+    private readonly record struct DecodedFrame(long Index, byte[] Pixels);
 
     public Texture2D Texture { get; }
     public int Width => Texture.Width;
     public int Height => Texture.Height;
+    public double FrameRate => _frameRate;
 
-    private SkinVideoPlayer(string ffmpeg, string sourcePath, Texture2D texture)
+    private SkinVideoPlayer(string ffmpeg, string sourcePath, Texture2D texture, double frameRate)
     {
         Texture = texture;
+        _frameRate = frameRate;
         _lastUpdateTimestamp = Stopwatch.GetTimestamp();
 
         var frameBytes = checked(texture.Width * texture.Height * 4);
-        _decodeBuffer = new byte[frameBytes];
-        _pendingBuffer = new byte[frameBytes];
+        for (var i = 0; i < FrameBufferCount; i++)
+            _freeBuffers.Enqueue(new byte[frameBytes]);
 
         var start = new ProcessStartInfo
         {
@@ -52,11 +68,15 @@ internal sealed class SkinVideoPlayer : IDisposable
             CreateNoWindow = true
         };
 
+        // Decode as quickly as possible and let the bounded frame queue provide
+        // a short look-ahead. The fps filter makes the raw frames evenly spaced,
+        // while the presentation clock below keeps playback independent of decode
+        // speed. -re would prevent the queue from buffering across a loop seek.
         AddArguments(start,
             "-hide_banner", "-loglevel", "error", "-nostats",
-            "-stream_loop", "-1", "-re", "-threads", "2", "-filter_threads", "1", "-i", sourcePath,
+            "-stream_loop", "-1", "-threads", "2", "-filter_threads", "1", "-i", sourcePath,
             "-map", "0:v:0", "-an", "-sn", "-dn",
-            "-vf", BuildPlaybackFilter(texture.Width, texture.Height),
+            "-vf", BuildPlaybackFilter(texture.Width, texture.Height, _frameRate),
             "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1");
 
         var process = Process.Start(start)
@@ -100,17 +120,17 @@ internal sealed class SkinVideoPlayer : IDisposable
                 throw new FileNotFoundException("FFmpeg is required to play video assets in skins.");
 
             var firstFrame = DecodeFirstFrame(ffmpeg, sourcePath);
-            using (var stream = new MemoryStream(firstFrame, writable: false))
+            using (var stream = new MemoryStream(firstFrame.Pixels, writable: false))
             {
                 texture = NativeResourceDiagnostics.TrackTexture(
                     Texture2D.FromStream(graphics, stream),
                     NativeResourceCategory.Skin);
             }
 
-            var player = new SkinVideoPlayer(ffmpeg, sourcePath, texture);
+            var player = new SkinVideoPlayer(ffmpeg, sourcePath, texture, firstFrame.FrameRate);
             texture = null; // Ownership transfers to the player.
             Program.LogRuntime(
-                $"SKIN_VIDEO_STARTED path={sourcePath} size={player.Width}x{player.Height} loop=true audio=false");
+                $"SKIN_VIDEO_STARTED path={sourcePath} size={player.Width}x{player.Height} fps={player.FrameRate.ToString("0.###", CultureInfo.InvariantCulture)} loop=true audio=false");
             return player;
         }
         catch (Exception ex)
@@ -122,37 +142,67 @@ internal sealed class SkinVideoPlayer : IDisposable
         }
     }
 
-    /// <summary>Uploads only the most recently decoded frame; intermediate frames may be dropped.</summary>
+    /// <summary>
+    /// Uploads the newest frame whose presentation time has arrived. Older queued
+    /// frames are discarded only when the game itself missed their display times.
+    /// </summary>
     public void Update()
     {
         if (_disposed)
             return;
 
-        // If this skin runtime is no longer being rendered, stop draining FFmpeg's
-        // pipe. The decoder then naturally back-pressures and pauses until the next
-        // frame update instead of burning CPU for an off-screen menu.
-        Interlocked.Exchange(ref _lastUpdateTimestamp, Stopwatch.GetTimestamp());
+        // Preserve the previous pause behavior: if the asset is not updated for
+        // more than half a second, treat that interval as off-screen time rather
+        // than jumping the video clock forward when the skin becomes active again.
+        var now = Stopwatch.GetTimestamp();
+        var previous = Interlocked.Exchange(ref _lastUpdateTimestamp, now);
+        var elapsedTicks = now - previous;
+        if (elapsedTicks > 0 && elapsedTicks <= Stopwatch.Frequency / 2)
+            Interlocked.Add(ref _playbackElapsedTicks, elapsedTicks);
 
+        var playbackTicks = Interlocked.Read(ref _playbackElapsedTicks);
+        var targetFrameIndex = (long)Math.Floor(playbackTicks * (_frameRate / Stopwatch.Frequency));
+
+        byte[]? frameToUpload = null;
         lock (_frameLock)
         {
-            if (!_hasPendingFrame || _disposed)
+            if (_disposed)
                 return;
 
-            // Keep the lock while SetData consumes the pending array. The decoder
-            // swaps buffers under this same lock, so it cannot overwrite the array
-            // during a GPU upload.
-            try
+            while (_readyFrames.Count > 0 && _readyFrames.Peek().Index <= targetFrameIndex)
             {
-                Texture.SetData(_pendingBuffer);
-                _hasPendingFrame = false;
+                if (frameToUpload is not null)
+                    _freeBuffers.Enqueue(frameToUpload);
+
+                frameToUpload = _readyFrames.Dequeue().Pixels;
             }
-            catch (Exception ex)
+
+            if (frameToUpload is not null)
+                Monitor.PulseAll(_frameLock);
+        }
+
+        if (frameToUpload is null)
+            return;
+
+        try
+        {
+            if (!_disposed)
+                Texture.SetData(frameToUpload);
+        }
+        catch (Exception ex)
+        {
+            Interlocked.CompareExchange(
+                ref _playbackError,
+                $"Could not upload a decoded video frame: {ex.Message}",
+                null);
+        }
+        finally
+        {
+            lock (_frameLock)
             {
-                _hasPendingFrame = false;
-                Interlocked.CompareExchange(
-                    ref _playbackError,
-                    $"Could not upload a decoded video frame: {ex.Message}",
-                    null);
+                if (!_disposed)
+                    _freeBuffers.Enqueue(frameToUpload);
+                Monitor.PulseAll(_frameLock);
             }
         }
     }
@@ -162,26 +212,35 @@ internal sealed class SkinVideoPlayer : IDisposable
 
     private void DecodeFrames()
     {
+        byte[]? activeBuffer = null;
         try
         {
             var output = _decoderProcess.StandardOutput.BaseStream;
             while (!_disposed)
             {
-                if (Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastUpdateTimestamp)) > TimeSpan.FromMilliseconds(500))
-                {
-                    Thread.Sleep(20);
-                    continue;
-                }
+                activeBuffer = TakeFreeBuffer();
+                if (activeBuffer is null)
+                    return;
 
-                if (!ReadFrame(output, _decodeBuffer))
+                if (!ReadFrame(output, activeBuffer))
+                {
+                    ReturnFreeBuffer(activeBuffer);
+                    activeBuffer = null;
                     break;
+                }
 
                 lock (_frameLock)
                 {
                     if (_disposed)
+                    {
+                        _freeBuffers.Enqueue(activeBuffer);
+                        activeBuffer = null;
+                        Monitor.PulseAll(_frameLock);
                         return;
-                    (_pendingBuffer, _decodeBuffer) = (_decodeBuffer, _pendingBuffer);
-                    _hasPendingFrame = true;
+                    }
+
+                    _readyFrames.Enqueue(new DecodedFrame(_nextDecodedFrameIndex++, activeBuffer));
+                    activeBuffer = null; // Ownership transfers to the ready queue.
                 }
             }
 
@@ -196,8 +255,32 @@ internal sealed class SkinVideoPlayer : IDisposable
         }
         catch (Exception ex)
         {
+            if (activeBuffer is not null)
+                ReturnFreeBuffer(activeBuffer);
+
             if (!_disposed)
                 Interlocked.CompareExchange(ref _playbackError, ex.Message, null);
+        }
+    }
+
+    private byte[]? TakeFreeBuffer()
+    {
+        lock (_frameLock)
+        {
+            while (!_disposed && _freeBuffers.Count == 0)
+                Monitor.Wait(_frameLock);
+
+            return _disposed ? null : _freeBuffers.Dequeue();
+        }
+    }
+
+    private void ReturnFreeBuffer(byte[] buffer)
+    {
+        lock (_frameLock)
+        {
+            if (!_disposed)
+                _freeBuffers.Enqueue(buffer);
+            Monitor.PulseAll(_frameLock);
         }
     }
 
@@ -214,7 +297,7 @@ internal sealed class SkinVideoPlayer : IDisposable
         return true;
     }
 
-    private static byte[] DecodeFirstFrame(string ffmpeg, string sourcePath)
+    private static (byte[] Pixels, double FrameRate) DecodeFirstFrame(string ffmpeg, string sourcePath)
     {
         var start = new ProcessStartInfo
         {
@@ -225,7 +308,7 @@ internal sealed class SkinVideoPlayer : IDisposable
             CreateNoWindow = true
         };
         AddArguments(start,
-            "-hide_banner", "-loglevel", "error", "-threads", "2", "-filter_threads", "1", "-i", sourcePath,
+            "-hide_banner", "-loglevel", "info", "-nostats", "-threads", "2", "-filter_threads", "1", "-i", sourcePath,
             "-map", "0:v:0", "-frames:v", "1",
             "-vf", InitialScaleFilter,
             "-f", "image2pipe", "-vcodec", "png", "pipe:1");
@@ -255,15 +338,33 @@ internal sealed class SkinVideoPlayer : IDisposable
         if (frameStream.Length > 64L * 1024 * 1024)
             throw new InvalidDataException("The first decoded video frame is unexpectedly large.");
 
-        return frameStream.ToArray();
+        return (frameStream.ToArray(), ParseFrameRate(stderr));
     }
 
-    private static string BuildPlaybackFilter(int width, int height)
+    private static double ParseFrameRate(string ffmpegInformation)
+    {
+        var match = FrameRatePattern.Match(ffmpegInformation);
+        if (!match.Success ||
+            !double.TryParse(match.Groups["fps"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var frameRate) ||
+            !double.IsFinite(frameRate) || frameRate <= 0)
+        {
+            return DefaultFrameRate;
+        }
+
+        // A background does not benefit from decoding more frames than a 60 Hz
+        // display can present. Keep unusual metadata from creating huge queues or
+        // excessive texture uploads as well.
+        return Math.Clamp(frameRate, 1.0, MaximumFrameRate);
+    }
+
+    private static string BuildPlaybackFilter(int width, int height, double frameRate)
     {
         // Keep a fixed output size for rawvideo even if a source changes its
         // resolution mid-stream. Preserve its aspect ratio and pad if needed.
+        // Normalize VFR input to a steady cadence using the source's reported rate.
+        var fps = frameRate.ToString("0.########", CultureInfo.InvariantCulture);
         return $"scale={width}:{height}:force_original_aspect_ratio=decrease," +
-               $"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1";
+               $"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=fps={fps}:round=near";
     }
 
     private static void AddArguments(ProcessStartInfo start, params string[] arguments)
@@ -278,6 +379,13 @@ internal sealed class SkinVideoPlayer : IDisposable
             return;
 
         _disposed = true;
+        lock (_frameLock)
+        {
+            _readyFrames.Clear();
+            _freeBuffers.Clear();
+            Monitor.PulseAll(_frameLock);
+        }
+
         try
         {
             if (!_decoderProcess.HasExited)

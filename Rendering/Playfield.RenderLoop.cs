@@ -162,6 +162,19 @@ public sealed partial class Playfield
             BuildSkinHitEffectAnchorData(hitEffectGearState, _skinHitEffectAnchorScratch);
         _skinRuntime.SetHitEffectAnchors(_skinHitEffectAnchorScratch);
 
+        // SuperFlick warning HUD data must be available before BuildDrawCommands()
+        // invokes the gameplay HUD's render() callback. render_notes() runs later,
+        // after the HUD command list has already been captured.
+        _superFlickWarningScratch.Clear();
+        if (laneState is { } warningGearState)
+        {
+            CollectNeoClassicSuperFlickWarnings(
+                GearTimeline.ActiveBankForSide(warningGearState, "left"),
+                GearTimeline.ActiveBankForSide(warningGearState, "right"),
+                _superFlickWarningScratch);
+        }
+        _skinRuntime.SetSuperFlickWarnings(_superFlickWarningScratch);
+
         // Build the Lua skin once for this frame. Negative layers are rendered
         // between the default background and the 3D playfield; non-negative
         // layers are rendered after the normal HUD.
@@ -1420,17 +1433,26 @@ public sealed partial class Playfield
         }
 
         var lanesAtLayer = _laneLayerScratch;
+        var additiveLanesAtLayer = _laneLayerAdditiveScratch;
         var linesAtLayer = _lineLayerScratch;
         for (var layer = minimumLayer; layer <= maximumLayer; layer++)
         {
             lanesAtLayer.Clear();
+            additiveLanesAtLayer.Clear();
             for (var i = 0; i < laneCommands.Count; i++)
             {
-                if (laneCommands[i].Layer == layer)
-                    lanesAtLayer.Add(laneCommands[i]);
+                var command = laneCommands[i];
+                if (command.Layer != layer)
+                    continue;
+                if (string.Equals(command.Blend, "add", StringComparison.OrdinalIgnoreCase))
+                    additiveLanesAtLayer.Add(command);
+                else
+                    lanesAtLayer.Add(command);
             }
             if (lanesAtLayer.Count > 0)
-                DrawLaneTextureMeshes(lanesAtLayer, debugOrbitKind: 1, state: state);
+                DrawLaneTextureMeshes(lanesAtLayer, BlendState.NonPremultiplied, debugOrbitKind: 1, state: state);
+            if (additiveLanesAtLayer.Count > 0)
+                DrawLaneTextureMeshes(additiveLanesAtLayer, BlendState.Additive, debugOrbitKind: 1, state: state);
 
             linesAtLayer.Clear();
             for (var i = 0; i < lineCommands.Count; i++)
@@ -1447,6 +1469,7 @@ public sealed partial class Playfield
             DrawSkinLaneQuadRequestsAtLayer(layer, "playfield", "skin_playfield_lane_quad");
         }
         lanesAtLayer.Clear();
+        additiveLanesAtLayer.Clear();
         linesAtLayer.Clear();
         _skinRuntime.ClearLaneQuadDrawRequests();
     }
@@ -1476,6 +1499,14 @@ public sealed partial class Playfield
                 item.IsTransition, true, item.NearDepth, item.Opacity, Role: "line"));
         }
 
+        // Neo-Classic's outside bank strips are a physical extension of the bank
+        // surface, not a scaled copy of whichever lane happens to be outermost.
+        // Build them only in compact/collapsed mode and deliberately use the
+        // neutral projection so SuperFlick bank-orbit transitions cannot rotate
+        // or hide the edge.
+        if (_skinRuntime.IsNeoClassic && _projection.Compact)
+            AppendNeoClassicCompactBankEdges(geometry, state);
+
         var replaced = _skinReplacedLaneVertices;
         replaced.Clear();
         var customLanes = _skinLaneCommandScratch;
@@ -1500,6 +1531,9 @@ public sealed partial class Playfield
         {
             var request = requests[i];
             var snapshot = request.Geometry.Snapshot;
+            var effectiveOpacity = request.RespectGeometryOpacity
+                ? snapshot.Opacity * request.Alpha
+                : request.Alpha;
             var customCommand = new LaneTextureMeshCommand(
                 request.Asset?.Texture ?? _skinRuntime.PlayfieldGeometryWhiteTexture,
                 snapshot.Vertices,
@@ -1511,9 +1545,17 @@ public sealed partial class Playfield
                 snapshot.HalfNormalizedWidth,
                 snapshot.IsLine,
                 snapshot.NearDepth,
-                snapshot.Opacity * request.Alpha,
+                effectiveOpacity,
                 request.Tint,
-                request.Layer);
+                request.Layer,
+                request.ScaleX,
+                request.ScaleY,
+                request.OffsetX,
+                request.OffsetY,
+                request.AnchorX,
+                request.AnchorY,
+                request.Blend,
+                snapshot.Preprojected);
 
             if (snapshot.IsLine)
                 customLines.Add(customCommand);
@@ -1565,6 +1607,97 @@ public sealed partial class Playfield
 
         _skinRuntime.ClearPlayfieldSurfaceDrawRequests();
         return control;
+    }
+
+    private void AppendNeoClassicCompactBankEdges(
+        List<SkinPlayfieldSurfaceGeometrySnapshot> geometry,
+        GearState state)
+    {
+        foreach (var side in Sides)
+        {
+            var bank = GearTimeline.ActiveBankForSide(state, side);
+            if (string.IsNullOrWhiteSpace(bank) ||
+                !ShouldRenderBankInCurrentEditorPass(side, bank, state))
+                continue;
+
+            var bankEdges = _projection.LaneBankEdgesNormalized(side, bank);
+            var bankCenter = (bankEdges.Left + bankEdges.Right) * 0.5f;
+            var innerX = side == "left" ? bankEdges.Right : bankEdges.Left;
+            var outerX = side == "left" ? bankEdges.Left : bankEdges.Right;
+            var nearTravel = -Math.Max(0f, _projection.LaneEndLength) * _projection.ResolutionScale;
+            var farTravel = Math.Max(1f,
+                _projection.LaneTravelDistanceForNormalizedX(bankCenter, side, bank));
+
+            // Follow the complete lane surface, including its extension below
+            // the judge line. All four points at each row use one shared depth,
+            // and the neutral projector deliberately omits SuperFlick rotation.
+            var nearInner = _projection.CameraSpacePointAtLaneTravelSharedDepth(
+                innerX, nearTravel, bankCenter, side, bank);
+            var nearOuter = _projection.CameraSpacePointAtLaneTravelSharedDepth(
+                outerX, nearTravel, bankCenter, side, bank);
+            var farInner = _projection.CameraSpacePointAtLaneTravelSharedDepth(
+                innerX, farTravel, bankCenter, side, bank);
+            var farOuter = _projection.CameraSpacePointAtLaneTravelSharedDepth(
+                outerX, farTravel, bankCenter, side, bank);
+
+            var nearAcross = nearOuter - nearInner;
+            var farAcross = farOuter - farInner;
+            var nearWidth = nearAcross.Length();
+            var farWidth = farAcross.Length();
+            if (!float.IsFinite(nearWidth) || !float.IsFinite(farWidth) ||
+                nearWidth <= 0.0001f || farWidth <= 0.0001f)
+                continue;
+
+            // Match the 95%-width track fill: its outside edge is 2.5% of
+            // one track inward from the physical bank boundary. Centering the
+            // 10%-wide trim at 52.5% puts its inner edge exactly against that
+            // fill, with the remaining width extending outside the bank.
+            var nearDirection = nearAcross / nearWidth;
+            var farDirection = farAcross / farWidth;
+            var nearTrackWidth = nearWidth / 3f;
+            var farTrackWidth = farWidth / 3f;
+            var nearTrimInner = nearOuter - nearDirection * (nearTrackWidth * 0.025f);
+            var farTrimInner = farOuter - farDirection * (farTrackWidth * 0.025f);
+            var nearTrimOuter = nearTrimInner + nearDirection * (nearTrackWidth * 0.10f);
+            var farTrimOuter = farTrimInner + farDirection * (farTrackWidth * 0.10f);
+
+            var vertices = new VertexPositionColorTexture[6];
+            vertices[0] = new VertexPositionColorTexture(
+                farTrimInner, Color.White, new Vector2(0f, 0f));
+            vertices[1] = new VertexPositionColorTexture(
+                farTrimOuter, Color.White, new Vector2(1f, 0f));
+            vertices[2] = new VertexPositionColorTexture(
+                nearTrimOuter, Color.White, new Vector2(1f, 1f));
+            vertices[3] = new VertexPositionColorTexture(
+                farTrimInner, Color.White, new Vector2(0f, 0f));
+            vertices[4] = new VertexPositionColorTexture(
+                nearTrimOuter, Color.White, new Vector2(1f, 1f));
+            vertices[5] = new VertexPositionColorTexture(
+                nearTrimInner, Color.White, new Vector2(0f, 1f));
+
+            var depth = Math.Max(
+                Math.Max(-farTrimInner.Z, -farTrimOuter.Z),
+                Math.Max(-nearTrimInner.Z, -nearTrimOuter.Z));
+            var bankWidthNormalized = Math.Max(0.0001f, bankEdges.Right - bankEdges.Left);
+            var trackEdgeWidthNormalized = bankWidthNormalized / 3f * 0.10f;
+            var edgeCenter = side == "left"
+                ? bankEdges.Left - trackEdgeWidthNormalized * 0.25f
+                : bankEdges.Right + trackEdgeWidthNormalized * 0.25f;
+
+            geometry.Add(new SkinPlayfieldSurfaceGeometrySnapshot(
+                vertices,
+                depth,
+                side,
+                bank,
+                edgeCenter,
+                trackEdgeWidthNormalized * 0.5f,
+                false,
+                false,
+                0f,
+                1f,
+                Role: "bank_edge",
+                Preprojected: true));
+        }
     }
 
     private static bool ContainsVertexArrayReference(

@@ -127,7 +127,7 @@ local display = {
     combo = true,
     early_late = true,
     timing = true,
-    hit_delta = false,
+    hit_delta = true,
 }
 
 local editorDisplay = {
@@ -203,7 +203,7 @@ hud_config.CLEAR_POP_TIME = 0.22
 hud_config.CLEAR_HOLD_TIME = 0.55
 hud_config.CLEAR_FADE_TIME = 0.55
 hud_config.CLEAR_FLASH_TIME = 0.14
-hud_config.CLEAR_TEXT_SIZE = 256
+hud_config.CLEAR_TEXT_SIZE = 171
 hud_config.CLEAR_RASTER_SIZE = 256
 hud_config.CLEAR_POP_SCALE = 2.75
 hud_config.CLEAR_FLASH_ALPHA = 0.5
@@ -228,7 +228,8 @@ hud_config.RANK_UP_LABEL_REVEAL_TIME = 1.00
 hud_config.RANK_UP_LABEL_CHARS = { "R", "A", "N", "K" }
 
 hud_config.RANK_UP_RASTER_SIZE = 256
-hud_config.RANK_UP_START_SIZE = 300
+hud_config.RANK_UP_START_SIZE = 200
+hud_config.RANK_UP_END_SIZE = 171
 hud_config.RANK_UP_TEXT_ALPHA = 0.80
 hud_config.RANK_UP_GRADE_ALPHA = 1.00
 hud_config.RANK_UP_LABEL_ALPHA = 1.00
@@ -242,14 +243,14 @@ hud_config.RANK_UP_GRADIENT_HEIGHT = 1.00
 hud_config.RANK_UP_GRADIENT_START_ALPHA = 1.00
 hud_config.RANK_UP_GRADIENT_END_ALPHA = 0.50
 
-hud_config.RANK_UP_LABEL_SIZE = 32
+hud_config.RANK_UP_LABEL_SIZE = 21
 hud_config.RANK_UP_LABEL_SPACING = 4
 hud_config.RANK_UP_LABEL_Y = 190
 hud_config.RANK_UP_LABEL_CHAR_WIDTH = 0.62
 hud_config.RANK_UP_LABEL_MASK_HEIGHT = 1.20
 hud_config.RANK_UP_LABEL_MASK_PADDING = 1.00
 
-hud_config.RANK_UP_GRADE_SIZE = 128
+hud_config.RANK_UP_GRADE_SIZE = 85
 hud_config.RANK_UP_GRADE_Y = 55
 hud_config.RANK_UP_GRADE_OUTLINE = 1.5
 hud_config.RANK_UP_GRADE_SHADOW_X = 4
@@ -274,7 +275,7 @@ hud_config.RANK_UP_BLACK_FONT = "Roboto-Black.ttf"
 hud_config.RANK_UP_REGULAR_FONT = "Roboto-Regular.ttf"
 hud_config.RANK_UP_BLACK_CHARS = "RANKUPCBASP+"
 
-hud_config.SCORE_SIZE = 48
+hud_config.SCORE_SIZE = 32
 hud_config.SCORE_X = 40
 hud_config.SCORE_Y = 78
 
@@ -282,7 +283,7 @@ hud_config.SCORE_SHADOW_X = 3
 hud_config.SCORE_SHADOW_Y = 3
 hud_config.SCORE_SHADOW_ALPHA = 0.75
 
-hud_config.ACC_SIZE = 40
+hud_config.ACC_SIZE = 27
 hud_config.ACC_X = 40
 hud_config.ACC_Y = 136
 
@@ -297,7 +298,7 @@ hud_config.GAUGE_WIDTH = 360
 hud_config.GAUGE_X_MARGIN = 40
 hud_config.GAUGE_TOP = 42
 
-hud_config.GAUGE_NUMBER_SIZE = 30
+hud_config.GAUGE_NUMBER_SIZE = 20
 hud_config.GAUGE_NUMBER_GAP = 12
 
 hud_config.GAUGE_NINE_SLICE = {
@@ -316,7 +317,7 @@ hud_config.GRADE_UI = {
     y = 42,
     width = 480,
     thickness = 3,
-    label_size = 30,
+    label_size = 20,
     steps = {
         { label = "C", key = "c", fallback = 0 },
         { label = "B", key = "b", fallback = 2500000 },
@@ -341,13 +342,13 @@ hud_config.COMBO_PULSE = 1.5
 hud_config.COMBO_PULSE_TIME = 0.2
 hud_config.COMBO_FADE_TIME = 0.50
 
-hud_config.EARLY_LATE_HEIGHT = 28
+hud_config.EARLY_LATE_HEIGHT = 19
 hud_config.EARLY_LATE_BOTTOM = 290
 hud_config.EARLY_LATE_PULSE = 1.10
 hud_config.EARLY_LATE_PULSE_TIME = 0.25
 hud_config.EARLY_LATE_FADE_TIME = 0.25
 
-hud_config.TIMING_OFFSET_HEIGHT = 22
+hud_config.TIMING_OFFSET_HEIGHT = 15
 hud_config.TIMING_OFFSET_BOTTOM = 257
 hud_config.TIMING_OFFSET_PULSE = 1.05
 hud_config.TIMING_OFFSET_PULSE_TIME = 0.20
@@ -355,7 +356,7 @@ hud_config.TIMING_OFFSET_FADE_TIME = 0.20
 
 hud_config.HIT_DELTA_RANGE_MS = 120
 hud_config.HIT_DELTA_MAX_ENTRIES = 20
-hud_config.HIT_DELTA_LIFETIME = 6.0
+hud_config.HIT_DELTA_LIFETIME = 5.0
 hud_config.HIT_DELTA_WIDTH = 360
 hud_config.HIT_DELTA_HEIGHT = 34
 hud_config.HIT_DELTA_BOTTOM = 220
@@ -369,7 +370,6 @@ hud_config.JUDGEMENT_COUNT_UI = {
     { label = "M",  key = "miss",         center_offset = 270 },
 }
 
-hud_config.FALLBACK_TIMING_THRESHOLD_MS = 25
 presentation.configure(hud_config)
 feedback.configure(hud_config)
 status.configure(hud_config)

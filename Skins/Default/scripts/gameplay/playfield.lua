@@ -60,6 +60,36 @@ local TRANSITION_FLASH_FADE_OUT = tonumber(get_playfield_animation("transitionFl
 local TRANSITION_FLASH_ALPHA = tonumber(get_playfield_animation("transitionFlash").alpha) or 1.0
 local TRANSITION_FLASH_BLEND = get_playfield_animation("transitionFlash").blend or "add"
 
+-- draw.lane_quad() limits each dimension to ten anchor widths. Judge markers
+-- are derived from screen-space dimensions, so an unusually narrow projected
+-- bank can otherwise produce a quad larger than that limit. Shrink uniformly
+-- to preserve the marker's aspect ratio without weakening the API validation.
+local MAX_LANE_QUAD_DIMENSION = 10.0
+local MIN_LANE_QUAD_DIMENSION = 0.0001
+local function fit_lane_quad_size(width, height)
+    width = tonumber(width)
+    height = tonumber(height)
+    if width == nil or height == nil or
+        width ~= width or height ~= height or
+        width == math.huge or width == -math.huge or
+        height == math.huge or height == -math.huge or
+        width <= MIN_LANE_QUAD_DIMENSION or height <= MIN_LANE_QUAD_DIMENSION then
+        return nil, nil
+    end
+
+    local largest = math.max(width, height)
+    if largest > MAX_LANE_QUAD_DIMENSION then
+        local scale = MAX_LANE_QUAD_DIMENSION / largest
+        width = width * scale
+        height = height * scale
+    end
+
+    if width <= MIN_LANE_QUAD_DIMENSION or height <= MIN_LANE_QUAD_DIMENSION then
+        return nil, nil
+    end
+    return width, height
+end
+
 local function build_playfield_note_role_assets()
     local t = playfield_note_textures
     local maps = {
@@ -861,13 +891,14 @@ function M.render_playfield(frame)
                     local judge = lane.judge
                     local width = math.max(0, tonumber(lane.width) or 0)
                     local height = width * texture_aspect
-                    if width > 0.0001 and height > 0.0001 then
+                    local draw_width, draw_height = fit_lane_quad_size(width, height)
+                    if draw_width ~= nil then
                         draw.lane_quad(judge_texture, {
                             anchor = judge,
                             x = lane.x,
                             y = 0,
-                            width = width,
-                            height = height,
+                            width = draw_width,
+                            height = draw_height,
                             space = "lane_surface",
                             alpha = judge.opacity * judge.judge_opacity,
                             color = "#FFFFFF",
@@ -885,13 +916,14 @@ function M.render_playfield(frame)
                     local judge = lane.judge
                     local width = judge.default_billboard_width * scale
                     local height = judge.default_billboard_height * scale
-                    if width > 0.0001 and height > 0.0001 then
+                    local draw_width, draw_height = fit_lane_quad_size(width, height)
+                    if draw_width ~= nil then
                         draw.lane_quad(judge_texture, {
                             anchor = judge,
                             x = lane.x,
                             y = 0,
-                            width = width,
-                            height = height,
+                            width = draw_width,
+                            height = draw_height,
                             space = "billboard",
                             alpha = judge.opacity * judge.judge_opacity,
                             color = nil,

@@ -176,6 +176,7 @@ function UI.draw_button(options)
     control.height = height
     control.action = options.action
     control.value = options.value
+    control.on_click = options.on_click
     control.hit_test_priority = options.hit_test_priority
     control.clip = options.clip
     ui.button(control)

@@ -409,7 +409,7 @@ local function drawBankButtons(items, x, y, width, layer)
             draw.rect({ x = badgeX, y = badgeY, width = badgeSize, height = badgeSize,
                 color = C.accent, layer = (layer or 4) + 5 })
             draw.text("L", { x = badgeX + badgeSize * 0.5, y = badgeY + badgeSize * 0.5,
-                size = 9 * ACTIVE_SCALE, color = C.primary_text, font = F.medium,
+                size = 6 * ACTIVE_SCALE, color = C.primary_text, font = F.medium,
                 anchor = "center", layer = (layer or 4) + 6 })
         end
     end
@@ -2177,7 +2177,7 @@ local function drawPreviewTimeRuler(x, y, width, height, sourceDuration, viewSta
     local includeHours = sourceDuration >= 3600
     local firstTick = math.ceil((viewStart - 0.000001) / interval) * interval
     local tickCount = math.min(240, math.floor((viewEnd - firstTick) / interval) + 1)
-    local labelSize = math.max(fontSize("small"), 16 * scale)
+    local labelSize = math.max(fontSize("small"), 11 * scale)
     for index = 0, tickCount - 1 do
         local seconds = firstTick + index * interval
         if seconds > viewEnd + 0.0001 then break end
@@ -2253,7 +2253,7 @@ local function drawPreviewWaveform(state, x, y, width, height, duration, scale, 
         local message = state.preview_waveform_building == true and "BUILDING WAVEFORM..."
             or (state.preview_source_ready == true and "WAVEFORM UNAVAILABLE" or "WAITING FOR AUDIO...")
         draw.text(message, { x = x + width * 0.5, y = centerY,
-            size = math.max(fontSize("heading"), 24 * scale), color = C.muted, font = F.medium,
+            size = math.max(fontSize("heading"), 16 * scale), color = C.muted, font = F.medium,
             anchor = "center", layer = layer + 3 })
     end
 
@@ -2323,7 +2323,7 @@ local function drawPreviewWaveform(state, x, y, width, height, duration, scale, 
             width = 10 * scale, height = 18 * scale, color = playheadColor, layer = layer + 10 })
     end
 
-    local markerLabelSize = math.max(fontSize("small"), 16 * scale)
+    local markerLabelSize = math.max(fontSize("small"), 11 * scale)
     local startTagY = y + 8 * scale
     local endTagY = y + height - 30 * scale
     local startTagText = startBeforeView and "START <" or (startAfterView and "START >" or "START")
@@ -2342,7 +2342,7 @@ local function drawPreviewWaveform(state, x, y, width, height, duration, scale, 
         color = endColor, font = F.medium, anchor = "center", layer = layer + 11 })
 
     local timeY = y + height + 12 * scale
-    local timeSize = math.max(fontSize("small"), 16 * scale)
+    local timeSize = math.max(fontSize("small"), 11 * scale)
     -- These outer landmarks always describe the full source song, independent
     -- of the current zoom/pan window. The ruler above shows the zoomed section.
     draw.text(previewProgressTime(0), {
@@ -2423,7 +2423,7 @@ function drawPreviewEditor(state, w, h, layer)
                 and "Music could not be prepared. Re-import the song audio to try again."
                 or "Import the full song audio first to enable preview editing.")
     drawPreviewWrappedText(subtitle, x + 32 * scale, y + 76 * scale,
-        panelW - 64 * scale, 48 * scale, math.max(fontSize("body"), 18 * scale), C.muted,
+        panelW - 64 * scale, 48 * scale, math.max(fontSize("body"), 12 * scale), C.muted,
         baseLayer + 3, F.regular)
 
     local side = LAYOUT.preview_side_margin * scale
@@ -2443,7 +2443,7 @@ function drawPreviewEditor(state, w, h, layer)
     local inputGap = 32 * scale
     local inputW = math.max(1, (panelW - side * 2 - inputGap * 2) / 3)
     local inputH = 56 * scale
-    local labelSize = math.max(fontSize("body"), 18 * scale)
+    local labelSize = math.max(fontSize("body"), 12 * scale)
     local startX = x + side
     local endX = startX + inputW + inputGap
     local durationX = endX + inputW + inputGap
@@ -2487,12 +2487,12 @@ function drawPreviewEditor(state, w, h, layer)
     button({ id = "editor_preview_pick_start", label = "PICK", action = "editor.block", enabled = sourceReady,
         selected = state.preview_tick_pick_target == "START" },
         startPickX, inputY, pickButtonW, pickButtonH,
-        { layer = baseLayer + 6, text_size = math.max(fontSize("small"), 15 * scale),
+        { layer = baseLayer + 6, text_size = math.max(fontSize("small"), 10 * scale),
             hit_test_priority = 1120 })
     button({ id = "editor_preview_pick_end", label = "PICK", action = "editor.block", enabled = sourceReady,
         selected = state.preview_tick_pick_target == "END" },
         endPickX, inputY, pickButtonW, pickButtonH,
-        { layer = baseLayer + 6, text_size = math.max(fontSize("small"), 15 * scale),
+        { layer = baseLayer + 6, text_size = math.max(fontSize("small"), 10 * scale),
             hit_test_priority = 1120 })
     registerPreviewHitbox("editor_preview_pick_start_hitbox", startPickX, inputY, pickButtonW, pickButtonH)
     registerPreviewHitbox("editor_preview_pick_end_hitbox", endPickX, inputY, pickButtonW, pickButtonH)
@@ -2518,7 +2518,7 @@ function drawPreviewEditor(state, w, h, layer)
     for index, item in ipairs(buttons) do
         local buttonX = x + buttonPad + (index - 1) * (buttonW + buttonGap)
         button(item, buttonX, buttonY, buttonW, buttonH,
-            { layer = baseLayer + 5, text_size = math.max(fontSize("body"), 20 * scale),
+            { layer = baseLayer + 5, text_size = math.max(fontSize("body"), 13 * scale),
                 hit_test_priority = 1100 })
         registerPreviewHitbox(hitboxIds[index], buttonX, buttonY, buttonW, buttonH)
     end
@@ -2529,7 +2529,7 @@ function drawPreviewEditor(state, w, h, layer)
         local messageWidth = panelW - 64 * scale
         local messageHeight = math.max(1, buttonY - messageY - 12 * scale)
         drawPreviewWrappedText(state.preview_message, messageX, messageY, messageWidth, messageHeight,
-            math.max(fontSize("body"), 17 * scale), C.text, baseLayer + 4, F.regular)
+            math.max(fontSize("body"), 11 * scale), C.text, baseLayer + 4, F.regular)
     end
 end
 
@@ -3069,11 +3069,11 @@ function render()
     drawToolbar(s, w, dockX, rightStripY, toolbarW, 4)
     drawMeta(s, w, h, 100)
 
-    -- Register open snap/metronome choices last so overlapping toolbar or info
-    -- controls cannot steal clicks. Anchor each option list to its own bottom-row
-    -- button, whose width and position match the rendered control.
+    -- Snap and metronome share the same anchored dropdown controller. The editor
+    -- continues to own open state and action routing; the component owns popup
+    -- placement, hitbox priority, clipping and long-list scrolling.
     if s.preview_editor_open ~= true and (s.section == "snap" or s.section == "metronome") then
-        local options = s.section == "snap" and s.snap_options or s.metronome_options
+        local items = s.section == "snap" and s.snap_options or s.metronome_options
         local targetActionValue = s.section == "snap" and 16 or 20
         local buttonGap = LAYOUT.bottom_action_gap * scale
         local buttonH = LAYOUT.bottom_action_height * scale
@@ -3088,28 +3088,23 @@ function render()
             end
         end
         if anchorX ~= nil and anchorY ~= nil then
-            local boxW = buttonW
-            local rowH = 42 * scale
-            local boxH = #options * rowH + 8 * scale
-            local x = anchorX
-            local y = anchorY - boxH - 4 * scale
-            -- The INFO metadata panel is a modal overlay. Keep the snap/metronome
-            -- popup above the editor chrome, but below INFO while that panel is open
-            -- so it cannot paint over the panel or intercept clicks through it.
+            -- INFO is a modal overlay and must remain above this non-modal popup.
             local popupUnderInfo = s.meta_open == true
-            local popupLayer = popupUnderInfo and 90 or 120
-            local popupShieldPriority = popupUnderInfo and -1 or 50
-            local popupOptionPriority = popupUnderInfo and -1 or 60
-            ui.button({ id = "editor_popup_shield", x = x, y = y, width = boxW, height = boxH,
-                action = "editor.block", hit_test_priority = popupShieldPriority })
-            draw.rect({ x = x, y = y, width = boxW, height = boxH, color = C.panel,
-                alpha = 0.97, layer = popupLayer })
-            for i, item in ipairs(options) do
-                button(item, x, y + 4 * scale + (i - 1) * rowH,
-                    boxW, rowH - 4 * scale,
-                    { layer = popupLayer + 2, text_size = fontSize("body"),
-                        hit_test_priority = popupOptionPriority })
-            end
+            UI.draw_dropdown({
+                id = s.section == "snap" and "editor_snap" or "editor_metronome",
+                x = anchorX, y = anchorY, width = buttonW, height = buttonH,
+                open = true, placement = "up", options = items,
+                row_height = 42 * scale, padding = 4 * scale,
+                max_height = math.min(320 * scale, screen.height * 0.72),
+                row_gap = 4 * scale,
+                background_color = C.panel, alpha = 0.97,
+                text_size = fontSize("body"), font = F.medium,
+                layer = popupUnderInfo and 90 or 120,
+                backdrop_priority = popupUnderInfo and -1 or 0,
+                option_priority = popupUnderInfo and -1 or 10,
+                dismiss_action = "editor.menu.close",
+                scroll = true,
+            })
         end
     end
 

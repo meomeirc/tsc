@@ -4,7 +4,9 @@
 -- Read toggles in skin.lua with game.skin_display:Get("setting_id").
 -- Read numeric values with game.skin_display:GetNumber("setting_id").
 -- Read choices with game.skin_display:GetChoice("setting_id").
--- Groups use column = "left" or "right"; controls support toggle, slider, and choice.
+-- Groups use tab = "general", "audio", "display", or "skin" (default: "skin").
+-- The column field places groups on the left/right of the SKIN tab.
+-- Controls support toggle, slider, and choice.
 -- Slider entries use min, max, step (0 = continuous), and an optional Lua
 -- string.format pattern such as "%.0f%%".
 return {
@@ -48,6 +50,15 @@ return {
             { id = "events_intro_text", label = "INTRO TEXT", type = "toggle", default = true },
             { id = "events_rank_up_animation", label = "RANK UP ANIMATION", type = "toggle", default = true },
             { id = "events_clear_animation", label = "CLEAR ANIMATION", type = "toggle", default = true },
+        }
+    },
+    {
+        id = "skin_audio",
+        label = "SKIN EVENTS",
+        tab = "audio",
+        column = "left",
+        settings = {
+            { id = "events_volume", label = "SKIN EVENT VOLUME", type = "slider", default = 100, min = 0, max = 100, step = 1, format = "%.0f%%" },
         }
     },
     {

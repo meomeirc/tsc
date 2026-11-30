@@ -2,21 +2,33 @@ local playfield = import("gameplay/playfield")
 local hud = import("gameplay/hud")
 local hit_effects = import("hitEffects")
 local playfield_config = import("playfieldConfig")
+local skin_display = game.skin_display
+local MINIMAL_STYLE = skin_display ~= nil and
+    string.lower(tostring(skin_display:GetChoice("playfield_style") or "regular")) == "minimal"
+
+local function hit_sprite_animations_enabled()
+    -- The Minimal style intentionally has no animated hit sprites. Regular
+    -- keeps the existing HIT EFFECTS setting and animation implementation.
+    return not MINIMAL_STYLE and
+        (game.skin_display == nil or game.skin_display:Get("lane_hit_effects") ~= false)
+end
 
 function get_playfield_config(view)
     return playfield_config.get(view)
 end
 
 function init()
-    if game.skin_display == nil or game.skin_display:Get("lane_hit_effects") ~= false then
+    if hit_sprite_animations_enabled() then
         hit_effects.begin_preload()
+    else
+        hit_effects.reset()
     end
     playfield.init()
     hud.init()
 end
 
 function update(dt)
-    if game.skin_display == nil or game.skin_display:Get("lane_hit_effects") ~= false then
+    if hit_sprite_animations_enabled() then
         hit_effects.update(dt)
     else
         hit_effects.reset()
@@ -45,26 +57,33 @@ function render_notes(frame)
 end
 
 function on_hit_effect(note, judgement, offset_ms, real_time, chart_time, view)
-    if game.skin_display ~= nil and game.skin_display:Get("lane_hit_effects") == false then
+    if not hit_sprite_animations_enabled() then
         return false
     end
     return hit_effects.on_hit_effect(note, judgement, offset_ms, real_time, chart_time, view)
 end
 
 function on_chart_time_jump(previous_chart_time, current_chart_time)
-    hit_effects.on_chart_time_jump(previous_chart_time, current_chart_time)
+    if hit_sprite_animations_enabled() then
+        hit_effects.on_chart_time_jump(previous_chart_time, current_chart_time)
+    end
 end
 
 function on_hold_dropped(note, real_time)
+    if not hit_sprite_animations_enabled() then
+        return false
+    end
     return hit_effects.on_hold_dropped(note, real_time)
 end
 
 function on_hit_effect_view_changed(view, projections)
-    hit_effects.on_view_changed(view, projections)
+    if hit_sprite_animations_enabled() then
+        hit_effects.on_view_changed(view, projections)
+    end
 end
 
 function render_hit_effects(frame)
-    if game.skin_display ~= nil and game.skin_display:Get("lane_hit_effects") == false then
+    if not hit_sprite_animations_enabled() then
         hit_effects.reset()
         return false
     end

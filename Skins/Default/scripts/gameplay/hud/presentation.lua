@@ -16,7 +16,7 @@ local stage_font
 local stage_elapsed = 0
 local stage_active = false
 local stage_draw = {
-    x = 0, y = 0, size = 256, color = "#FFFFFF", alpha = 1,
+    x = 0, y = 0, size = 171, color = "#FFFFFF", alpha = 1,
     layer = 1000, anchor = "center", align = "center"
 }
 local clear_remaining = 0
@@ -35,8 +35,19 @@ local function is_editor_mode()
 end
 
 local function play_sound_unless_editor(path)
-    if not is_editor_mode() then
-        sound.play(path)
+    if is_editor_mode() then return end
+
+    local volume = 1
+    local skin_display = game.skin_display
+    if skin_display ~= nil and skin_display:HasNumber("events_volume") then
+        local configured = tonumber(skin_display:GetNumber("events_volume"))
+        if configured ~= nil then
+            volume = math.max(0, math.min(1, configured / 100))
+        end
+    end
+
+    if volume > 0 then
+        sound.play(path, volume)
     end
 end
 
@@ -333,7 +344,7 @@ function M.render_stage(display, hud_draw, measure_skin)
             end
             stage_draw.x = screen.width * 0.5
             stage_draw.y = screen.height * 0.5
-            stage_draw.size = 256 * screen.ref_scale * scale
+            stage_draw.size = 171 * screen.ref_scale * scale
             stage_draw.alpha = alpha
             stage_draw.font = stage_font
             hud_draw.text("ON STAGE", stage_draw)
@@ -394,11 +405,11 @@ function M.render_rank(display, hud_draw, measure_skin)
             end
 
             if text_alpha > 0 then
-                local size = hud_config.RANK_UP_RASTER_SIZE
+                local size = hud_config.RANK_UP_END_SIZE
                 if elapsed < hud_config.RANK_UP_TEXT_POP_TIME then
                     local t = elapsed / hud_config.RANK_UP_TEXT_POP_TIME
                     local eased = 1 - (1 - t) * (1 - t) * (3 - 2 * t)
-                    size = hud_config.RANK_UP_START_SIZE + (hud_config.RANK_UP_RASTER_SIZE - hud_config.RANK_UP_START_SIZE) * eased
+                    size = hud_config.RANK_UP_START_SIZE + (hud_config.RANK_UP_END_SIZE - hud_config.RANK_UP_START_SIZE) * eased
                 end
 
                 draw_options.rank_text.font = rank_up_font

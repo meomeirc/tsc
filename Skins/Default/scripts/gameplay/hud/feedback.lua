@@ -342,6 +342,20 @@ local function refresh_combo_cache(combo)
 end
 
 
+local timing_judgement_ranks = {
+    perfect_plus = 1,
+    perfect = 2,
+    good = 3,
+    miss = 4,
+}
+
+local function meets_timing_judgement_threshold(threshold)
+    local actual_rank = timing_judgement_ranks[tostring(last_judgement or ""):lower()] or 0
+    local threshold_rank = timing_judgement_ranks[tostring(threshold or "perfect"):lower()]
+        or timing_judgement_ranks.perfect
+    return actual_rank >= threshold_rank
+end
+
 function M.render(display, hud_draw)
     local screen = screen
     local ref = screen.ref_scale
@@ -418,16 +432,13 @@ function M.render(display, hud_draw)
 
     if measure_skin then skinperf.begin(8) end
     if measure_skin then skinperf.begin(13) end
-    local early_late_threshold = hud_config.FALLBACK_TIMING_THRESHOLD_MS
-    local timing_offset_threshold = hud_config.FALLBACK_TIMING_THRESHOLD_MS
     local settings = game ~= nil and game.settings or nil
-    if settings ~= nil then
-        early_late_threshold = math.max(0, settings.early_late_minimum_offset_ms or hud_config.FALLBACK_TIMING_THRESHOLD_MS)
-        timing_offset_threshold = math.max(0, settings.timing_offset_minimum_offset_ms or hud_config.FALLBACK_TIMING_THRESHOLD_MS)
-    end
+    local early_late_threshold = settings ~= nil and settings.early_late_judgement_threshold or "perfect"
+    local timing_offset_threshold = settings ~= nil and settings.timing_offset_judgement_threshold or "perfect"
 
     local timing_text_batch_count = 0
-    if display.early_late ~= false and early_late_remaining > 0 and math.abs(last_offset_ms) > early_late_threshold then
+    if display.early_late ~= false and early_late_remaining > 0 and
+        meets_timing_judgement_threshold(early_late_threshold) then
         local pulse = pulse_scale(
             early_late_pulse_remaining,
             hud_config.EARLY_LATE_PULSE_TIME,
@@ -446,8 +457,10 @@ function M.render(display, hud_draw)
             direction = "EARLY"
         end
 
-        draw_options.early_late.x = center_x
-        draw_options.early_late.y = screen.height - hud_config.EARLY_LATE_BOTTOM * ref
+        draw_options.early_late.x = center_x + (tonumber(hud_config.EARLY_LATE_X_OFFSET) or 0) * ref
+        draw_options.early_late.y = hud_config.TIMING_FEEDBACK_Y ~= nil
+            and screen.height * hud_config.TIMING_FEEDBACK_Y
+            or screen.height - hud_config.EARLY_LATE_BOTTOM * ref
         draw_options.early_late.size = hud_config.EARLY_LATE_HEIGHT * ref * pulse
         draw_options.early_late.color = timing_color(last_offset_ms)
         draw_options.early_late.alpha = alpha
@@ -457,7 +470,8 @@ function M.render(display, hud_draw)
         text_item.options = draw_options.early_late
     end
 
-    if display.timing ~= false and timing_remaining > 0 and math.abs(last_offset_ms) > timing_offset_threshold then
+    if display.timing ~= false and timing_remaining > 0 and
+        meets_timing_judgement_threshold(timing_offset_threshold) then
         local pulse = pulse_scale(
             timing_pulse_remaining,
             hud_config.TIMING_OFFSET_PULSE_TIME,
@@ -475,8 +489,10 @@ function M.render(display, hud_draw)
             text_cache.offset_text = string.format("%+.1fms", last_offset_ms)
         end
 
-        draw_options.timing.x = center_x
-        draw_options.timing.y = screen.height - hud_config.TIMING_OFFSET_BOTTOM * ref
+        draw_options.timing.x = center_x + (tonumber(hud_config.TIMING_OFFSET_X_OFFSET) or 0) * ref
+        draw_options.timing.y = hud_config.TIMING_FEEDBACK_Y ~= nil
+            and screen.height * hud_config.TIMING_FEEDBACK_Y
+            or screen.height - hud_config.TIMING_OFFSET_BOTTOM * ref
         draw_options.timing.size = hud_config.TIMING_OFFSET_HEIGHT * ref * pulse
         draw_options.timing.color = timing_color(last_offset_ms)
         draw_options.timing.alpha = alpha
@@ -504,7 +520,11 @@ function M.render(display, hud_draw)
             layout.width_px = hud_config.HIT_DELTA_WIDTH * ref
             layout.base_height = hud_config.HIT_DELTA_HEIGHT * ref
             layout.center = center_x
-            layout.top = screen.height - hud_config.HIT_DELTA_BOTTOM * ref - layout.base_height * 0.5
+            if hud_config.HIT_DELTA_TOP ~= nil then
+                layout.top = hud_config.HIT_DELTA_TOP * ref - layout.base_height * 0.5
+            else
+                layout.top = screen.height - hud_config.HIT_DELTA_BOTTOM * ref - layout.base_height * 0.5
+            end
             layout.marker_center = layout.top + layout.base_height * 0.5
             layout.marker_width = hud_config.HIT_DELTA_LINE_WIDTH * ref
             draw_options.hit_zero.start[1] = layout.center

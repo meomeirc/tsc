@@ -27,10 +27,10 @@ function render()
     local panel_w = math.min(PANEL_WIDTH, width * 0.82)
     local panel_h = math.min(PANEL_HEIGHT, height * 0.82)
     local button_w = math.min(ITEM_WIDTH, panel_w - 50)
-    local title_size = 65 * screen.ref_scale
-    local item_size = 38 * screen.ref_scale
-    local label_size = 34 * screen.ref_scale
-    local speed_size = 29 * screen.ref_scale
+    local title_size = 43 * screen.ref_scale
+    local item_size = 25 * screen.ref_scale
+    local label_size = 23 * screen.ref_scale
+    local speed_size = 19 * screen.ref_scale
 
     UI.draw_panel({
         id = "pause_viewport",

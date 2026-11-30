@@ -59,11 +59,11 @@ function M.configure(config)
     for index, item in ipairs(hud_config.JUDGEMENT_COUNT_UI) do
         local shadow = { x = 2, y = 2, color = "#000000", alpha = 0.75 }
         item.label_options = {
-            x = 0, y = 0, font = hud_config.BOLD_FONT, size = 36,
+            x = 0, y = 0, font = hud_config.BOLD_FONT, size = 24,
             color = judgement_color(item.key), anchor = "right", shadow = shadow
         }
         item.count_options = {
-            x = 0, y = 0, font = hud_config.BOLD_FONT, size = 36,
+            x = 0, y = 0, font = hud_config.BOLD_FONT, size = 24,
             color = hud_config.WHITE, anchor = "left", shadow = shadow
         }
         draw_options.judgement_count_batch[index * 2 - 1] = {
@@ -204,13 +204,13 @@ function M.render(display, hud_draw)
             local slot_x = center_x + item.center_offset * ref
             item.label_options.x = slot_x - 8 * ref
             item.label_options.y = counter_y
-            item.label_options.size = 36 * ref
+            item.label_options.size = 24 * ref
             item.label_options.shadow.x = 2 * ref
             item.label_options.shadow.y = 2 * ref
 
             item.count_options.x = slot_x + 8 * ref
             item.count_options.y = counter_y
-            item.count_options.size = 36 * ref
+            item.count_options.size = 24 * ref
             item.count_options.shadow.x = 2 * ref
             item.count_options.shadow.y = 2 * ref
             draw_options.judgement_count_batch[index * 2].text = text_cache.judgement_count_text[index]

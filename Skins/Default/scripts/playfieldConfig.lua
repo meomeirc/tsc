@@ -235,6 +235,10 @@ local function get(view)
             long = makeHitAnimation(false, true),
 
             superFlick = {
+                -- SuperFlicks can switch the source bank away immediately after
+                -- judgement. Keep their effects at the hit-time screen position
+                -- by default; skins can change positionMode to "lane" to attach
+                -- them to the original 3D track instead.
                 outer = makeHitAnimation(not isEditor, false, "screen"),
                 inner = makeHitAnimation(not isEditor, false, "screen"),
             },

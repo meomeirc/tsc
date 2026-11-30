@@ -28,7 +28,8 @@ public static class UnicodeTextRenderer
     private const float FallbackRasterScale = 3f;
     // The content-pipeline font atlas is generated at 24pt for better glyph
     // quality, but the rest of the UI keeps its existing 16pt logical metrics.
-    private const float LogicalFontScale = 16f / 24f;
+    private const float DefaultFontRasterSize = 24f;
+    private const float LogicalFontScale = 16f / DefaultFontRasterSize;
     private const int FallbackCacheLimit = 96;
     private const int TexturePadding = 4;
 
@@ -72,6 +73,22 @@ public static class UnicodeTextRenderer
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DeleteObject(IntPtr objectHandle);
 
+    /// <summary>Returns the nominal font size in the UI's logical units.</summary>
+    /// <remarks>
+    /// This is intentionally distinct from GetLogicalLineSpacing(): line spacing
+    /// includes the face's ascent/descent and line-gap metrics, while draw.text's
+    /// size option describes the nominal font size. Using line spacing as the
+    /// scale basis shrinks a font a second time whenever its line box is taller
+    /// than its nominal size.
+    /// </remarks>
+    public static float GetLogicalFontSize(SpriteFont font)
+    {
+        if (font is null)
+            return 1f;
+        var info = GetFontInfo(font);
+        return Math.Max(1f, info.SizePixels * info.LogicalScale);
+    }
+
     /// <summary>Returns the SpriteFont line spacing in the UI's original logical units.</summary>
     public static float GetLogicalLineSpacing(SpriteFont font)
         => Math.Max(1f, font.LineSpacing * GetLogicalFontScale(font));
@@ -111,6 +128,48 @@ public static class UnicodeTextRenderer
             return font.MeasureString(text) * GetLogicalFontScale(font);
 
         return GetOrCreateEntry(font, text, FontStyle.Regular).Size;
+    }
+
+    /// <summary>
+    /// Measures literal text with additional tracking between Unicode text elements.
+    /// Tracking is skipped for scripts that require cross-element shaping; those
+    /// strings retain the normal shaped measurement instead of breaking joining.
+    /// </summary>
+    public static XnaVector2 MeasureSpacedString(SpriteFont font, string? text,
+        float letterSpacing, float lineHeight = 0f)
+    {
+        if (font is null || string.IsNullOrEmpty(text))
+            return XnaVector2.Zero;
+
+        var naturalLineHeight = GetLogicalLineSpacing(font);
+        var resolvedLineHeight = lineHeight > 0f ? lineHeight : naturalLineHeight;
+        var lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n');
+        var maxWidth = 0f;
+        foreach (var line in lines)
+        {
+            if (line.Length == 0)
+                continue;
+            if (letterSpacing == 0f || RequiresCrossElementShaping(line))
+            {
+                maxWidth = Math.Max(maxWidth, MeasureString(font, line).X);
+                continue;
+            }
+
+            var width = 0f;
+            var hasElement = false;
+            var elements = StringInfo.GetTextElementEnumerator(line);
+            while (elements.MoveNext())
+            {
+                var element = elements.GetTextElement();
+                if (hasElement)
+                    width += letterSpacing;
+                width += MeasureString(font, element).X;
+                hasElement = true;
+            }
+            maxWidth = Math.Max(maxWidth, width);
+        }
+
+        return new XnaVector2(Math.Max(0f, maxWidth), resolvedLineHeight * lines.Length);
     }
 
     /// <summary>
@@ -178,6 +237,106 @@ public static class UnicodeTextRenderer
             origin * sourceScale + new XnaVector2(rasterPadding, rasterPadding),
             scale * logicalScale / FallbackRasterScale, effects, layerDepth);
     }
+
+    /// <summary>Draws one line with character tracking while preserving Unicode grapheme clusters.</summary>
+    public static void DrawSpacedString(SpriteBatch batch, SpriteFont font, string? text, XnaVector2 position,
+        XnaColor color, float rotation, XnaVector2 scale, SpriteEffects effects, float layerDepth,
+        float letterSpacing)
+    {
+        if (font is null || string.IsNullOrEmpty(text))
+            return;
+        if (letterSpacing == 0f || RequiresCrossElementShaping(text))
+        {
+            DrawString(batch, font, text, position, color, rotation, XnaVector2.Zero,
+                scale, effects, layerDepth);
+            return;
+        }
+
+        var cursor = 0f;
+        var cos = MathF.Cos(rotation);
+        var sin = MathF.Sin(rotation);
+        var elements = StringInfo.GetTextElementEnumerator(text);
+        var first = true;
+        while (elements.MoveNext())
+        {
+            var element = elements.GetTextElement();
+            if (!first)
+                cursor += letterSpacing;
+            var offset = new XnaVector2(cursor * scale.X, 0f);
+            var rotated = new XnaVector2(offset.X * cos - offset.Y * sin, offset.X * sin + offset.Y * cos);
+            DrawString(batch, font, element, position + rotated, color, rotation,
+                XnaVector2.Zero, scale, effects, layerDepth);
+            cursor += MeasureString(font, element).X;
+            first = false;
+        }
+    }
+
+    /// <summary>
+    /// Draws text with optional letter spacing and custom baseline spacing. The
+    /// supplied origin is measured in the font's pre-transform logical units.
+    /// </summary>
+    public static void DrawTextWithSpacing(SpriteBatch batch, SpriteFont font, string? text,
+        XnaVector2 position, XnaColor color, float rotation, XnaVector2 origin, XnaVector2 scale,
+        SpriteEffects effects, float layerDepth, float letterSpacing, float lineHeight)
+    {
+        if (font is null || string.IsNullOrEmpty(text))
+            return;
+
+        var naturalLineHeight = GetLogicalLineSpacing(font);
+        var resolvedLineHeight = lineHeight > 0f ? lineHeight : naturalLineHeight;
+        var lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n');
+        var cos = MathF.Cos(rotation);
+        var sin = MathF.Sin(rotation);
+
+        for (var lineIndex = 0; lineIndex < lines.Length; lineIndex++)
+        {
+            var line = lines[lineIndex];
+            if (line.Length == 0)
+                continue;
+
+            var baseline = lineIndex * resolvedLineHeight;
+            if (letterSpacing == 0f || RequiresCrossElementShaping(line))
+            {
+                var local = new XnaVector2(-origin.X * scale.X,
+                    (baseline - origin.Y) * scale.Y);
+                var rotated = new XnaVector2(local.X * cos - local.Y * sin, local.X * sin + local.Y * cos);
+                DrawString(batch, font, line, position + rotated, color, rotation,
+                    XnaVector2.Zero, scale, effects, layerDepth);
+                continue;
+            }
+
+            var cursor = 0f;
+            var elements = StringInfo.GetTextElementEnumerator(line);
+            var first = true;
+            while (elements.MoveNext())
+            {
+                var element = elements.GetTextElement();
+                if (!first)
+                    cursor += letterSpacing;
+                var local = new XnaVector2((cursor - origin.X) * scale.X,
+                    (baseline - origin.Y) * scale.Y);
+                var rotated = new XnaVector2(local.X * cos - local.Y * sin, local.X * sin + local.Y * cos);
+                DrawString(batch, font, element, position + rotated, color, rotation,
+                    XnaVector2.Zero, scale, effects, layerDepth);
+                cursor += MeasureString(font, element).X;
+                first = false;
+            }
+        }
+    }
+
+    private static bool RequiresCrossElementShaping(string text)
+    {
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (IsShapingControl(rune) || RequiresShaping(rune))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>Returns whether tracking individual grapheme clusters would break script shaping.</summary>
+    public static bool RequiresTextShaping(string? text)
+        => !string.IsNullOrEmpty(text) && RequiresCrossElementShaping(text);
 
     /// <summary>Draws a bold/italic text run using the registered font face and Unicode fallback pipeline.</summary>
     public static void DrawStyledString(SpriteBatch batch, SpriteFont font, string? text,
@@ -368,7 +527,7 @@ public static class UnicodeTextRenderer
         // built-in Arial face. Register it lazily as a defensive fallback as well.
         // Unregistered fonts come from the content pipeline. DefaultFont.spritefont
         // is rasterized at 24pt but intentionally drawn at its former 16pt logical size.
-        info = new FontInfo("Arial", Math.Max(1f, font.LineSpacing - 3f), null, LogicalFontScale);
+        info = new FontInfo("Arial", DefaultFontRasterSize, null, LogicalFontScale);
         FontInfos.Add(font, info);
         return info;
     }

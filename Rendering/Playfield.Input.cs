@@ -627,6 +627,9 @@ public sealed partial class Playfield
                     // turn into chart-seek input underneath a custom skin.
                     return;
                 }
+                if (_chartEditorInterfaceRuntime.HandleUiScrollWheel(
+                        pointer.X, pointer.Y, wheelDelta, GetEditorWheelScrollDistance(virtualHeight)))
+                    return;
                 if (uiOverProblems)
                 {
                     RefreshEditorDiagnostics();

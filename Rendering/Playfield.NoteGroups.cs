@@ -937,7 +937,7 @@ public sealed partial class Playfield
     private void DrawEditorNoteGroupPlacementPreview(double currentTick, GearState currentState)
     {
         if (_editorNoteGroupPlacementPreviewRendering || _editorInactiveBankLayerPass || !_chartEditorMode ||
-            _editorPreviewMode || _gameplayMode || !_editorNoteGroupPlacementArmed || _chart is null)
+            _editorPreviewMode || !_editorNoteGroupPlacementArmed || _chart is null)
             return;
 
         // The normal editor hover pass already performs the exact hit test used
@@ -998,7 +998,7 @@ public sealed partial class Playfield
 
     private void DrawEditorNotePlacementPreview(double currentTick, GearState currentState)
     {
-        if (!_chartEditorMode || _editorPreviewMode || _gameplayMode || _editorPanelsViewEnabled ||
+        if (!_chartEditorMode || _editorPreviewMode || _editorPanelsViewEnabled ||
             !_editorPlacementEnabled || _editorConnectorMode || _editorNoteGroupPlacementArmed ||
             _editorNoteGroupEditMode || _editorSuperFlickTool == EditorSuperFlickTool.Place ||
             !_editorMouseHoverActive || _chart is null || _tempo is null)
@@ -1112,6 +1112,7 @@ public sealed partial class Playfield
         var originalViewport = _graphics.Viewport;
         var originalActiveBanksOnlyPass = _editorActiveBanksOnlyPass;
         var originalInactiveBankLayerPass = _editorInactiveBankLayerPass;
+        var originalGameplayMode = _gameplayMode;
         var originalRenderCaches = (
             LinkRootByKey: _linkRootByKey,
             NextLinkByHeadKey: _nextLinkByHeadKey,
@@ -1162,6 +1163,10 @@ public sealed partial class Playfield
         }
 
         _editorNoteGroupPlacementPreviewRendering = true;
+        // Placement ghosts are editor geometry, not live gameplay notes. Render
+        // the isolated preview chart through the same non-interactive path in
+        // autoplay and manual gameplay editor modes.
+        _gameplayMode = false;
         try
         {
             // This temporary chart is kept separate from the real chart. Swapping
@@ -1293,6 +1298,7 @@ public sealed partial class Playfield
                 {
                     _editorActiveBanksOnlyPass = originalActiveBanksOnlyPass;
                     _editorInactiveBankLayerPass = originalInactiveBankLayerPass;
+                    _gameplayMode = originalGameplayMode;
                     _editorNoteGroupPlacementPreviewRendering = false;
                 }
             }

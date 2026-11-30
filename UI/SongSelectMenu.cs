@@ -761,6 +761,10 @@ public sealed class SongSelectMenu : IDisposable
         }
 
         var skinReady = EnsureSkinRuntime();
+        var wheelDelta = mouse.ScrollWheelValue - previousMouse.ScrollWheelValue;
+        var dropdownWheelConsumed = skinReady && wheelDelta != 0 &&
+            _skinRuntime!.HandleUiScrollWheel(mouse.Position.X, mouse.Position.Y, wheelDelta,
+                TSC.UI.SmoothScrollHandler.DefaultWheelPixelsPerNotch);
         RefreshGalleryLayoutMetrics();
         UpdatePreviewAudio(Math.Max(0.0, deltaSeconds));
         if (skinReady)
@@ -816,7 +820,7 @@ public sealed class SongSelectMenu : IDisposable
         // consumes the initial press. Android touch gestures must keep tracking
         // even when that first contact lands on a song card.
         if (!_searchActive)
-            UpdateGalleryScroll(mouse, previousMouse, Math.Max(0.0, deltaSeconds));
+            UpdateGalleryScroll(mouse, previousMouse, Math.Max(0.0, deltaSeconds), dropdownWheelConsumed);
 #endif
 
         if (mousePressed && EnsureSkinRuntime() && _skinRuntime!.HandleUiPointerPressed(mouse.Position.X, mouse.Position.Y))
@@ -831,7 +835,7 @@ public sealed class SongSelectMenu : IDisposable
         // Preserve the existing desktop behavior: interactive controls get first
         // refusal, and only unconsumed presses are passed to gallery scrolling.
         if (!_searchActive)
-            UpdateGalleryScroll(mouse, previousMouse, Math.Max(0.0, deltaSeconds));
+            UpdateGalleryScroll(mouse, previousMouse, Math.Max(0.0, deltaSeconds), dropdownWheelConsumed);
 #endif
 
         // Keep Lua sliders live while dragging, not only on the initial click.
@@ -5919,7 +5923,8 @@ public sealed class SongSelectMenu : IDisposable
         _galleryDragging = false;
     }
 
-    private void UpdateGalleryScroll(MouseState mouse, MouseState previousMouse, double deltaSeconds)
+    private void UpdateGalleryScroll(MouseState mouse, MouseState previousMouse, double deltaSeconds,
+        bool dropdownWheelConsumed = false)
     {
         if (_visibleSongs.Count == 0)
         {
@@ -5948,7 +5953,8 @@ public sealed class SongSelectMenu : IDisposable
         var inDragArea = inGallery && mouse.Position.Y < footerTop;
 
         var wheel = mouse.ScrollWheelValue - previousMouse.ScrollWheelValue;
-        if (!_searchActive && !_packExpanded && !_sortExpanded && !_scrollSpeedPopupExpanded && !_editConfirmOpen && inGallery && wheel != 0)
+        if (!_searchActive && !_packExpanded && !_sortExpanded && !_scrollSpeedPopupExpanded &&
+            !_editConfirmOpen && inGallery && wheel != 0 && !dropdownWheelConsumed)
         {
             // Wheel input uses the existing eased target path. Stop any drag
             // momentum so the wheel immediately takes control of the gallery.

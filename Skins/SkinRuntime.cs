@@ -5,6 +5,7 @@ using XnaRectangle = Microsoft.Xna.Framework.Rectangle;
 using XnaMatrix = Microsoft.Xna.Framework.Matrix;
 using MoonSharp.Interpreter;
 using System.Diagnostics;
+using System.Globalization;
 using System.Collections;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -45,6 +46,7 @@ public sealed class SkinDisplaySettingsView
     {
         public required string Id { get; init; }
         public required string Label { get; init; }
+        public required string Tab { get; init; }
         public required string Column { get; init; }
         public required List<SettingDefinition> Settings { get; init; }
     }
@@ -124,6 +126,10 @@ public sealed class SkinDisplaySettingsView
         => !string.IsNullOrWhiteSpace(name) && _values.TryGetValue(name.Trim(), out var value)
             ? value
             : false;
+
+    /// <summary>Checks whether a numeric setting is declared by this skin.</summary>
+    public bool HasNumber(string name)
+        => !string.IsNullOrWhiteSpace(name) && _numberValues.ContainsKey(name.Trim());
 
     /// <summary>Reads a slider/number declared by this skin's scripts/settings.lua.</summary>
     public double GetNumber(string name)
@@ -214,6 +220,7 @@ public sealed class SkinDisplaySettingsView
             var groupTable = new Table(script);
             groupTable.Set("id", DynValue.NewString(group.Id));
             groupTable.Set("label", DynValue.NewString(group.Label));
+            groupTable.Set("tab", DynValue.NewString(group.Tab));
             groupTable.Set("column", DynValue.NewString(group.Column));
 
             var settings = new Table(script);
@@ -256,7 +263,8 @@ public sealed class SkinDisplaySettingsView
     public int GetColumnRowCount(string column)
     {
         var normalized = string.Equals(column, "right", StringComparison.OrdinalIgnoreCase) ? "right" : "left";
-        return _groups.Where(group => group.Column == normalized).Sum(group => 1 + group.Settings.Count);
+        return _groups.Where(group => group.Tab == "skin" && group.Column == normalized)
+            .Sum(group => 1 + group.Settings.Count);
     }
 
     private static List<SettingGroup> LoadDefinitions(string skinDirectory, string defaultSkinDirectory)
@@ -286,12 +294,16 @@ public sealed class SkinDisplaySettingsView
 
                     var groupId = ReadString(groupValue.Table, "id", $"group_{groupIndex}");
                     var groupLabel = ReadString(groupValue.Table, "label", groupId.Replace('_', ' ').ToUpperInvariant());
-                    var column = ReadString(groupValue.Table, "column", nextAutoColumn).ToLowerInvariant();
+                    var tab = ReadString(groupValue.Table, "tab", "skin").ToLowerInvariant();
+                    if (tab is not ("general" or "audio" or "display" or "skin"))
+                        tab = "skin";
+                    var column = ReadString(groupValue.Table, "column", tab == "skin" ? nextAutoColumn : "left").ToLowerInvariant();
                     if (column is not ("left" or "right"))
                     {
-                        column = nextAutoColumn;
+                        column = tab == "skin" ? nextAutoColumn : "left";
                     }
-                    nextAutoColumn = column == "left" ? "right" : "left";
+                    if (tab == "skin")
+                        nextAutoColumn = column == "left" ? "right" : "left";
 
                     var settingsValue = groupValue.Table.Get("settings");
                     var settings = new List<SettingDefinition>();
@@ -395,6 +407,7 @@ public sealed class SkinDisplaySettingsView
                         {
                             Id = groupId,
                             Label = groupLabel,
+                            Tab = tab,
                             Column = column,
                             Settings = settings
                         });
@@ -525,6 +538,35 @@ public sealed class SkinDisplaySettingsView
 }
 
 /// <summary>
+/// Canonical difficulty metadata exposed to skins. The legacy chart/editor code
+/// continues to use its existing internal difficulty keys; this view provides a
+/// stable skin-facing code, display name, and the shared difficulty palette.
+/// </summary>
+internal static class SkinDifficultyMetadata
+{
+    internal readonly record struct Value(string Code, string Name, string Color);
+
+    internal static Value Normalize(string? difficulty)
+    {
+        var original = (difficulty ?? string.Empty).Trim();
+        var key = original.ToLowerInvariant();
+        if (key.StartsWith("pattern_", StringComparison.Ordinal))
+            key = key[8..];
+
+        return key switch
+        {
+            "ez" or "easy" => new Value("ez", "Easy", "#F3D200"),
+            "nm" or "normal" => new Value("nm", "Normal", "#FF9400"),
+            "hd" or "hard" => new Value("hd", "Hard", "#FF3A2D"),
+            "ex" or "expert" => new Value("ex", "Expert", "#34C4C0"),
+            // XT, Extra, SC, and Secret are the same canonical difficulty.
+            "xt" or "extra" or "sc" or "secret" => new Value("sc", "Extra", "#9560C7"),
+            _ => new Value(key, original, "#FFFFFF")
+        };
+    }
+}
+
+/// <summary>
 /// Read-only gameplay view exposed to skin.lua.
 /// The object only exposes getters; gameplay remains authoritative on the C# side.
 /// `last_playable_tick` is the final note/hold/link-end checkpoint and is separate
@@ -552,6 +594,9 @@ public sealed class SkinGameView
     private string _songName = string.Empty;
     private string _artist = string.Empty;
     private string _difficulty = string.Empty;
+    private string _difficultyCode = string.Empty;
+    private string _difficultyName = string.Empty;
+    private string _difficultyColor = "#FFFFFF";
     private string _element = "DANCER";
     private int? _level;
     private SkinAssetHandle? _album;
@@ -562,6 +607,16 @@ public sealed class SkinGameView
     private bool _compact;
     private double _aspectRatio;
     private double _accuracy;
+    private bool _superFlickWarningLeftActive;
+    private string _superFlickWarningLeftFamily = string.Empty;
+    private string _superFlickWarningLeftTargetBank = string.Empty;
+    private double _superFlickWarningLeftSecondsUntil;
+    private double _superFlickWarningLeftOuterEdgeX;
+    private bool _superFlickWarningRightActive;
+    private string _superFlickWarningRightFamily = string.Empty;
+    private string _superFlickWarningRightTargetBank = string.Empty;
+    private double _superFlickWarningRightSecondsUntil;
+    private double _superFlickWarningRightOuterEdgeX;
     private double _scrollSpeed = Rendering.ChartProjection.DefaultScrollSpeedScale;
     private bool _paused;
     private int _pauseSelection;
@@ -589,7 +644,14 @@ public sealed class SkinGameView
     /// <summary>Song/chart metadata for the result skin.</summary>
     public string song_name => _songName;
     public string artist => _artist;
+    /// <summary>Original chart difficulty value, retained for existing skins.</summary>
     public string difficulty => _difficulty;
+    /// <summary>Canonical lowercase difficulty code: ez, nm, hd, ex, or sc.</summary>
+    public string difficulty_code => _difficultyCode;
+    /// <summary>Canonical display name: Easy, Normal, Hard, Expert, or Extra.</summary>
+    public string difficulty_name => _difficultyName;
+    /// <summary>Established difficulty color shared by song select and results.</summary>
+    public string difficulty_color => _difficultyColor;
     /// <summary>Current chart element used to theme gameplay background panels.</summary>
     public string element => _element;
     public int level => _level ?? 0;
@@ -604,6 +666,16 @@ public sealed class SkinGameView
     public bool compact => _compact;
     public double aspect_ratio => _aspectRatio;
     public double accuracy => _accuracy;
+    public bool superflick_warning_left_active => _superFlickWarningLeftActive;
+    public string superflick_warning_left_family => _superFlickWarningLeftFamily;
+    public string superflick_warning_left_target_bank => _superFlickWarningLeftTargetBank;
+    public double superflick_warning_left_seconds_until => _superFlickWarningLeftSecondsUntil;
+    public double superflick_warning_left_outer_edge_x => _superFlickWarningLeftOuterEdgeX;
+    public bool superflick_warning_right_active => _superFlickWarningRightActive;
+    public string superflick_warning_right_family => _superFlickWarningRightFamily;
+    public string superflick_warning_right_target_bank => _superFlickWarningRightTargetBank;
+    public double superflick_warning_right_seconds_until => _superFlickWarningRightSecondsUntil;
+    public double superflick_warning_right_outer_edge_x => _superFlickWarningRightOuterEdgeX;
     public double scroll_speed => _scrollSpeed;
     public double scroll_speed_min => 0.25;
     public double scroll_speed_max => 9.0;
@@ -679,6 +751,41 @@ public sealed class SkinGameView
     internal void SetCompactMode(bool enabled)
         => _compact = enabled;
 
+    internal void SetSuperFlickWarnings(IReadOnlyList<SkinSuperFlickWarningSnapshot> warnings)
+    {
+        _superFlickWarningLeftActive = false;
+        _superFlickWarningLeftFamily = string.Empty;
+        _superFlickWarningLeftTargetBank = string.Empty;
+        _superFlickWarningLeftSecondsUntil = 0.0;
+        _superFlickWarningLeftOuterEdgeX = 0.0;
+        _superFlickWarningRightActive = false;
+        _superFlickWarningRightFamily = string.Empty;
+        _superFlickWarningRightTargetBank = string.Empty;
+        _superFlickWarningRightSecondsUntil = 0.0;
+        _superFlickWarningRightOuterEdgeX = 0.0;
+
+        for (var i = 0; i < warnings.Count; i++)
+        {
+            var warning = warnings[i];
+            if (string.Equals(warning.Side, "left", StringComparison.OrdinalIgnoreCase))
+            {
+                _superFlickWarningLeftActive = true;
+                _superFlickWarningLeftFamily = warning.Family;
+                _superFlickWarningLeftTargetBank = warning.TargetBank;
+                _superFlickWarningLeftSecondsUntil = warning.SecondsUntil;
+                _superFlickWarningLeftOuterEdgeX = warning.OuterEdgeScreenX;
+            }
+            else if (string.Equals(warning.Side, "right", StringComparison.OrdinalIgnoreCase))
+            {
+                _superFlickWarningRightActive = true;
+                _superFlickWarningRightFamily = warning.Family;
+                _superFlickWarningRightTargetBank = warning.TargetBank;
+                _superFlickWarningRightSecondsUntil = warning.SecondsUntil;
+                _superFlickWarningRightOuterEdgeX = warning.OuterEdgeScreenX;
+            }
+        }
+    }
+
     internal void UpdatePauseState(double scrollSpeed, bool paused, int selection)
     {
         _scrollSpeed = scrollSpeed;
@@ -720,9 +827,27 @@ public sealed class SkinGameView
         _songName = songName ?? string.Empty;
         _artist = artist ?? string.Empty;
         _difficulty = difficulty ?? string.Empty;
+        SetDifficultyMetadata(difficulty);
         _level = level;
         _album = album;
         _albumBig = albumBig;
+    }
+
+    internal void SetSongMetadata(string? songName, string? artist, string? difficulty, int? level)
+    {
+        _songName = songName ?? string.Empty;
+        _artist = artist ?? string.Empty;
+        _difficulty = difficulty ?? string.Empty;
+        SetDifficultyMetadata(difficulty);
+        _level = level;
+    }
+
+    private void SetDifficultyMetadata(string? difficulty)
+    {
+        var normalized = SkinDifficultyMetadata.Normalize(difficulty);
+        _difficultyCode = normalized.Code;
+        _difficultyName = normalized.Name;
+        _difficultyColor = normalized.Color;
     }
 
     /// <summary>Updates only the artwork exposed to editor UI skins.</summary>
@@ -955,7 +1080,10 @@ internal readonly record struct SkinPlayfieldGeometrySnapshot(
     int GeometryTrack,
     StandingNoteBasis? LaneBasis = null,
     string Gear = "mixed",
-    string SideGear = "inactive");
+    string SideGear = "inactive",
+    string LinkDirection = "none",
+    bool IsTerminalLinkTail = false,
+    float SourceTextureAspect = 1f);
 
 internal readonly record struct SkinPlayfieldGeometryTransform(
     float ScaleX,
@@ -1003,7 +1131,16 @@ internal readonly record struct SkinPlayfieldGeometryDrawRequest(
     bool FlipU = false,
     bool FlipV = false,
     bool IsNativeComponent = false,
-    bool RebuildGeometryPlane = false);
+    bool RebuildGeometryPlane = false,
+    bool AutoAspectWidth = false,
+    bool AutoAspectHeight = false,
+    bool FollowLaneRotation = false,
+    string? SizeReferenceRole = null,
+    bool SizeReferenceAxisX = false,
+    float SizeReferenceTextureAspect = 0f,
+    float SizeReferenceScaleX = 1f,
+    float SizeReferenceScaleY = 1f,
+    bool SizeReferenceAutoAspectHeight = false);
 
 internal readonly record struct SkinPlayfieldSpriteSpanSnapshot(
     float StartNormalized,
@@ -1052,6 +1189,13 @@ internal readonly record struct SkinPlayfieldSpriteGeometrySnapshot(
     SkinPlayfieldSpriteSpanSnapshot? Span = null,
     string Gear = "mixed",
     string SideGear = "inactive");
+
+internal readonly record struct SkinSuperFlickWarningSnapshot(
+    string Side,
+    string Family,
+    string TargetBank,
+    double SecondsUntil,
+    float OuterEdgeScreenX);
 
 public sealed class SkinPlayfieldSpriteGeometryHandle
 {
@@ -1322,7 +1466,10 @@ internal readonly record struct SkinPlayfieldSpriteDrawRequest(
     float MinimumInstanceWidth = 0f,
     float MinimumInstanceHeight = 0f,
     bool AlignToLocalSurfaceAcross = false,
-    bool IsNativeComponent = false);
+    bool IsNativeComponent = false,
+    float SpanOffsetX = 0f,
+    float SpanOffsetY = 0f,
+    float SpanOffsetNormal = 0f);
 
 internal readonly record struct SkinPlayfieldSurfaceGeometrySnapshot(
     VertexPositionColorTexture[] Vertices,
@@ -1342,7 +1489,11 @@ internal readonly record struct SkinPlayfieldSurfaceGeometrySnapshot(
     double PressedAtSeconds = -1.0,
     double ReleasedAtSeconds = -1.0,
     double ElapsedSeconds = 0.0,
-    float Direction = 1f);
+    float Direction = 1f,
+    bool Preprojected = false,
+    float JudgeLineAnchorY = 0.5f,
+    string Judgement = "empty",
+    double JudgementOffsetMs = 0.0);
 
 public sealed class SkinPlayfieldSurfaceGeometryHandle
 {
@@ -1367,6 +1518,9 @@ public sealed class SkinPlayfieldSurfaceGeometryHandle
     public double released_at => _snapshot.ReleasedAtSeconds;
     public double elapsed => _snapshot.ElapsedSeconds;
     public float direction => _snapshot.Direction;
+    public float judge_line_anchor_y => _snapshot.JudgeLineAnchorY;
+    public string judgement => _snapshot.Judgement;
+    public double judgement_offset_ms => _snapshot.JudgementOffsetMs;
     public int vertex_count => _snapshot.Vertices.Length;
 
     internal SkinPlayfieldSurfaceGeometryHandle(SkinPlayfieldSurfaceGeometrySnapshot snapshot, long frameId)
@@ -1388,7 +1542,9 @@ internal readonly record struct SkinPlayfieldSurfaceDrawRequest(
     float OffsetY,
     float AnchorX,
     float AnchorY,
-    string Blend);
+    string Blend,
+    bool RespectGeometryOpacity = true,
+    bool PreserveAspectRatio = false);
 
 /// <summary>
 /// Current-view screen projection for a judgement-line track. Supplied to skin hit
@@ -1556,7 +1712,7 @@ internal sealed class SkinAssetStore : IDisposable
         _fallbackSkinDirectory = NormalizeFallbackDirectory(_skinDirectory, fallbackSkinDirectory);
     }
 
-    public SkinAssetHandle? Load(string requestedPath, bool skinOnly = false)
+    public SkinAssetHandle? Load(string requestedPath, bool skinOnly = false, bool selectedSkinOnly = false)
     {
         if (string.IsNullOrWhiteSpace(requestedPath))
             return null;
@@ -1566,17 +1722,17 @@ internal sealed class SkinAssetStore : IDisposable
             return null;
 
         var relativeKey = normalized.Replace(Path.DirectorySeparatorChar, '/');
-        // Keep skin-only and shared-fallback requests separate in the cache. If a
-        // shared request loaded a root asset first, it must not satisfy a skin-only
-        // lookup for that same relative path.
-        var key = (skinOnly ? "skin-only:" : "shared:") + relativeKey;
+        // Keep fallback policies separate in the cache. An asset that was found
+        // through Default or the project root must never satisfy a strict lookup
+        // for artwork owned by the selected skin.
+        var key = (selectedSkinOnly ? "selected-skin-only:" : skinOnly ? "skin-only:" : "shared:") + relativeKey;
         if (_assets.TryGetValue(key, out var cached))
             return cached;
 
         // Prefer the selected skin for every asset. Missing or unreadable assets
         // then fall back to the bundled Default skin, independently of which Lua
         // script is currently active.
-        var skinDirectories = _fallbackSkinDirectory is null
+        var skinDirectories = selectedSkinOnly || _fallbackSkinDirectory is null
             ? new[] { _skinDirectory }
             : new[] { _skinDirectory, _fallbackSkinDirectory };
         foreach (var directory in skinDirectories)
@@ -1598,7 +1754,7 @@ internal sealed class SkinAssetStore : IDisposable
             }
         }
 
-        if (!skinOnly)
+        if (!skinOnly && !selectedSkinOnly)
         {
             // Shared project/executable-root assets remain available for legacy
             // menus, but only after both skin asset locations have been checked.
@@ -3151,7 +3307,16 @@ public sealed class SkinDrawCommand
     internal XnaColor WaveformSelectedColor { get; set; } = XnaColor.White;
     public float TextSize { get; internal set; }
     public float TextMaxWidth { get; internal set; }
+    /// <summary>Additional horizontal advance between Unicode text elements, in the font's pre-size logical units.</summary>
+    public float TextSpacing { get; internal set; }
+    /// <summary>Baseline-to-baseline distance in the font's pre-size logical units; zero uses natural line spacing.</summary>
+    public float TextLineHeight { get; internal set; }
+    /// <summary>Optional screen-space layout/anchor bounds, independent of glyph dimensions.</summary>
+    public Vector2? TextAnchorBounds { get; internal set; }
+    public bool TextHasExplicitWidth { get; internal set; }
     public bool TextWrap { get; internal set; }
+    public string TextFitMode { get; internal set; } = string.Empty;
+    public float TextSizeBasis { get; internal set; }
     public XnaColor Color { get; internal set; } = XnaColor.White;
     public int Layer { get; internal set; }
     /// <summary>Marks commands emitted by render_hit_effects so they can be drawn
@@ -3246,7 +3411,13 @@ public sealed class SkinDrawCommand
         WaveformSelectedColor = XnaColor.White;
         TextSize = 0f;
         TextMaxWidth = 0f;
+        TextSpacing = 0f;
+        TextLineHeight = 0f;
+        TextAnchorBounds = null;
+        TextHasExplicitWidth = false;
         TextWrap = false;
+        TextFitMode = string.Empty;
+        TextSizeBasis = 0f;
         Color = XnaColor.White;
         Layer = 0;
         IsHitEffect = false;
@@ -3422,13 +3593,10 @@ public sealed class SkinRuntime : IDisposable
 {
     private readonly string _scriptPath;
     private readonly string _skinDirectory;
+    internal bool IsNeoClassic => string.Equals(
+        Path.GetFileName(_skinDirectory), "Neo-Classic", StringComparison.OrdinalIgnoreCase);
     private readonly string _defaultSkinDirectory;
-    private readonly bool _useLegacyUiTextSizing;
     private bool _initialLoadDeferred;
-    // The main gameplay skin is also used by the chart editor. Use the older
-    // logical-size basis while editor_mode is active, without changing gameplay
-    // and result HUD sizing after the high-resolution font update.
-    private bool UseLegacyUiTextSizing => _useLegacyUiTextSizing || _game.editor_mode;
     private string? _activeScriptPath;
     private readonly GraphicsDevice _graphics;
     private readonly SkinShaderStore _shaderStore;
@@ -3602,6 +3770,8 @@ public sealed class SkinRuntime : IDisposable
     private readonly List<Table> _playfieldNoteGeometryTables = new();
     private readonly List<Table> _playfieldNoteSpanTables = new();
     private readonly List<Table> _playfieldNoteGeometryRoleTables = new();
+    private readonly List<Table> _playfieldWarningTables = new();
+    private readonly List<DynValue> _playfieldWarningTableValues = new();
     private readonly Dictionary<string, DynValue> _playfieldGeometryRoleValues = new(StringComparer.Ordinal);
     private readonly List<DynValue> _playfieldNoteTableValues = new();
     private readonly List<DynValue> _playfieldNoteGeometryTableValues = new();
@@ -3630,10 +3800,13 @@ public sealed class SkinRuntime : IDisposable
     private Table? _nativeNoteTransformSource;
     private Table? _playfieldNoteFrameTable;
     private Table? _playfieldNotesTable;
+    private Table? _playfieldWarningsTable;
     private DynValue _playfieldNoteFrameValue = DynValue.Nil;
     private DynValue _playfieldNotesValue = DynValue.Nil;
+    private DynValue _playfieldWarningsValue = DynValue.Nil;
     private DynValue _playfieldNoteVersionValue = DynValue.Nil;
     private Script? _playfieldTableOwner;
+    private int _playfieldPreviousWarningCount;
 
     private readonly record struct NativeNoteSelectionKey(
         string NoteType,
@@ -3647,7 +3820,9 @@ public sealed class SkinRuntime : IDisposable
         string Family,
         bool Hit,
         bool Missed,
-        bool Simultaneous);
+        bool Simultaneous,
+        string LinkDirection,
+        bool IsTerminalLinkTail);
 
     private readonly record struct NativeNoteSelectionContext(
         string NoteType,
@@ -3661,11 +3836,13 @@ public sealed class SkinRuntime : IDisposable
         string Family,
         bool Hit,
         bool Missed,
-        bool Simultaneous)
+        bool Simultaneous,
+        string LinkDirection,
+        bool IsTerminalLinkTail)
     {
         public NativeNoteSelectionKey CacheKey => new(
             NoteType, Track, GeometryTrack, Attr, Side, Bank, Gear, SideGear, Family,
-            Hit, Missed, Simultaneous);
+            Hit, Missed, Simultaneous, LinkDirection, IsTerminalLinkTail);
     }
 
     private readonly record struct NativeNoteVariantFilter(
@@ -3680,7 +3857,9 @@ public sealed class SkinRuntime : IDisposable
         int? Attr,
         bool? Hit,
         bool? Missed,
-        bool? Simultaneous)
+        bool? Simultaneous,
+        string? LinkDirection,
+        bool? IsTerminalLinkTail)
     {
         public int Specificity =>
             (NoteType is null ? 0 : 1) + (Side is null ? 0 : 1) +
@@ -3688,7 +3867,8 @@ public sealed class SkinRuntime : IDisposable
             (SideGear is null ? 0 : 1) + (Family is null ? 0 : 1) +
             (Track.HasValue ? 1 : 0) + (GeometryTrack.HasValue ? 1 : 0) +
             (Attr.HasValue ? 1 : 0) + (Hit.HasValue ? 1 : 0) +
-            (Missed.HasValue ? 1 : 0) + (Simultaneous.HasValue ? 1 : 0);
+            (Missed.HasValue ? 1 : 0) + (Simultaneous.HasValue ? 1 : 0) +
+            (LinkDirection is null ? 0 : 1) + (IsTerminalLinkTail.HasValue ? 1 : 0);
 
         public bool Matches(in NativeNoteSelectionContext context) =>
             (NoteType is null || string.Equals(NoteType, context.NoteType, StringComparison.OrdinalIgnoreCase)) &&
@@ -3702,7 +3882,9 @@ public sealed class SkinRuntime : IDisposable
             (!Attr.HasValue || Attr.Value == context.Attr) &&
             (!Hit.HasValue || Hit.Value == context.Hit) &&
             (!Missed.HasValue || Missed.Value == context.Missed) &&
-            (!Simultaneous.HasValue || Simultaneous.Value == context.Simultaneous);
+            (!Simultaneous.HasValue || Simultaneous.Value == context.Simultaneous) &&
+            (LinkDirection is null || string.Equals(LinkDirection, context.LinkDirection, StringComparison.OrdinalIgnoreCase)) &&
+            (!IsTerminalLinkTail.HasValue || IsTerminalLinkTail.Value == context.IsTerminalLinkTail);
     }
 
     private readonly record struct NativeNoteAssetChoice(
@@ -3710,7 +3892,8 @@ public sealed class SkinRuntime : IDisposable
         SkinAssetHandle[]? Frames,
         float FramesPerSecond,
         bool Visible,
-        XnaColor? Tint = null);
+        XnaColor? Tint = null,
+        bool? FlipU = null);
 
     private sealed class NativeNoteAssetVariant
     {
@@ -3735,8 +3918,14 @@ public sealed class SkinRuntime : IDisposable
         public required bool FlipV { get; init; }
         public required float SizeX { get; init; }
         public required float SizeY { get; init; }
+        public required bool AutoAspectWidth { get; init; }
+        public required bool AutoAspectHeight { get; init; }
+        public string? SizeReferenceRole { get; init; }
+        public string? SizeReferenceNoteType { get; init; }
+        public bool SizeReferenceAxisX { get; init; }
         public required SkinPlayfieldGeometrySpace Space { get; init; }
         public required bool RebuildGeometryPlane { get; init; }
+        public required bool FollowLaneRotation { get; init; }
         public Dictionary<NativeNoteSelectionKey, NativeNoteAssetChoice> SelectionCache { get; } = new();
 
         public NativeNoteAssetChoice ResolveChoice(in NativeNoteSelectionContext context)
@@ -3857,6 +4046,8 @@ public sealed class SkinRuntime : IDisposable
     private readonly List<DynValue>[] _chartEditorStateStaleKeyScratch =
         Enumerable.Range(0, 16).Select(_ => new List<DynValue>(8)).ToArray();
     private readonly Dictionary<string, SkinLayoutNode> _layoutNodes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Stack<SkinLayoutNode> _drawGroupStack = new();
+    private int _nextInternalLayoutId;
     // Most gameplay frames contain only absolute-positioned draw commands. Avoid
     // walking every command through the hierarchy resolver when no command or UI
     // control declares an ID/parent relationship.
@@ -3875,6 +4066,9 @@ public sealed class SkinRuntime : IDisposable
     private TempoMap? _pendingPanelTrackTempo;
     private readonly Dictionary<string, SkinUiButton> _uiButtons = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, SkinUiSlider> _uiSliders = new(StringComparer.OrdinalIgnoreCase);
+    // Dropdown scroll handlers are shared across all Lua UI dropdowns in this runtime.
+    // They survive frame rebuilds just like the native menu scroll controllers.
+    private readonly Dictionary<string, TSC.UI.SmoothScrollHandler> _uiDropdownScrollHandlers = new(StringComparer.OrdinalIgnoreCase);
     private float _uiPointerX;
     private float _uiPointerY;
     private bool _uiPointerLeftDown;
@@ -3884,6 +4078,9 @@ public sealed class SkinRuntime : IDisposable
     private string? _uiPressedButtonId;
     private string? _uiPressedSliderId;
     private double? _uiPressedSliderValue;
+    private TSC.UI.SmoothScrollHandler? _uiDropdownContentScrollHandler;
+    private XnaRectangle _uiDropdownContentViewport;
+    private string? _uiDropdownContentOptionId;
     private Func<string, TSC.UI.SmoothScrollHandler?>? _uiScrollHandlerResolver;
     private readonly RasterizerState _uiScissorRasterizerState = new()
     {
@@ -3978,14 +4175,29 @@ public sealed class SkinRuntime : IDisposable
     {
         public string Id { get; }
         public string? ParentId { get; }
-        public SkinDrawCommand? Command { get; }
+        public SkinDrawCommand? Command { get; set; }
         public SkinUiButton? Button { get; }
         public SkinUiSlider? Slider { get; }
-        public Vector2 LocalPosition { get; }
-        public Vector2 LocalEndPosition { get; }
-        public Vector2 Size { get; }
+        public Vector2 LocalPosition { get; set; }
+        public Vector2 BaseLocalPosition { get; }
+        public Vector2 LocalEndPosition { get; set; }
+        public Vector2 Size { get; set; }
         public Vector2 Anchor { get; }
         public bool IsLine { get; }
+        public bool IsGroup { get; set; }
+        public bool AutoWidth { get; set; }
+        public bool AutoHeight { get; set; }
+        public bool FillWidth { get; set; }
+        public bool FillHeight { get; set; }
+        public string LayoutDirection { get; set; } = "none";
+        public string LayoutAlign { get; set; } = "start";
+        public string LayoutJustify { get; set; } = "start";
+        public float LayoutGap { get; set; }
+        public float PaddingLeft { get; set; }
+        public float PaddingRight { get; set; }
+        public float PaddingTop { get; set; }
+        public float PaddingBottom { get; set; }
+        public List<SkinLayoutNode>? Children { get; set; }
         public Vector2 AbsoluteTopLeft { get; set; }
         public bool Resolving { get; set; }
         public bool Resolved { get; set; }
@@ -4008,6 +4220,7 @@ public sealed class SkinRuntime : IDisposable
             Button = button;
             Slider = slider;
             LocalPosition = localPosition;
+            BaseLocalPosition = localPosition;
             LocalEndPosition = localEndPosition;
             Size = size;
             Anchor = anchor;
@@ -4475,19 +4688,6 @@ public sealed class SkinRuntime : IDisposable
         // All Lua files, including the gameplay entry point, live under scripts/.
         // SkinScriptPathResolver still accepts older skins that kept scripts at root.
         _scriptPath = SkinScriptPathResolver.Preferred(_skinDirectory, normalizedScriptFileName);
-        var screenScriptName = Path.GetFileName(scriptFileName);
-        // Keep the pre-resolution-change sizing for menu-style screens. Their fonts
-        // are rasterized at each requested display size, so using rasterSize as the
-        // sizing basis makes the text noticeably larger than it used to be. Gameplay
-        // and result HUDs can opt into the newer em/raster sizing used by high-res fonts.
-        _useLegacyUiTextSizing =
-            string.Equals(screenScriptName, "mainMenu.lua", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(screenScriptName, "settingsMenu.lua", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(screenScriptName, "chartEditorMenu.lua", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(screenScriptName, "songSelect.lua", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(screenScriptName, "chartEditorInterface.lua", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(screenScriptName, "gameplayPause.lua", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(screenScriptName, "transition.lua", StringComparison.OrdinalIgnoreCase);
         _graphics = graphics;
         _shaderStore = new SkinShaderStore(_skinDirectory, _defaultSkinDirectory);
         _shaderRenderer = new SkinGlShaderRenderer(graphics);
@@ -4660,10 +4860,17 @@ public sealed class SkinRuntime : IDisposable
         _drawCommands.Clear();
         _drawCommandPoolIndex = 0;
         _layoutNodes.Clear();
+        _drawGroupStack.Clear();
+        _nextInternalLayoutId = 0;
         _drawCommandsNeedLayoutResolve = false;
         _drawOrder = 0;
         _uiButtons.Clear();
         _uiSliders.Clear();
+        _uiDropdownContentScrollHandler?.CancelPointer();
+        _uiDropdownContentScrollHandler = null;
+        _uiDropdownContentViewport = XnaRectangle.Empty;
+        _uiDropdownContentOptionId = null;
+        _uiDropdownScrollHandlers.Clear();
         _uiPressedButtonId = null;
         _uiPressedSliderId = null;
         _uiPressedSliderValue = null;
@@ -4975,6 +5182,10 @@ public sealed class SkinRuntime : IDisposable
     public bool CycleSkinDisplayChoice(string name)
         => _game.skin_display.CycleChoice(name);
 
+    /// <summary>Sets a per-skin choice setting to one of its declared options.</summary>
+    public bool SetSkinDisplayChoice(string name, string value)
+        => _game.skin_display.SetChoice(name, value);
+
     /// <summary>Gets a per-skin numeric setting.</summary>
     public double GetSkinDisplayNumber(string name)
         => _game.skin_display.GetNumber(name);
@@ -5014,11 +5225,11 @@ public sealed class SkinRuntime : IDisposable
             case "vsync" when value is bool vsync:
                 _game.settings.vsync = vsync;
                 return true;
-            case "early_late_minimum_offset_ms" when value is double earlyLate && double.IsFinite(earlyLate):
-                _game.settings.early_late_minimum_offset_ms = earlyLate;
+            case "early_late_judgement_threshold" when value is string earlyLateThreshold:
+                _game.settings.early_late_judgement_threshold = earlyLateThreshold;
                 return true;
-            case "timing_offset_minimum_offset_ms" when value is double timingOffset && double.IsFinite(timingOffset):
-                _game.settings.timing_offset_minimum_offset_ms = timingOffset;
+            case "timing_offset_judgement_threshold" when value is string timingOffsetThreshold:
+                _game.settings.timing_offset_judgement_threshold = timingOffsetThreshold;
                 return true;
             case "gauge" when value is string gauge:
                 _game.settings.gauge = gauge;
@@ -5317,6 +5528,10 @@ public sealed class SkinRuntime : IDisposable
         return _fonts.LoadShadow(baseFont, blurRadius, expand)?.Font;
     }
 
+    /// <summary>Supplies current chart metadata to the active gameplay and pause skins.</summary>
+    internal void SetGameplaySongMetadata(string? songName, string? artist, string? difficulty, int? level)
+        => _game.SetSongMetadata(songName, artist, difficulty, level);
+
     /// <summary>Supplies song metadata and artwork to gameplayResult.lua.</summary>
     public void SetResultSongInfo(
         string? songName,
@@ -5414,6 +5629,9 @@ public sealed class SkinRuntime : IDisposable
 
     public void SetCompactMode(bool enabled)
         => _game.SetCompactMode(enabled);
+
+    internal void SetSuperFlickWarnings(IReadOnlyList<SkinSuperFlickWarningSnapshot> warnings)
+        => _game.SetSuperFlickWarnings(warnings);
 
     public void UpdatePauseState(double scrollSpeed, bool paused, int selection)
         => _game.UpdatePauseState(scrollSpeed, paused, selection);
@@ -5565,6 +5783,8 @@ public sealed class SkinRuntime : IDisposable
         _drawCommandPoolIndex = 0;
         _drawCommands.Clear();
         _layoutNodes.Clear();
+        _drawGroupStack.Clear();
+        _nextInternalLayoutId = 0;
         _drawCommandsNeedLayoutResolve = false;
         _drawOrder = 0;
         _uiButtons.Clear();
@@ -5692,7 +5912,9 @@ public sealed class SkinRuntime : IDisposable
             DebugLastDrawCommandCount = 0;
             DebugLastCommandSortMilliseconds = 0.0;
 #endif
-            return Array.Empty<SkinDrawCommand>();
+            // Keep the backing collection live: render_notes() can append
+            // screen-space HUD overlays after the initial render() callback.
+            return _drawCommands;
         }
 
         if (_drawCommands.Count == 0)
@@ -5709,7 +5931,9 @@ public sealed class SkinRuntime : IDisposable
             DebugLastDrawCommandCount = 0;
             DebugLastCommandSortMilliseconds = 0.0;
 #endif
-            return Array.Empty<SkinDrawCommand>();
+            // A later playfield callback may append fixed-position draw commands
+            // (for example, an incoming SuperFlick warning) to this same frame.
+            return _drawCommands;
         }
 
         var sortAllocStart = DebugMeasureApiAllocations ? GC.GetAllocatedBytesForCurrentThread() : 0L;
@@ -6678,6 +6902,27 @@ public sealed class SkinRuntime : IDisposable
                     : SamplerState.LinearClamp;
 
                 XnaRectangle? commandScissor = command.ScissorClip;
+                if (command.Kind == SkinDrawCommandKind.Text &&
+                    string.Equals(command.TextFitMode, "crop", StringComparison.Ordinal) &&
+                    command.TextMaxWidth > 0f)
+                {
+                    // Crop from the text's left edge. This uses resolved screen
+                    // coordinates, so it also works for text inside nested groups.
+                    // Scissor clipping is axis-aligned; rotated text is clipped by
+                    // the same screen-space rectangle.
+                    var cropWidth = Math.Min(Math.Abs(command.Size.X), command.TextMaxWidth);
+                    var textLeft = command.TextAnchorBounds is { } textBounds
+                        ? command.Position.X - textBounds.X * command.Anchor.X
+                        : command.Position.X - cropWidth * command.Anchor.X;
+                    var cropLeft = (int)Math.Clamp(MathF.Floor(textLeft), int.MinValue, int.MaxValue);
+                    var cropRight = (int)Math.Clamp(MathF.Ceiling(textLeft + command.TextMaxWidth), int.MinValue, int.MaxValue);
+                    var crop = new XnaRectangle(cropLeft, 0, Math.Max(0, cropRight - cropLeft), Math.Max(1, height));
+                    commandScissor = commandScissor.HasValue
+                        ? XnaRectangle.Intersect(commandScissor.Value, crop)
+                        : crop;
+                    if (commandScissor.Value.Width <= 0 || commandScissor.Value.Height <= 0)
+                        continue;
+                }
                 if (commandScissor is { } requestedClip)
                 {
                     // Lua clip rectangles are expressed in the viewport's local
@@ -6820,7 +7065,8 @@ public sealed class SkinRuntime : IDisposable
                             ? null
                             : command.TextLayoutCache as SkinTextLayout ?? GetCachedTextLayout(font, fallbackFont, text);
                         var measured = userText
-                            ? TSC.Rendering.BbCodeTextRenderer.Measure(font, text)
+                            ? TSC.Rendering.BbCodeTextRenderer.Measure(font, text, 1f,
+                                command.TextSpacing, command.TextLineHeight)
                             : layout!.Size;
                         if (measured.X <= 0f || measured.Y <= 0f)
                             break;
@@ -6828,14 +7074,14 @@ public sealed class SkinRuntime : IDisposable
                         var scale = command.Scale;
                         if (command.TextSize > 0f)
                         {
-                            // Gameplay/result fonts may be rasterized above their display
-                            // size, so size them from the source em. The menu screens keep
-                            // the previous line-spacing basis; switching them to the raw
-                            // raster size made menu text noticeably larger after the font
-                            // resolution change.
-                            var sizeBasis = command.Font is not null && !UseLegacyUiTextSizing
-                                ? Math.Max(1f, command.Font.RasterSize)
-                                : Math.Max(1f, measured.Y);
+                            // `size` describes the nominal font size, not the line box.
+                            // Line spacing includes ascent/descent and extra font metrics;
+                            // using it as a scale basis shrinks glyphs below the requested
+                            // size. The nominal logical font size is shared by custom and
+                            // fallback fonts, while line spacing remains the layout metric.
+                            var sizeBasis = command.TextSizeBasis > 0f
+                                ? command.TextSizeBasis
+                                : Math.Max(1f, TSC.Rendering.UnicodeTextRenderer.GetLogicalFontSize(font));
                             scale *= command.TextSize / sizeBasis;
                         }
 
@@ -6846,13 +7092,15 @@ public sealed class SkinRuntime : IDisposable
                                 TSC.Rendering.BbCodeTextRenderer.DrawTransformed(
                                     spriteBatch, fallbackPixel, drawFont, text, pos, tint,
                                     command.Rotation, drawScale, command.Anchor,
-                                    command.TextMaxWidth, command.TextWrap);
+                                    command.TextMaxWidth, command.TextWrap,
+                                    command.TextSpacing, command.TextLineHeight);
                             }
                             else
                             {
                                 var drawLayout = ReferenceEquals(drawFont, font)
                                     ? layout!
-                                    : BuildTextLayout(drawFont, fallbackFont, text);
+                                    : BuildTextLayout(drawFont, fallbackFont, text,
+                                        command.TextSpacing, command.TextLineHeight);
                                 DrawTextWithFallback(
                                     spriteBatch, drawLayout, pos, tint,
                                     command.Rotation, drawScale, command.Anchor);
@@ -6879,8 +7127,10 @@ public sealed class SkinRuntime : IDisposable
                                 // Backwards-compatible handling for old Lua skins
                                 // that pass an independent fonts.shadow(raster, ...).
                                 var shadowMeasured = userText
-                                    ? TSC.Rendering.BbCodeTextRenderer.Measure(shadowFont, text)
-                                    : GetCachedTextLayout(shadowFont, fallbackFont, text).Size;
+                                    ? TSC.Rendering.BbCodeTextRenderer.Measure(
+                                        shadowFont, text, 1f, command.TextSpacing, command.TextLineHeight)
+                                    : GetCachedTextLayout(shadowFont, fallbackFont, text,
+                                        letterSpacing: command.TextSpacing, lineHeight: command.TextLineHeight).Size;
                                 if (shadowMeasured.X > 0f && shadowMeasured.Y > 0f)
                                 {
                                     shadowScale = new Vector2(
@@ -7031,14 +7281,18 @@ public sealed class SkinRuntime : IDisposable
         public List<SkinTextRun> Runs { get; } = new();
         public Vector2 Size { get; set; }
         public int LineCount { get; set; }
+        public float LineHeight { get; set; }
+        public float LetterSpacing { get; set; }
 
         public SkinTextLayout(SpriteFont primaryFont) => PrimaryFont = primaryFont;
     }
 
-    private readonly record struct SkinTextLayoutCacheKey(SpriteFont PrimaryFont, SpriteFont FallbackFont, string Text);
+    private readonly record struct SkinTextLayoutCacheKey(
+        SpriteFont PrimaryFont, SpriteFont FallbackFont, string Text,
+        float WrapWidth, float LetterSpacing, float LineHeight);
     private readonly record struct SkinUserTextMeasureCacheKey(
         SpriteFont Font, string Text, float TextSize, float MaxWidth,
-        float ScaleX, float ScaleY, bool LegacySizing, bool Wrapped);
+        float LetterSpacing, float LineHeight, float ScaleX, float ScaleY, bool Wrapped);
 
     private sealed class SkinUserTextMeasureCacheEntry
     {
@@ -7095,14 +7349,24 @@ public sealed class SkinRuntime : IDisposable
         }
     }
 
-    private SkinTextLayout GetCachedTextLayout(SpriteFont primaryFont, SpriteFont fallbackFont, string text)
+    private SkinTextLayout GetCachedTextLayout(
+        SpriteFont primaryFont, SpriteFont fallbackFont, string text,
+        float wrapWidth = 0f, float letterSpacing = 0f, float lineHeight = 0f)
     {
         // Very long or empty strings are poor cache candidates. Normal Info-menu
-        // labels and values are short and remain hot across many frames.
+        // labels and values are short and remain hot across many frames. Include
+        // wrapping, tracking, and line height because all three change layout bounds.
+        wrapWidth = float.IsFinite(wrapWidth) ? Math.Max(0f, wrapWidth) : 0f;
+        letterSpacing = float.IsFinite(letterSpacing) ? letterSpacing : 0f;
+        if (letterSpacing != 0f && TSC.Rendering.UnicodeTextRenderer.RequiresTextShaping(text))
+            letterSpacing = 0f;
+        lineHeight = float.IsFinite(lineHeight) ? Math.Max(0f, lineHeight) : 0f;
         if (text.Length == 0 || text.Length > 2048)
-            return BuildTextLayout(primaryFont, fallbackFont, text);
+            return wrapWidth > 0f
+                ? BuildWrappedTextLayout(primaryFont, fallbackFont, text, wrapWidth, letterSpacing, lineHeight)
+                : BuildTextLayout(primaryFont, fallbackFont, text, letterSpacing, lineHeight);
 
-        var key = new SkinTextLayoutCacheKey(primaryFont, fallbackFont, text);
+        var key = new SkinTextLayoutCacheKey(primaryFont, fallbackFont, text, wrapWidth, letterSpacing, lineHeight);
         if (_textLayoutCache.TryGetValue(key, out var cached))
         {
             if (cached != _textLayoutLru.First)
@@ -7113,7 +7377,9 @@ public sealed class SkinRuntime : IDisposable
             return cached.Value.Layout;
         }
 
-        var layout = BuildTextLayout(primaryFont, fallbackFont, text);
+        var layout = wrapWidth > 0f
+            ? BuildWrappedTextLayout(primaryFont, fallbackFont, text, wrapWidth, letterSpacing, lineHeight)
+            : BuildTextLayout(primaryFont, fallbackFont, text, letterSpacing, lineHeight);
         var entry = new SkinTextLayoutCacheEntry(key, layout);
         var node = _textLayoutLru.AddFirst(entry);
         _textLayoutCache[key] = node;
@@ -7127,6 +7393,116 @@ public sealed class SkinRuntime : IDisposable
             }
         }
         return layout;
+    }
+
+    /// <summary>
+    /// Builds a literal-text layout with word wrapping. It uses grapheme clusters
+    /// when a single word is wider than the available line, so surrogate pairs and
+    /// combining sequences are never split across lines. Measurement includes the
+    /// same letter spacing used by the final renderer.
+    /// </summary>
+    private SkinTextLayout BuildWrappedTextLayout(
+        SpriteFont primaryFont, SpriteFont fallbackFont, string text, float maxWidth,
+        float letterSpacing, float lineHeight)
+    {
+        if (string.IsNullOrEmpty(text) || maxWidth <= 0f)
+            return BuildTextLayout(primaryFont, fallbackFont, text, letterSpacing, lineHeight);
+
+        var output = new System.Text.StringBuilder(text.Length + 16);
+        var line = new System.Text.StringBuilder();
+        var word = new System.Text.StringBuilder();
+        var pendingWhitespace = new System.Text.StringBuilder();
+
+        float Measure(string value)
+            => value.Length == 0 ? 0f
+                : GetCachedTextLayout(primaryFont, fallbackFont, value, 0f, letterSpacing, lineHeight).Size.X;
+
+        void FinishLine(bool explicitBreak)
+        {
+            output.Append(line);
+            line.Clear();
+            if (explicitBreak)
+                output.Append('\n');
+        }
+
+        void FlushWord()
+        {
+            if (word.Length == 0)
+                return;
+
+            var wordText = word.ToString();
+            var spaces = pendingWhitespace.ToString();
+            var candidate = line.ToString() + spaces + wordText;
+
+            if (line.Length > 0 && Measure(candidate) > maxWidth)
+            {
+                FinishLine(true);
+                spaces = string.Empty;
+            }
+            else if (line.Length == 0 && output.Length > 0)
+            {
+                // Whitespace at a soft-wrapped line boundary is discarded.
+                spaces = string.Empty;
+            }
+
+            pendingWhitespace.Clear();
+            if (spaces.Length > 0)
+                line.Append(spaces);
+
+            var joined = line.ToString() + wordText;
+            var elementCount = System.Globalization.StringInfo.ParseCombiningCharacters(wordText).Length;
+            if (Measure(joined) <= maxWidth || elementCount <= 1)
+            {
+                line.Append(wordText);
+            }
+            else
+            {
+                // A long unbroken token is split only at Unicode text-element
+                // boundaries. A single grapheme wider than maxWidth is kept whole.
+                var enumerator = System.Globalization.StringInfo.GetTextElementEnumerator(wordText);
+                while (enumerator.MoveNext())
+                {
+                    var element = enumerator.GetTextElement();
+                    var elementCandidate = line.ToString() + element;
+                    if (line.Length > 0 && Measure(elementCandidate) > maxWidth)
+                        FinishLine(true);
+                    line.Append(element);
+                }
+            }
+
+            word.Clear();
+        }
+
+        var elements = System.Globalization.StringInfo.GetTextElementEnumerator(text);
+        while (elements.MoveNext())
+        {
+            var element = elements.GetTextElement();
+            if (element is "\r" or "\n" or "\r\n")
+            {
+                FlushWord();
+                pendingWhitespace.Clear();
+                FinishLine(true);
+                continue;
+            }
+
+            if (element.Length > 0 && element.All(char.IsWhiteSpace))
+            {
+                FlushWord();
+                pendingWhitespace.Append(element);
+                continue;
+            }
+
+            word.Append(element);
+        }
+
+        FlushWord();
+        if (pendingWhitespace.Length > 0)
+        {
+            var trailing = pendingWhitespace.ToString();
+            line.Append(trailing);
+        }
+        output.Append(line);
+        return BuildTextLayout(primaryFont, fallbackFont, output.ToString(), letterSpacing, lineHeight);
     }
 
     private void ClearTextLayoutCache()
@@ -7144,7 +7520,9 @@ public sealed class SkinRuntime : IDisposable
     /// which uses installed fallback fonts and shaped text rendering before using '?'.
     /// Widths from fallback runs are normalized to the primary font's line height.
     /// </summary>
-    private static SkinTextLayout BuildTextLayout(SpriteFont primaryFont, SpriteFont fallbackFont, string text)
+    private static SkinTextLayout BuildTextLayout(
+        SpriteFont primaryFont, SpriteFont fallbackFont, string text,
+        float letterSpacing = 0f, float lineHeight = 0f)
     {
         var layout = new SkinTextLayout(primaryFont);
         if (string.IsNullOrEmpty(text))
@@ -7155,11 +7533,15 @@ public sealed class SkinRuntime : IDisposable
         // while skin fonts use their own raster sizes. Keep layout metrics in the
         // same logical space as each font's actual draw scale.
         var primaryLineSpacing = TSC.Rendering.UnicodeTextRenderer.GetLogicalLineSpacing(primaryFont);
+        var resolvedLineHeight = lineHeight > 0f ? lineHeight : primaryLineSpacing;
+        if (letterSpacing != 0f && TSC.Rendering.UnicodeTextRenderer.RequiresTextShaping(text))
+            letterSpacing = 0f;
         var line = 0;
         var lineWidth = 0f;
         var maxLineWidth = 0f;
         SpriteFont? runFont = null;
         var runText = new System.Text.StringBuilder();
+        var hasLineElement = false;
 
         void FlushRun()
         {
@@ -7170,75 +7552,149 @@ public sealed class SkinRuntime : IDisposable
             var runLineSpacing = TSC.Rendering.UnicodeTextRenderer.GetLogicalLineSpacing(runFont);
             var ratio = primaryLineSpacing / Math.Max(1f, runLineSpacing);
             layout.Runs.Add(new SkinTextRun(runFont, value, line, lineWidth, ratio));
-            lineWidth += TSC.Rendering.UnicodeTextRenderer.MeasureString(runFont, value).X * ratio;
-            runText.Clear();
-        }
-
-        void AppendGlyph(SpriteFont glyphFont, char glyph)
-        {
-            if (runFont is not null && !ReferenceEquals(runFont, glyphFont))
-                FlushRun();
-            runFont = glyphFont;
-            runText.Append(glyph);
-        }
-
-        for (var i = 0; i < text.Length; i++)
-        {
-            var character = text[i];
-            if (character == '\r' || character == '\n')
+            var runWidth = 0f;
+            if (letterSpacing != 0f)
             {
-                FlushRun();
-                if (character == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
-                    i++;
-                maxLineWidth = Math.Max(maxLineWidth, lineWidth);
-                line++;
-                lineWidth = 0f;
-                runFont = null;
-                continue;
-            }
-
-            if (character == '\t')
-            {
-                var spaceFont = FontContainsCharacter(primaryFont, ' ') ? primaryFont : fallbackFont;
-                for (var space = 0; space < 4; space++)
-                    AppendGlyph(spaceFont, ' ');
-                continue;
-            }
-
-            // SpriteFont is UTF-16-char based. Preserve supplementary Unicode pairs
-            // in the fallback run so the Unicode text renderer can draw them through
-            // the OS font fallback stack rather than replacing them with '?'.
-            if (char.IsHighSurrogate(character) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
-            {
-                AppendGlyph(fallbackFont, character);
-                AppendGlyph(fallbackFont, text[++i]);
-                continue;
-            }
-
-            if (char.IsControl(character))
-                continue;
-
-            if (FontContainsCharacter(primaryFont, character))
-            {
-                AppendGlyph(primaryFont, character);
-            }
-            else if (FontContainsCharacter(fallbackFont, character))
-            {
-                AppendGlyph(fallbackFont, character);
+                var elements = System.Globalization.StringInfo.GetTextElementEnumerator(value);
+                var firstElement = true;
+                while (elements.MoveNext())
+                {
+                    if (!firstElement)
+                        runWidth += letterSpacing;
+                    runWidth += TSC.Rendering.UnicodeTextRenderer.MeasureString(
+                        runFont, elements.GetTextElement()).X * ratio;
+                    firstElement = false;
+                }
             }
             else
             {
-                // Keep the requested code point. The default SpriteFont may not
-                // contain it, but UnicodeTextRenderer can resolve it through the
-                // system fallback fonts and only substitutes '?' if none can draw it.
-                AppendGlyph(fallbackFont, character);
+                runWidth = TSC.Rendering.UnicodeTextRenderer.MeasureString(runFont, value).X * ratio;
+            }
+            lineWidth += runWidth;
+            runText.Clear();
+        }
+
+        void FinishLine()
+        {
+            FlushRun();
+            maxLineWidth = Math.Max(maxLineWidth, lineWidth);
+            line++;
+            lineWidth = 0f;
+            runFont = null;
+            hasLineElement = false;
+        }
+
+        void AppendElement(string element)
+        {
+            if (element.Length == 0)
+                return;
+
+            // Keep a grapheme cluster together. If any code unit is absent from
+            // the primary atlas, route the complete cluster through the fallback
+            // renderer so combining marks and surrogate pairs remain intact.
+            var elementFont = element.All(character =>
+                !char.IsSurrogate(character) &&
+                (!char.IsControl(character) || character == '\t') &&
+                FontContainsCharacter(primaryFont, character))
+                ? primaryFont
+                : fallbackFont;
+
+            if (!ReferenceEquals(runFont, elementFont))
+            {
+                FlushRun();
+                runFont = elementFont;
+                if (hasLineElement && letterSpacing != 0f)
+                    lineWidth += letterSpacing;
+            }
+            else if (letterSpacing != 0f && runText.Length == 0 && hasLineElement)
+            {
+                lineWidth += letterSpacing;
+            }
+
+            runText.Append(element);
+            hasLineElement = true;
+        }
+
+        if (letterSpacing == 0f)
+        {
+            // Preserve the original batched path when tracking is not requested.
+            void AppendGlyph(SpriteFont glyphFont, char glyph)
+            {
+                if (runFont is not null && !ReferenceEquals(runFont, glyphFont))
+                    FlushRun();
+                runFont = glyphFont;
+                runText.Append(glyph);
+            }
+
+            for (var i = 0; i < text.Length; i++)
+            {
+                var character = text[i];
+                if (character == '\r' || character == '\n')
+                {
+                    FinishLine();
+                    if (character == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
+                        i++;
+                    continue;
+                }
+
+                if (character == '\t')
+                {
+                    var spaceFont = FontContainsCharacter(primaryFont, ' ') ? primaryFont : fallbackFont;
+                    for (var space = 0; space < 4; space++)
+                        AppendGlyph(spaceFont, ' ');
+                    continue;
+                }
+
+                // SpriteFont is UTF-16-char based. Preserve supplementary Unicode pairs
+                // in the fallback run so the Unicode text renderer can draw them through
+                // the OS font fallback stack rather than replacing them with '?'.
+                if (char.IsHighSurrogate(character) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                {
+                    AppendGlyph(fallbackFont, character);
+                    AppendGlyph(fallbackFont, text[++i]);
+                    continue;
+                }
+
+                if (char.IsControl(character))
+                    continue;
+
+                if (FontContainsCharacter(primaryFont, character))
+                    AppendGlyph(primaryFont, character);
+                else
+                    AppendGlyph(fallbackFont, character);
+            }
+        }
+        else
+        {
+            var elements = System.Globalization.StringInfo.GetTextElementEnumerator(text);
+            while (elements.MoveNext())
+            {
+                var element = elements.GetTextElement();
+                if (element is "\r" or "\n" or "\r\n")
+                {
+                    FinishLine();
+                    continue;
+                }
+
+                if (element == "\t")
+                {
+                    for (var space = 0; space < 4; space++)
+                        AppendElement(" ");
+                    continue;
+                }
+
+                if (element.All(char.IsControl))
+                    continue;
+                AppendElement(element);
             }
         }
 
         FlushRun();
         maxLineWidth = Math.Max(maxLineWidth, lineWidth);
         layout.LineCount = line + 1;
-        layout.Size = new Vector2(maxLineWidth, primaryLineSpacing * layout.LineCount);
+        layout.LineHeight = resolvedLineHeight;
+        layout.LetterSpacing = letterSpacing;
+        layout.Size = new Vector2(Math.Max(0f, maxLineWidth), resolvedLineHeight * layout.LineCount);
         return layout;
     }
 
@@ -7254,29 +7710,33 @@ public sealed class SkinRuntime : IDisposable
         if (layout.Runs.Count == 0 || layout.Size.X <= 0f || layout.Size.Y <= 0f)
             return;
 
+        // The group layout positions the text's anchor point using the child's
+        // allocation bounds. The renderer must anchor the actual glyph block,
+        // not subtract the allocation bounds a second time. Using the measured
+        // text size here lets centered/right/bottom anchors align glyphs inside
+        // a wider/taller allocation while still allowing them to overflow it.
         var origin = new Vector2(layout.Size.X * anchor.X, layout.Size.Y * anchor.Y);
-        var logicalLineSpacing = TSC.Rendering.UnicodeTextRenderer.GetLogicalLineSpacing(layout.PrimaryFont);
         var cos = MathF.Cos(rotation);
         var sin = MathF.Sin(rotation);
         foreach (var run in layout.Runs)
         {
             var local = new Vector2(
                 (run.OffsetX - origin.X) * scale.X,
-                (run.Line * logicalLineSpacing - origin.Y) * scale.Y);
+                (run.Line * layout.LineHeight - origin.Y) * scale.Y);
             var rotated = new Vector2(
                 local.X * cos - local.Y * sin,
                 local.X * sin + local.Y * cos);
             var runScale = scale * run.ScaleRatio;
-            UnicodeTextRenderer.DrawString(spriteBatch, 
+            UnicodeTextRenderer.DrawSpacedString(spriteBatch,
                 run.Font,
                 run.Text,
                 position + rotated,
                 tint,
                 rotation,
-                Vector2.Zero,
                 runScale,
                 SpriteEffects.None,
-                0f);
+                0f,
+                layout.LetterSpacing / Math.Max(0.0001f, run.ScaleRatio));
         }
     }
 
@@ -9619,15 +10079,19 @@ public sealed class SkinRuntime : IDisposable
         table.Set("load", DynValue.NewCallback((_, args) =>
         {
             if (args.Count < 1 || args[0].Type != DataType.String)
-                throw new ScriptRuntimeException("assets.load(path[, skin_only]) expects a string path");
+                throw new ScriptRuntimeException("assets.load(path[, skin_only[, selected_skin_only]]) expects a string path");
 
             var requested = args[0].String!;
             // An optional second argument disables project/executable-root fallback.
             // Use this for assets that belong to a skin and must not silently use a
             // separate loose file beside the game, such as the main-menu logo.
             var skinOnly = args.Count > 1 && args[1].Type == DataType.Boolean && args[1].Boolean;
+            // The third argument disables Default-skin fallback as well. Use it
+            // for artwork that must be owned by the selected skin, even when its
+            // filename intentionally matches a Default texture.
+            var selectedSkinOnly = args.Count > 2 && args[2].Type == DataType.Boolean && args[2].Boolean;
 
-            var asset = _assets.Load(requested, skinOnly);
+            var asset = _assets.Load(requested, skinOnly, selectedSkinOnly);
             if (asset is null)
             {
                 WriteLog($"[skin] asset not found: {requested}");
@@ -9986,6 +10450,9 @@ public sealed class SkinRuntime : IDisposable
         table.Set("input", DynValue.NewCallback(RegisterUiInput));
         table.Set("slider", DynValue.NewCallback(RegisterUiSlider));
         table.Set("scrollbar_thumb", DynValue.NewCallback((_, args) => GetUiScrollbarThumb(script, args)));
+        table.Set("scroll_position", DynValue.NewCallback(ReadUiScrollPosition));
+        table.Set("set_scroll_position", DynValue.NewCallback(SetUiScrollPosition));
+        table.Set("dispatch", DynValue.NewCallback(DispatchUiAction));
         table.Set("state", DynValue.NewCallback(ReadUiState));
         table.Set("get", DynValue.NewCallback(GetUiLayout));
         return table;
@@ -10028,6 +10495,108 @@ public sealed class SkinRuntime : IDisposable
         result.Set("width", DynValue.NewNumber(thumb.Width));
         result.Set("height", DynValue.NewNumber(thumb.Height));
         return DynValue.NewTable(result);
+    }
+
+    private TSC.UI.SmoothScrollHandler? ResolveUiScrollHandler(string id)
+    {
+        var resolved = _uiScrollHandlerResolver?.Invoke(id);
+        if (resolved is not null)
+            return resolved;
+
+        // The shared dropdown component uses a reserved ID prefix so every screen
+        // can create its own persistent scroll state without adding a host-specific
+        // resolver entry for each individual dropdown.
+        if (!id.StartsWith("ui_dropdown_", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        if (!_uiDropdownScrollHandlers.TryGetValue(id, out var handler))
+        {
+            handler = new TSC.UI.SmoothScrollHandler();
+            _uiDropdownScrollHandlers[id] = handler;
+        }
+        return handler;
+    }
+
+    private DynValue ReadUiScrollPosition(ScriptExecutionContext _, CallbackArguments args)
+    {
+        if (args.Count < 1 || args[0].Type != DataType.String || string.IsNullOrWhiteSpace(args[0].String))
+            throw new ScriptRuntimeException("ui.scroll_position(id) expects a non-empty scrollbar id");
+
+        var id = args[0].String!.Trim();
+        var handler = ResolveUiScrollHandler(id);
+        if (handler is null)
+            throw new ScriptRuntimeException($"ui.scroll_position('{id}') could not find a shared scroll handler");
+        return DynValue.NewNumber(handler.Position);
+    }
+
+    private DynValue SetUiScrollPosition(ScriptExecutionContext _, CallbackArguments args)
+    {
+        if (args.Count < 2 || args[0].Type != DataType.String || string.IsNullOrWhiteSpace(args[0].String) ||
+            args[1].Type != DataType.Number || !double.IsFinite(args[1].Number))
+            throw new ScriptRuntimeException("ui.set_scroll_position(id, value) expects a non-empty id and finite number");
+
+        var id = args[0].String!.Trim();
+        var handler = ResolveUiScrollHandler(id);
+        if (handler is null)
+            throw new ScriptRuntimeException($"ui.set_scroll_position('{id}') could not find a shared scroll handler");
+        handler.SetPosition(args[1].Number);
+        return DynValue.NewNumber(handler.Position);
+    }
+
+    private DynValue DispatchUiAction(ScriptExecutionContext _, CallbackArguments args)
+    {
+        if (args.Count < 1 || args[0].Type != DataType.String || string.IsNullOrWhiteSpace(args[0].String))
+            throw new ScriptRuntimeException("ui.dispatch(action, value) expects a non-empty action name");
+
+        object? value = null;
+        if (args.Count > 1)
+        {
+            value = args[1].Type switch
+            {
+                DataType.Nil => null,
+                DataType.Number => args[1].Number,
+                DataType.String => args[1].String,
+                DataType.Boolean => args[1].Boolean,
+                _ => throw new ScriptRuntimeException("ui.dispatch value must be a number, string, boolean, or nil"),
+            };
+        }
+
+        EmitUiAction(args[0].String!.Trim(), value);
+        return DynValue.NewBoolean(true);
+    }
+
+    /// <summary>
+    /// Routes wheel input to the visible viewport of a shared Lua dropdown. The
+    /// dropdown registers a popup viewport hitbox plus its native thumb-aware
+    /// scrollbar; both resolve to the same persistent SmoothScrollHandler.
+    /// </summary>
+    public bool HandleUiScrollWheel(float x, float y, int wheelDelta, double pixelsPerNotch)
+    {
+        if (wheelDelta == 0 || !double.IsFinite(pixelsPerNotch) || pixelsPerNotch <= 0.0)
+            return false;
+
+        foreach (var viewport in _uiButtons.Values)
+        {
+            if (!viewport.Id.StartsWith("ui_dropdown_", StringComparison.OrdinalIgnoreCase) ||
+                !viewport.Id.EndsWith("_viewport", StringComparison.OrdinalIgnoreCase) ||
+                !viewport.Contains(x, y))
+                continue;
+
+            var scrollId = viewport.Id[..^"_viewport".Length] + "_scrollbar";
+            if (_uiSliders.TryGetValue(scrollId, out var slider) && slider.ThumbAware && slider.ScrollHandler is not null)
+            {
+                var handler = slider.ScrollHandler;
+                handler.SetMaximum(slider.Max - slider.Min);
+                handler.HandleWheel(wheelDelta, pixelsPerNotch);
+            }
+
+            // Even a short, non-scrollable dropdown owns the wheel while the
+            // pointer is inside it; otherwise the event can leak into the chart
+            // or a scrollable screen behind the popup.
+            return true;
+        }
+
+        return false;
     }
 
     private DynValue GetUiLayout(ScriptExecutionContext _, CallbackArguments args)
@@ -10075,12 +10644,12 @@ public sealed class SkinRuntime : IDisposable
             if (_layoutNodes.ContainsKey(id) || _uiButtons.ContainsKey(id) || _uiSliders.ContainsKey(id))
                 throw new ScriptRuntimeException($"ui control '{id}' is already registered this frame");
 
-            var parentId = GetOptionalString(options, "parent")?.Trim();
+            var parentId = GetDrawParentId(options);
             if (string.IsNullOrWhiteSpace(parentId)) parentId = null;
-            var x = GetOptionalNumber(options, "x", 0.0);
-            var y = GetOptionalNumber(options, "y", 0.0);
-            var width = GetOptionalNumber(options, "width", 0.0);
-            var height = GetOptionalNumber(options, "height", 0.0);
+            var x = GetLayoutLength(options.Get("x"), 0f, "x", parentId, vertical: false);
+            var y = GetLayoutLength(options.Get("y"), 0f, "y", parentId, vertical: true);
+            var width = GetLayoutLength(options.Get("width"), 0f, "width", parentId, vertical: false);
+            var height = GetLayoutLength(options.Get("height"), 0f, "height", parentId, vertical: true);
             if (width <= 0 || height <= 0)
                 throw new ScriptRuntimeException($"{controlName} '{id}' requires positive width and height");
 
@@ -10167,12 +10736,12 @@ public sealed class SkinRuntime : IDisposable
         if (_layoutNodes.ContainsKey(id) || _uiButtons.ContainsKey(id) || _uiSliders.ContainsKey(id))
             throw new ScriptRuntimeException($"ui control '{id}' is already registered this frame");
 
-        var parentId = GetOptionalString(options, "parent")?.Trim();
+        var parentId = GetDrawParentId(options);
         if (string.IsNullOrWhiteSpace(parentId)) parentId = null;
-        var x = GetOptionalNumber(options, "x", 0.0);
-        var y = GetOptionalNumber(options, "y", 0.0);
-        var width = GetOptionalNumber(options, "width", 0.0);
-        var height = GetOptionalNumber(options, "height", 0.0);
+        var x = GetLayoutLength(options.Get("x"), 0f, "x", parentId, vertical: false);
+        var y = GetLayoutLength(options.Get("y"), 0f, "y", parentId, vertical: true);
+        var width = GetLayoutLength(options.Get("width"), 0f, "width", parentId, vertical: false);
+        var height = GetLayoutLength(options.Get("height"), 0f, "height", parentId, vertical: true);
         if (width <= 0 || height <= 0)
             throw new ScriptRuntimeException($"ui.slider '{id}' requires positive width and height");
 
@@ -10222,9 +10791,11 @@ public sealed class SkinRuntime : IDisposable
             throw new ScriptRuntimeException($"ui.slider '{id}' step must be finite and >= 0");
 
         var scissorClip = GetScissorClip(options);
-        var scrollHandler = thumbAware ? _uiScrollHandlerResolver?.Invoke(id) : null;
+        var scrollHandler = thumbAware ? ResolveUiScrollHandler(id) : null;
         if (thumbAware && scrollHandler is null)
             throw new ScriptRuntimeException($"ui.slider '{id}' could not resolve its shared SmoothScrollHandler");
+        if (thumbAware && scrollHandler is not null)
+            scrollHandler.SetMaximum(max - min);
 
         var slider = new SkinUiSlider(
             id,
@@ -10360,6 +10931,26 @@ public sealed class SkinRuntime : IDisposable
         _uiPointerLeftDown = leftDown;
         if (!leftDown)
         {
+            if (wasLeftDown && _uiDropdownContentScrollHandler is { } dropdownScrollHandler)
+            {
+                var dragged = dropdownScrollHandler.HandleContentDrag(
+                    pointerPressed: false,
+                    pointerDown: false,
+                    pointerX: x,
+                    pointerY: y,
+                    viewport: _uiDropdownContentViewport,
+                    deltaSeconds: 1.0 / 60.0);
+                if (!dragged && _uiDropdownContentOptionId is { } optionId &&
+                    _uiButtons.TryGetValue(optionId, out var optionButton))
+                    InvokeUiButtonClick(optionButton);
+
+                // HandleContentDrag has already ended the gesture and retained any
+                // inertial target. The handler remains in the shared dictionary.
+                _uiDropdownContentScrollHandler = null;
+                _uiDropdownContentViewport = XnaRectangle.Empty;
+                _uiDropdownContentOptionId = null;
+            }
+
             var releasedSlider = _uiPressedSliderId is not null &&
                 _uiSliders.TryGetValue(_uiPressedSliderId, out var capturedSlider)
                     ? capturedSlider
@@ -10389,6 +10980,12 @@ public sealed class SkinRuntime : IDisposable
             _uiPressedSliderId = null;
             _uiPressedSliderValue = null;
         }
+
+        // Dropdown wheel and touch-flick motion share the same scroll controller
+        // as native menus. Update once per pointer frame for runtimes whose host
+        // does not otherwise call SkinRuntime.Update().
+        foreach (var handler in _uiDropdownScrollHandlers.Values)
+            handler.Update(1.0 / 60.0);
     }
 
     /// <summary>
@@ -10396,14 +10993,20 @@ public sealed class SkinRuntime : IDisposable
     /// a screen transition before the normal mouse-button-up frame can run.
     /// </summary>
     public void CancelUiPointerInteraction()
-        => UpdateUiPointer(_uiPointerX, _uiPointerY, leftDown: false);
+    {
+        _uiDropdownContentScrollHandler?.CancelPointer();
+        _uiDropdownContentScrollHandler = null;
+        _uiDropdownContentViewport = XnaRectangle.Empty;
+        _uiDropdownContentOptionId = null;
+        UpdateUiPointer(_uiPointerX, _uiPointerY, leftDown: false);
+    }
 
     /// <summary>
     /// Measures a string using the same skin font, display size, fallback handling,
     /// and legacy sizing rules as draw.text(). Text-field carets must use these
     /// metrics instead of the built-in Arial SpriteFont used by native UI screens.
     /// </summary>
-    public float MeasureTextWidthForUi(string? text, string fontPath, float textSize)
+    public float MeasureTextWidthForUi(string? text, string fontPath, float textSize, float letterSpacing = 0f)
     {
         text ??= string.Empty;
         if (text.Length == 0 || string.IsNullOrWhiteSpace(fontPath) || !float.IsFinite(textSize) || textSize <= 0f)
@@ -10413,14 +11016,17 @@ public sealed class SkinRuntime : IDisposable
         if (font is null)
             return 0f;
 
+        var sizeBasis = Math.Max(1f, TSC.Rendering.UnicodeTextRenderer.GetLogicalFontSize(font.Font));
+        var sizeMultiplier = textSize / sizeBasis;
+        var layoutSpacing = letterSpacing / Math.Max(0.0001f, sizeMultiplier);
         var measured = _defaultFallbackFont is { } fallback
-            ? GetCachedTextLayout(font.Font, fallback, text).Size
-            : TSC.Rendering.UnicodeTextRenderer.MeasureString(font.Font, GetFontSafeText(font.Font, text));
+            ? GetCachedTextLayout(font.Font, fallback, text, letterSpacing: layoutSpacing).Size
+            : TSC.Rendering.UnicodeTextRenderer.MeasureSpacedString(
+                font.Font, GetFontSafeText(font.Font, text), layoutSpacing);
         if (measured.X <= 0f || measured.Y <= 0f)
             return 0f;
 
-        var sizeBasis = Math.Max(1f, UseLegacyUiTextSizing ? measured.Y : font.RasterSize);
-        return measured.X * (textSize / sizeBasis);
+        return measured.X * sizeMultiplier;
     }
 
     /// <summary>Returns the most recently registered bounds for a skin UI button.</summary>
@@ -10475,7 +11081,7 @@ public sealed class SkinRuntime : IDisposable
     /// by the current Lua render(). Buttons and semantic inputs invoke their action;
     /// sliders capture the pointer and emit the mapped value immediately.
     /// </summary>
-    public bool HandleUiPointerPressed(float x, float y)
+    public bool HandleUiPointerPressed(float x, float y, bool allowDropdownContentDrag = false)
     {
         _uiPointerX = x;
         _uiPointerY = y;
@@ -10497,6 +11103,7 @@ public sealed class SkinRuntime : IDisposable
         SkinUiButton? hitButton = null;
         SkinUiButton? hitBackdropButton = null;
         SkinUiButton? hitModalBackdropButton = null;
+        SkinUiButton? hitDropdownBackdropButton = null;
         foreach (var button in _uiButtons.Values)
         {
             if (!button.Contains(x, y))
@@ -10514,6 +11121,17 @@ public sealed class SkinRuntime : IDisposable
             else if (button.Id.EndsWith("_modal_backdrop", StringComparison.OrdinalIgnoreCase))
             {
                 hitModalBackdropButton = button;
+            }
+            // A shared dropdown is a modal click surface unless its caller gives
+            // the backdrop a negative priority to deliberately sit below another
+            // overlay (for example, the editor's Info panel).
+            else if (button.Id.StartsWith("ui_dropdown_", StringComparison.OrdinalIgnoreCase) &&
+                button.Id.EndsWith("_backdrop", StringComparison.OrdinalIgnoreCase) &&
+                button.HitTestPriority >= 0)
+            {
+                if (hitDropdownBackdropButton is null ||
+                    button.HitTestPriority >= hitDropdownBackdropButton.HitTestPriority)
+                    hitDropdownBackdropButton = button;
             }
             else
             {
@@ -10566,6 +11184,68 @@ public sealed class SkinRuntime : IDisposable
             hitButton = hitModalControlButton ?? (hitModalControlSlider is null ? hitModalBackdropButton : null);
             hitSlider = hitModalControlSlider;
         }
+        else if (hitDropdownBackdropButton is not null)
+        {
+            // The dropdown owns pointer input outside its own popup as well, so a
+            // click dismisses it instead of activating a control underneath.
+            // Its options, viewport and scrollbar remain interactive by sharing
+            // the dropdown's stable ID prefix.
+            var dropdownPrefix = hitDropdownBackdropButton.Id[..^"_backdrop".Length];
+            SkinUiButton? dropdownControlButton = null;
+            SkinUiSlider? dropdownControlSlider = null;
+            foreach (var button in _uiButtons.Values)
+            {
+                if (!string.Equals(button.Id, hitDropdownBackdropButton.Id, StringComparison.OrdinalIgnoreCase) &&
+                    button.Id.StartsWith(dropdownPrefix, StringComparison.OrdinalIgnoreCase) &&
+                    button.Contains(x, y) &&
+                    (dropdownControlButton is null || button.HitTestPriority >= dropdownControlButton.HitTestPriority))
+                    dropdownControlButton = button;
+            }
+            foreach (var slider in _uiSliders.Values)
+            {
+                if (slider.Id.StartsWith(dropdownPrefix, StringComparison.OrdinalIgnoreCase) && slider.Contains(x, y))
+                    dropdownControlSlider = slider;
+            }
+            hitButton = dropdownControlButton;
+            hitSlider = dropdownControlSlider;
+            if (hitSlider is not null && (hitButton is null || hitButton.HitTestPriority <= 0))
+                hitButton = null;
+            if (hitButton is null && hitSlider is null)
+                hitButton = hitDropdownBackdropButton;
+
+            // Touch can start on an option and continue as a vertical list swipe.
+            // Delay the option click until release so a real drag never selects it.
+            var viewportId = dropdownPrefix + "_viewport";
+            var scrollSliderId = dropdownPrefix + "_scrollbar";
+            if (allowDropdownContentDrag && hitSlider is null &&
+                _uiButtons.TryGetValue(viewportId, out var dropdownViewport) && dropdownViewport.Contains(x, y) &&
+                _uiSliders.TryGetValue(scrollSliderId, out var contentSlider) && contentSlider.ThumbAware &&
+                contentSlider.ScrollHandler is { } contentScrollHandler && contentSlider.Max > contentSlider.Min)
+            {
+                _uiDropdownContentScrollHandler?.CancelPointer();
+                _uiDropdownContentScrollHandler = contentScrollHandler;
+                _uiDropdownContentViewport = new XnaRectangle(
+                    (int)MathF.Round(dropdownViewport.X),
+                    (int)MathF.Round(dropdownViewport.Y),
+                    Math.Max(1, (int)MathF.Round(dropdownViewport.Width)),
+                    Math.Max(1, (int)MathF.Round(dropdownViewport.Height)));
+                _uiDropdownContentOptionId = dropdownControlButton is not null &&
+                    dropdownControlButton.Id.StartsWith(dropdownPrefix + "_option_", StringComparison.OrdinalIgnoreCase)
+                        ? dropdownControlButton.Id
+                        : null;
+                contentScrollHandler.HandleContentDrag(
+                    pointerPressed: true,
+                    pointerDown: true,
+                    pointerX: x,
+                    pointerY: y,
+                    viewport: _uiDropdownContentViewport,
+                    deltaSeconds: 1.0 / 60.0);
+                _uiPressedButtonId = null;
+                _uiPressedSliderId = null;
+                _uiPressedSliderValue = null;
+                return true;
+            }
+        }
         else
         {
             // Sliders win ties to preserve their established overlay behavior.
@@ -10584,27 +11264,8 @@ public sealed class SkinRuntime : IDisposable
         if (hitButton is not null)
         {
             _uiPressedButtonId = hitButton.Id;
-            try
-            {
-                var callback = hitButton.OnClick;
-                if (callback is not null)
-                {
-                    LastCallback = $"ui.click:{hitButton.Id}";
-                    CallbackCount++;
-                    _script.Call(callback);
-                }
-                else if (hitButton.Action is not null)
-                {
-                    EmitUiAction(hitButton.Action, hitButton.ActionValue);
-                }
-
-                return true;
-            }
-            catch (Exception ex)
-            {
-                HandleScriptRuntimeFailure(ex, $"ui.click:{hitButton.Id}");
-                return true;
-            }
+            InvokeUiButtonClick(hitButton);
+            return true;
         }
 
         if (hitSlider is null)
@@ -10650,6 +11311,18 @@ public sealed class SkinRuntime : IDisposable
         _uiPointerX = x;
         _uiPointerY = y;
 
+        if (_uiDropdownContentScrollHandler is { } dropdownScrollHandler)
+        {
+            dropdownScrollHandler.HandleContentDrag(
+                pointerPressed: false,
+                pointerDown: _uiPointerLeftDown,
+                pointerX: x,
+                pointerY: y,
+                viewport: _uiDropdownContentViewport,
+                deltaSeconds: 1.0 / 60.0);
+            return true;
+        }
+
         if (!_uiPointerLeftDown || _uiPressedSliderId is null ||
             !_uiSliders.TryGetValue(_uiPressedSliderId, out var slider))
             return false;
@@ -10683,6 +11356,28 @@ public sealed class SkinRuntime : IDisposable
         {
             HandleScriptRuntimeFailure(ex, $"ui.slider:{slider.Id}");
             return true;
+        }
+    }
+
+    private void InvokeUiButtonClick(SkinUiButton button)
+    {
+        try
+        {
+            var callback = button.OnClick;
+            if (callback is not null)
+            {
+                LastCallback = $"ui.click:{button.Id}";
+                CallbackCount++;
+                _script?.Call(callback);
+            }
+            else if (button.Action is not null)
+            {
+                EmitUiAction(button.Action, button.ActionValue);
+            }
+        }
+        catch (Exception ex)
+        {
+            HandleScriptRuntimeFailure(ex, $"ui.click:{button.Id}");
         }
     }
 
@@ -11376,6 +12071,7 @@ public sealed class SkinRuntime : IDisposable
     internal bool InvokePlayfieldNoteRenderer(
         List<SkinPlayfieldGeometrySnapshot> geometry,
         List<SkinPlayfieldSpriteGeometrySnapshot> spriteGeometry,
+        List<SkinSuperFlickWarningSnapshot> warnings,
         double time,
         double tick,
         double realTime)
@@ -11435,7 +12131,7 @@ public sealed class SkinRuntime : IDisposable
             hasLuaNotes = !_nativeOnlyNoteTypes.Contains(geometry[i].NoteType);
         for (var i = 0; i < spriteGeometry.Count && !hasLuaNotes; i++)
             hasLuaNotes = !_nativeOnlyNoteTypes.Contains(spriteGeometry[i].NoteType);
-        if (!hasLuaNotes)
+        if (!hasLuaNotes && warnings.Count == 0)
             return false;
 
         var dataStartTimestamp = measure ? Stopwatch.GetTimestamp() : 0L;
@@ -11552,6 +12248,7 @@ public sealed class SkinRuntime : IDisposable
         frame.Set("geometry_count", DynValue.NewNumber(geometryCount + spriteGeometryCount));
         frame.Set("sprite_geometry_count", DynValue.NewNumber(spriteGeometryCount));
         frame.Set("native_renderer_ready", DynValue.NewBoolean(hasNativePlan));
+        UpdatePlayfieldWarningTables(frame, warnings);
 
         if (measure)
         {
@@ -11958,12 +12655,69 @@ public sealed class SkinRuntime : IDisposable
                         : anchorRoleValue.Type == DataType.String && !string.IsNullOrWhiteSpace(anchorRoleValue.String)
                             ? anchorRoleValue.String
                             : throw new ScriptRuntimeException($"native note component '{noteType}' geometry.anchor_role must be a non-empty role string");
+                    string? sizeReferenceRole = null;
+                    string? sizeReferenceNoteType = null;
+                    var sizeReferenceAxisX = false;
+                    var sizeReferenceValue = geometryDescriptor.Get("size_reference");
+                    if (sizeReferenceValue.Type != DataType.Nil)
+                    {
+                        if (sizeReferenceValue.Type != DataType.Table || sizeReferenceValue.Table is null)
+                            throw new ScriptRuntimeException($"native note component '{noteType}' geometry.size_reference must be a table");
+                        var sizeReferenceDescriptor = sizeReferenceValue.Table;
+                        var referenceRoleValue = sizeReferenceDescriptor.Get("role");
+                        if (referenceRoleValue.Type != DataType.String ||
+                            string.IsNullOrWhiteSpace(referenceRoleValue.String))
+                            throw new ScriptRuntimeException($"native note component '{noteType}' geometry.size_reference.role must be a non-empty role string");
+                        sizeReferenceRole = referenceRoleValue.String.Trim();
+                        var referenceNoteTypeValue = sizeReferenceDescriptor.Get("note_type");
+                        if (referenceNoteTypeValue.Type != DataType.Nil)
+                        {
+                            if (referenceNoteTypeValue.Type != DataType.String ||
+                                string.IsNullOrWhiteSpace(referenceNoteTypeValue.String))
+                                throw new ScriptRuntimeException($"native note component '{noteType}' geometry.size_reference.note_type must be a non-empty note type string");
+                            sizeReferenceNoteType = referenceNoteTypeValue.String.Trim().ToLowerInvariant();
+                        }
+                        var referenceAxisValue = sizeReferenceDescriptor.Get("axis");
+                        var referenceAxis = referenceAxisValue.Type == DataType.Nil
+                            ? "y"
+                            : referenceAxisValue.Type == DataType.String
+                                ? referenceAxisValue.String?.Trim().ToLowerInvariant()
+                                : null;
+                        sizeReferenceAxisX = referenceAxis switch
+                        {
+                            "x" => true,
+                            "y" => false,
+                            _ => throw new ScriptRuntimeException($"native note component '{noteType}' geometry.size_reference.axis must be 'x' or 'y'")
+                        };
+                    }
                     var shape = GetString(geometryDescriptor, "shape", "quad").Trim().ToLowerInvariant();
                     if (shape != "quad")
                         throw new ScriptRuntimeException($"native note component '{noteType}' currently supports geometry.shape='quad'");
                     var spaceName = GetString(geometryDescriptor, "space", GetString(component, "space", "note_surface"));
                     var space = ParseNativeNoteGeometrySpace(spaceName);
                     var rebuildGeometryPlane = GetBool(geometryDescriptor, "rebuild", false);
+                    var rotationModeValue = geometryDescriptor.Get("rotation_mode");
+                    var followLaneRotation = false;
+                    if (rotationModeValue.Type != DataType.Nil)
+                    {
+                        if (rotationModeValue.Type != DataType.String)
+                            throw new ScriptRuntimeException($"native note component '{noteType}' geometry.rotation_mode must be 'fixed' or 'follow_lane'");
+                        switch (rotationModeValue.String?.Trim().ToLowerInvariant())
+                        {
+                            case "fixed":
+                                break;
+                            case "follow_lane":
+                                if (space != SkinPlayfieldGeometrySpace.Billboard)
+                                    throw new ScriptRuntimeException($"native note component '{noteType}' geometry.rotation_mode='follow_lane' is only available with space='billboard'");
+                                followLaneRotation = true;
+                                // The component must be rebuilt as a billboard
+                                // for its projected local U axis to be applied.
+                                rebuildGeometryPlane = true;
+                                break;
+                            default:
+                                throw new ScriptRuntimeException($"native note component '{noteType}' geometry.rotation_mode must be 'fixed' or 'follow_lane'");
+                        }
+                    }
                     var behavior = GetString(component, "behavior", string.Empty).Trim().ToLowerInvariant();
                     if (behavior.Length > 0 && behavior is not ("beat_pulse" or "flick_attachment"))
                         throw new ScriptRuntimeException($"native note component '{noteType}' has unsupported behavior '{behavior}'");
@@ -11991,16 +12745,30 @@ public sealed class SkinRuntime : IDisposable
 
                     var sizeX = 1f;
                     var sizeY = 1f;
+                    var autoAspectWidth = false;
+                    var autoAspectHeight = false;
                     var sizeValue = geometryDescriptor.Get("size");
                     if (sizeValue.Type == DataType.Table && sizeValue.Table is not null)
                     {
+                        var sizeXSpecified = sizeValue.Table.Get("x").Type != DataType.Nil ||
+                            sizeValue.Table.Get(1).Type != DataType.Nil;
+                        var sizeYSpecified = sizeValue.Table.Get("y").Type != DataType.Nil ||
+                            sizeValue.Table.Get(2).Type != DataType.Nil;
                         sizeX = GetFiniteGeometryNumber(sizeValue.Table, "x", 1f, 0.001f, 100f);
                         sizeY = GetFiniteGeometryNumber(sizeValue.Table, "y", 1f, 0.001f, 100f);
+                        // Supplying only one dimension preserves that dimension and
+                        // derives the other from the selected texture's aspect ratio.
+                        autoAspectHeight = sizeXSpecified && !sizeYSpecified;
+                        autoAspectWidth = sizeYSpecified && !sizeXSpecified;
                     }
                     else
                     {
+                        var sizeXSpecified = geometryDescriptor.Get("size_x").Type != DataType.Nil;
+                        var sizeYSpecified = geometryDescriptor.Get("size_y").Type != DataType.Nil;
                         sizeX = GetFiniteGeometryNumber(geometryDescriptor, "size_x", 1f, 0.001f, 100f);
                         sizeY = GetFiniteGeometryNumber(geometryDescriptor, "size_y", 1f, 0.001f, 100f);
+                        autoAspectHeight = sizeXSpecified && !sizeYSpecified;
+                        autoAspectWidth = sizeYSpecified && !sizeXSpecified;
                     }
 
                     var baseChoice = ParseNativeNoteAssetChoice(component, default, allowFallback: false);
@@ -12065,8 +12833,14 @@ public sealed class SkinRuntime : IDisposable
                         FlipV = GetBool(component, "flip_v", false),
                         SizeX = sizeX,
                         SizeY = sizeY,
+                        AutoAspectWidth = autoAspectWidth,
+                        AutoAspectHeight = autoAspectHeight,
+                        SizeReferenceRole = sizeReferenceRole,
+                        SizeReferenceNoteType = sizeReferenceNoteType,
+                        SizeReferenceAxisX = sizeReferenceAxisX,
                         Space = space,
                         RebuildGeometryPlane = rebuildGeometryPlane,
+                        FollowLaneRotation = followLaneRotation,
                     });
                 }
 
@@ -12136,7 +12910,7 @@ public sealed class SkinRuntime : IDisposable
                 ? assetValue.UserData?.Object as SkinAssetHandle
                 : null;
             if (asset is null && !GetBool(table, "visible", true))
-                return new NativeNoteAssetChoice(null, null, fallback.FramesPerSecond, false, fallback.Tint);
+                return new NativeNoteAssetChoice(null, null, fallback.FramesPerSecond, false, fallback.Tint, fallback.FlipU);
             if (asset is null)
                 throw new ScriptRuntimeException("native note component asset must be an assets.load() handle");
         }
@@ -12172,7 +12946,13 @@ public sealed class SkinRuntime : IDisposable
         var tint = table.Get("color").Type == DataType.Nil
             ? fallback.Tint
             : GetColor(table, "color", fallback.Tint ?? XnaColor.White);
-        return new NativeNoteAssetChoice(asset, frames, (float)fps, visible, tint);
+        var flipUValue = table.Get("flip_u");
+        bool? flipU = flipUValue.Type == DataType.Nil
+            ? fallback.FlipU
+            : flipUValue.Type == DataType.Boolean
+                ? flipUValue.Boolean
+                : throw new ScriptRuntimeException("native note component flip_u must be a boolean");
+        return new NativeNoteAssetChoice(asset, frames, (float)fps, visible, tint, flipU);
     }
 
     private static void ValidateNativeNoteVariantFilterFields(Table when, string noteType, string componentId)
@@ -12185,7 +12965,8 @@ public sealed class SkinRuntime : IDisposable
                 throw new ScriptRuntimeException($"native note component '{noteType}.{componentId}' variant condition keys must be strings");
             var key = pair.Key.String ?? string.Empty;
             if (key is not ("type" or "note_type" or "side" or "bank" or "gear" or "side_gear" or
-                "family" or "track" or "geometry_track" or "attr" or "hit" or "missed" or "simultaneous"))
+                "family" or "track" or "geometry_track" or "attr" or "hit" or "missed" or "simultaneous" or
+                "link_direction" or "terminal"))
                 throw new ScriptRuntimeException($"native note component '{noteType}.{componentId}' has unsupported variant condition '{key}'");
             hasType |= key == "type";
             hasNoteType |= key == "note_type";
@@ -12198,7 +12979,7 @@ public sealed class SkinRuntime : IDisposable
     {
         if (when is null)
             return new NativeNoteVariantFilter(null, null, null, null, null, null,
-                null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null);
         static string? OptionalString(Table table, string name)
         {
             var value = table.Get(name);
@@ -12223,6 +13004,10 @@ public sealed class SkinRuntime : IDisposable
             if (value.Type != DataType.Boolean) throw new ScriptRuntimeException($"native note variant condition '{name}' must be a boolean");
             return value.Boolean;
         }
+        var linkDirection = OptionalString(when, "link_direction")?.Trim().ToLowerInvariant();
+        if (linkDirection is not null && linkDirection is not ("left" or "right" or "none"))
+            throw new ScriptRuntimeException("native note variant condition 'link_direction' must be 'left', 'right', or 'none'");
+
         return new NativeNoteVariantFilter(
             OptionalString(when, "type") ?? OptionalString(when, "note_type"),
             OptionalString(when, "side"),
@@ -12235,7 +13020,9 @@ public sealed class SkinRuntime : IDisposable
             OptionalInt(when, "attr"),
             OptionalBool(when, "hit"),
             OptionalBool(when, "missed"),
-            OptionalBool(when, "simultaneous"));
+            OptionalBool(when, "simultaneous"),
+            linkDirection,
+            OptionalBool(when, "terminal"));
     }
 
     private static void SetNativeNoteRendererReady(Script script, bool ready)
@@ -12305,7 +13092,8 @@ public sealed class SkinRuntime : IDisposable
             var context = new NativeNoteSelectionContext(
                 snapshot.NoteType, snapshot.Track, snapshot.GeometryTrack, snapshot.Attr,
                 snapshot.Side, snapshot.Bank, snapshot.Gear, snapshot.SideGear,
-                string.Empty, snapshot.Hit, snapshot.Missed, snapshot.Simultaneous);
+                string.Empty, snapshot.Hit, snapshot.Missed, snapshot.Simultaneous,
+                snapshot.LinkDirection, snapshot.IsTerminalLinkTail);
 
             if (_nativeNotePoseComponents.TryGetValue(snapshot.NoteType, out var poseComponents))
             {
@@ -12328,6 +13116,10 @@ public sealed class SkinRuntime : IDisposable
                         continue;
 
                     var poseTransform = ResolveNativeNoteAnimationTransform(component, snapshot, out var poseAlpha);
+                    ResolveNativeNoteSizeReference(
+                        component, snapshot, context, realTime,
+                        out var referenceAspect, out var referenceScaleX, out var referenceScaleY,
+                        out var referenceAutoAspectHeight);
                     _playfieldGeometryDrawRequests.Add(new SkinPlayfieldGeometryDrawRequest(
                         poseAsset, snapshot, poseChoice.Tint ?? component.Tint, poseAlpha,
                         component.Layer ?? snapshot.Layer, poseTransform,
@@ -12338,7 +13130,16 @@ public sealed class SkinRuntime : IDisposable
                         FlipU: component.FlipU,
                         FlipV: component.FlipV,
                         IsNativeComponent: true,
-                        RebuildGeometryPlane: component.Space != SkinPlayfieldGeometrySpace.NoteSurface));
+                        RebuildGeometryPlane: component.Space != SkinPlayfieldGeometrySpace.NoteSurface,
+                        AutoAspectWidth: component.AutoAspectWidth,
+                        AutoAspectHeight: component.AutoAspectHeight,
+                        FollowLaneRotation: component.FollowLaneRotation,
+                        SizeReferenceRole: component.SizeReferenceRole,
+                        SizeReferenceAxisX: component.SizeReferenceAxisX,
+                        SizeReferenceTextureAspect: referenceAspect,
+                        SizeReferenceScaleX: referenceScaleX,
+                        SizeReferenceScaleY: referenceScaleY,
+                        SizeReferenceAutoAspectHeight: referenceAutoAspectHeight));
                     nativeCount++;
                 }
             }
@@ -12365,6 +13166,10 @@ public sealed class SkinRuntime : IDisposable
                 }
 
                 var transform = ResolveNativeNoteAnimationTransform(component, snapshot, out var alpha);
+                ResolveNativeNoteSizeReference(
+                    component, snapshot, context, realTime,
+                    out var referenceAspect, out var referenceScaleX, out var referenceScaleY,
+                    out var referenceAutoAspectHeight);
                 _playfieldGeometryDrawRequests.Add(new SkinPlayfieldGeometryDrawRequest(
                     asset, snapshot, choice.Tint ?? component.Tint, alpha,
                     component.Layer ?? snapshot.Layer, transform,
@@ -12372,10 +13177,19 @@ public sealed class SkinRuntime : IDisposable
                     GeometryScaleX: component.SizeX,
                     GeometryScaleY: component.SizeY,
                     GeometrySpace: component.Space,
-                    FlipU: component.FlipU,
+                    FlipU: choice.FlipU ?? component.FlipU,
                     FlipV: component.FlipV,
                     IsNativeComponent: true,
-                    RebuildGeometryPlane: component.RebuildGeometryPlane));
+                    RebuildGeometryPlane: component.RebuildGeometryPlane,
+                    AutoAspectWidth: component.AutoAspectWidth,
+                    AutoAspectHeight: component.AutoAspectHeight,
+                    FollowLaneRotation: component.FollowLaneRotation,
+                    SizeReferenceRole: component.SizeReferenceRole,
+                    SizeReferenceAxisX: component.SizeReferenceAxisX,
+                    SizeReferenceTextureAspect: referenceAspect,
+                    SizeReferenceScaleX: referenceScaleX,
+                    SizeReferenceScaleY: referenceScaleY,
+                    SizeReferenceAutoAspectHeight: referenceAutoAspectHeight));
                 visibleNativeSourceGeometry.Add(snapshot.Vertices);
                 nativeCount++;
             }
@@ -12417,7 +13231,8 @@ public sealed class SkinRuntime : IDisposable
             var context = new NativeNoteSelectionContext(
                 snapshot.NoteType, snapshot.Track, snapshot.Track, snapshot.Attr,
                 snapshot.Side, snapshot.Bank, snapshot.Gear, snapshot.SideGear,
-                snapshot.Family, snapshot.Hit, snapshot.Missed, snapshot.Simultaneous);
+                snapshot.Family, snapshot.Hit, snapshot.Missed, snapshot.Simultaneous,
+                "none", false);
             for (var componentIndex = 0; componentIndex < roleComponents.Count; componentIndex++)
             {
                 var component = roleComponents[componentIndex];
@@ -12459,6 +13274,49 @@ public sealed class SkinRuntime : IDisposable
             return frames[frameIndex];
         }
         return choice.Asset;
+    }
+
+    private void ResolveNativeNoteSizeReference(
+        NativeNoteComponent component,
+        SkinPlayfieldGeometrySnapshot snapshot,
+        in NativeNoteSelectionContext context,
+        double realTime,
+        out float textureAspect,
+        out float scaleX,
+        out float scaleY,
+        out bool autoAspectHeight)
+    {
+        textureAspect = 0f;
+        scaleX = 1f;
+        scaleY = 1f;
+        autoAspectHeight = false;
+        if (string.IsNullOrWhiteSpace(component.SizeReferenceRole))
+            return;
+
+        var referenceNoteType = component.SizeReferenceNoteType ?? snapshot.NoteType;
+        if (!_nativeNoteRoleComponents.TryGetValue(referenceNoteType, out var roles) ||
+            !roles.TryGetValue(component.SizeReferenceRole, out var referenceComponents))
+            return;
+
+        var referenceContext = context with { NoteType = referenceNoteType };
+        for (var i = 0; i < referenceComponents.Count; i++)
+        {
+            var referenceComponent = referenceComponents[i];
+            var choice = referenceComponent.ResolveChoice(referenceContext);
+            // The reference role only supplies sizing metadata. It does not need
+            // to be visible or submitted in the current frame (for example, a
+            // link head may already have passed the judgement line).
+            var asset = ResolveNativeNoteAsset(choice, realTime);
+            if (asset is null || asset.Width <= 0 || asset.Height <= 0)
+                continue;
+
+            var transform = ResolveNativeNoteAnimationTransform(referenceComponent, snapshot, out _);
+            textureAspect = asset.Height / (float)asset.Width;
+            scaleX = referenceComponent.SizeX * transform.ScaleX;
+            scaleY = referenceComponent.SizeY * transform.ScaleY;
+            autoAspectHeight = referenceComponent.AutoAspectHeight;
+            return;
+        }
     }
 
     private SkinPlayfieldGeometryTransform ResolveNativeNoteAnimationTransform(
@@ -12510,17 +13368,21 @@ public sealed class SkinRuntime : IDisposable
     {
         if (ReferenceEquals(_playfieldTableOwner, script) &&
             _playfieldNoteFrameTable is not null &&
-            _playfieldNotesTable is not null)
+            _playfieldNotesTable is not null &&
+            _playfieldWarningsTable is not null)
             return;
 
         _playfieldTableOwner = script;
         _playfieldNoteFrameTable = new Table(script);
         _playfieldNotesTable = new Table(script);
+        _playfieldWarningsTable = new Table(script);
         _playfieldNoteFrameValue = DynValue.NewTable(_playfieldNoteFrameTable);
         _playfieldNotesValue = DynValue.NewTable(_playfieldNotesTable);
-        _playfieldNoteVersionValue = DynValue.NewNumber(9);
+        _playfieldWarningsValue = DynValue.NewTable(_playfieldWarningsTable);
+        _playfieldNoteVersionValue = DynValue.NewNumber(10);
         _playfieldNoteFrameTable.Set("version", _playfieldNoteVersionValue);
         _playfieldNoteFrameTable.Set("notes", _playfieldNotesValue);
+        _playfieldNoteFrameTable.Set("superflick_warnings", _playfieldWarningsValue);
         _playfieldNoteTables.Clear();
         _playfieldNoteGeometryTables.Clear();
         _playfieldNoteSpanTables.Clear();
@@ -12535,6 +13397,40 @@ public sealed class SkinRuntime : IDisposable
         _playfieldNoteTableCaches.Clear();
         _playfieldNoteIndices.Clear();
         _playfieldPreviousNoteCount = 0;
+        _playfieldWarningTables.Clear();
+        _playfieldWarningTableValues.Clear();
+        _playfieldPreviousWarningCount = 0;
+    }
+
+    private void UpdatePlayfieldWarningTables(
+        Table frame,
+        List<SkinSuperFlickWarningSnapshot> warnings)
+    {
+        var warningTable = _playfieldWarningsTable!;
+        while (_playfieldWarningTables.Count < warnings.Count)
+        {
+            var table = new Table(_playfieldTableOwner!);
+            _playfieldWarningTables.Add(table);
+            _playfieldWarningTableValues.Add(DynValue.NewTable(table));
+        }
+
+        for (var i = 0; i < warnings.Count; i++)
+        {
+            var warning = warnings[i];
+            var table = _playfieldWarningTables[i];
+            table.Set("side", DynValue.NewString(warning.Side));
+            table.Set("family", DynValue.NewString(warning.Family));
+            table.Set("seconds_until", DynValue.NewNumber(warning.SecondsUntil));
+            table.Set("outer_edge_x", DynValue.NewNumber(warning.OuterEdgeScreenX));
+            warningTable.Set(i + 1, _playfieldWarningTableValues[i]);
+        }
+
+        for (var i = warnings.Count + 1; i <= _playfieldPreviousWarningCount; i++)
+            warningTable.Remove(i);
+
+        _playfieldPreviousWarningCount = warnings.Count;
+        frame.Set("superflick_warnings", _playfieldWarningsValue);
+        frame.Set("superflick_warning_count", DynValue.NewNumber(warnings.Count));
     }
 
     private void EnsurePlayfieldNoteTableCapacity(int required)
@@ -12601,9 +13497,12 @@ public sealed class SkinRuntime : IDisposable
             var anchorX = (float)Math.Clamp(GetNumber(options, "anchor_x", 0.5f), 0.0, 1.0);
             var anchorY = (float)Math.Clamp(GetNumber(options, "anchor_y", 0.5f), 0.0, 1.0);
             var blend = GetString(options, "blend", "normal");
+            var respectGeometryOpacity = GetBool(options, "respect_geometry_opacity", true);
+            var preserveAspectRatio = GetBool(options, "preserve_aspect_ratio", false);
             _playfieldSurfaceDrawRequests.Add(new SkinPlayfieldSurfaceDrawRequest(
                 asset, surfaceGeometry, tint, alpha, layer,
-                scaleX, scaleY, offsetX, offsetY, anchorX, anchorY, blend));
+                scaleX, scaleY, offsetX, offsetY, anchorX, anchorY, blend,
+                respectGeometryOpacity, preserveAspectRatio));
             return DynValue.Nil;
         }
 
@@ -12652,6 +13551,7 @@ public sealed class SkinRuntime : IDisposable
     {
         var table = new Table(script);
         table.Set("sprite", DynValue.NewCallback(DrawSprite));
+        table.Set("group", DynValue.NewCallback(DrawGroup));
         table.Set("sprite_instances", DynValue.NewCallback(DrawSpriteInstances));
         table.Set("lane_quad", DynValue.NewCallback(DrawLaneQuad));
         table.Set("lane_line", DynValue.NewCallback(DrawLaneLine));
@@ -12778,6 +13678,9 @@ public sealed class SkinRuntime : IDisposable
             var minimumHeight = GetNumber(instance, "min_height", 0f);
             var alpha = Math.Clamp(baseAlpha * GetNumber(instance, "alpha", 1f), 0f, 1f);
             var rotation = GetNumber(instance, "rotation_degrees", 0f);
+            var offsetX = GetNumber(instance, "offset_x", 0f);
+            var offsetY = GetNumber(instance, "offset_y", 0f);
+            var offsetNormal = GetNumber(instance, "offset_normal", 0f);
             var axisValue = instance.Get("axis");
             if (axisValue.Type != DataType.Nil && axisValue.Type != DataType.String)
                 throw new ScriptRuntimeException($"draw.sprite_instances item {i} axis must be a string");
@@ -12787,11 +13690,13 @@ public sealed class SkinRuntime : IDisposable
             if (!double.IsFinite(position) || position < -10.0 || position > 10.0 ||
                 !double.IsFinite(width) || !double.IsFinite(height) ||
                 !double.IsFinite(minimumWidth) || !double.IsFinite(minimumHeight) ||
+                !double.IsFinite(offsetX) || !double.IsFinite(offsetY) || !double.IsFinite(offsetNormal) ||
                 width < 0.0 || height < 0.0 || minimumWidth < 0.0 || minimumHeight < 0.0 ||
                 width > 10000.0 || height > 10000.0 || minimumWidth > 10000.0 || minimumHeight > 10000.0 ||
+                Math.Abs(offsetX) > 10000.0 || Math.Abs(offsetY) > 10000.0 || Math.Abs(offsetNormal) > 10000.0 ||
                 !double.IsFinite(rotation) || Math.Abs(rotation) > 36000.0)
             {
-                throw new ScriptRuntimeException($"draw.sprite_instances item {i} contains invalid position, size or rotation values");
+                throw new ScriptRuntimeException($"draw.sprite_instances item {i} contains invalid position, size, offset or rotation values");
             }
             if (width <= 0.001 || height <= 0.001 || alpha <= 0.001f)
                 continue;
@@ -12813,7 +13718,10 @@ public sealed class SkinRuntime : IDisposable
                 InstanceRotationDegrees: (float)rotation,
                 MinimumInstanceWidth: (float)minimumWidth,
                 MinimumInstanceHeight: (float)minimumHeight,
-                AlignToLocalSurfaceAcross: axisMode == "surface_across");
+                AlignToLocalSurfaceAcross: axisMode == "surface_across",
+                SpanOffsetX: (float)offsetX,
+                SpanOffsetY: (float)offsetY,
+                SpanOffsetNormal: (float)offsetNormal);
             _playfieldSpriteDrawRequests.Add(request);
         }
 
@@ -12878,11 +13786,12 @@ public sealed class SkinRuntime : IDisposable
         if (options.Get("geometry").Type != DataType.Nil)
             return SubmitPlayfieldSpriteGeometry(asset, options);
 
-        var position = GetPosition(options);
+        var parentId = GetDrawParentId(options);
+        var position = GetPosition(options, parentId);
         var anchor = GetAnchor(options);
         var scale = GetScale(options);
-        var width = GetNumber(options, "width", 0f);
-        var height = GetNumber(options, "height", 0f);
+        var width = GetLayoutLength(options.Get("width"), 0f, "width", parentId, vertical: false);
+        var height = GetLayoutLength(options.Get("height"), 0f, "height", parentId, vertical: true);
         var crop = GetString(options, "crop", string.Empty);
         var cropCover = string.Equals(crop, "cover", StringComparison.OrdinalIgnoreCase);
         var nineSlice = ParseNineSlice(options.Get("nine_slice"));
@@ -12961,7 +13870,6 @@ public sealed class SkinRuntime : IDisposable
         if (flipY) effects |= SpriteEffects.FlipVertically;
 
         var id = GetOptionalString(options, "id")?.Trim();
-        var parentId = GetOptionalString(options, "parent")?.Trim();
         if (string.IsNullOrWhiteSpace(parentId)) parentId = null;
 
         if (cropCover && width > 0f && height > 0f)
@@ -13021,6 +13929,560 @@ public sealed class SkinRuntime : IDisposable
                 DebugLastSpriteApiMilliseconds += (Stopwatch.GetTimestamp() - timeStart) * 1000.0 / Stopwatch.Frequency;
                 DebugLastSpriteApiCalls++;
             }
+        }
+    }
+
+    /// <summary>
+    /// Creates a non-interactive layout parent and invokes the supplied Lua
+    /// callback while that parent is active. A group may optionally use a sprite
+    /// as its visible frame; the frame command and the layout node share an ID so
+    /// existing parent-relative drawing resolves against the frame's bounds.
+    /// Width/height may also use "fill" to consume the remaining parent layout
+    /// extent (or the remaining viewport extent for a root-level group). Negative
+    /// gaps are allowed and move adjacent children toward each other so they overlap.
+    /// </summary>
+    private DynValue DrawGroup(ScriptExecutionContext _, CallbackArguments args)
+    {
+        if (args.Count < 2 || args[0].Type != DataType.Table || args[0].Table is null ||
+            args[1].Type != DataType.Function)
+        {
+            throw new ScriptRuntimeException("draw.group(options, callback) expects an options table and a callback function");
+        }
+
+        var options = args[0].Table!;
+        var callback = args[1];
+        var id = GetOptionalString(options, "id")?.Trim();
+        if (string.IsNullOrWhiteSpace(id))
+            id = CreateInternalLayoutId("group");
+        if (_layoutNodes.ContainsKey(id))
+            throw new ScriptRuntimeException($"draw.group id '{id}' is already used in this render");
+
+        var parentId = GetDrawParentId(options);
+        var position = GetPosition(options, parentId);
+        var anchor = GetAnchor(options);
+        var frameValue = options.Get("frame");
+        if (frameValue.Type == DataType.Nil)
+            frameValue = options.Get("texture");
+        SkinAssetHandle? frameAsset = null;
+        if (frameValue.Type != DataType.Nil)
+        {
+            if (frameValue.Type != DataType.UserData || frameValue.UserData?.Object is not SkinAssetHandle providedAsset)
+                throw new ScriptRuntimeException("draw.group option 'frame' expects an asset from assets.load() or nil");
+            frameAsset = providedAsset;
+        }
+
+        var widthValue = options.Get("width");
+        var heightValue = options.Get("height");
+        var fillWidth = IsFillLength(widthValue);
+        var fillHeight = IsFillLength(heightValue);
+        var width = fillWidth ? 0f : GetLayoutLength(widthValue, 0f, "width", parentId, vertical: false);
+        var height = fillHeight ? 0f : GetLayoutLength(heightValue, 0f, "height", parentId, vertical: true);
+        if (!float.IsFinite(width) || !float.IsFinite(height) || width < 0f || height < 0f)
+            throw new ScriptRuntimeException("draw.group width and height must be finite, non-negative numbers, percentages, or 'fill'");
+
+        var autoSize = GetBool(options, "auto_size", false);
+        var autoWidth = autoSize || GetBool(options, "auto_width", frameAsset is null && width <= 0f && !fillWidth);
+        var autoHeight = autoSize || GetBool(options, "auto_height", frameAsset is null && height <= 0f && !fillHeight);
+        if (autoWidth && (IsPercentageLength(widthValue) || fillWidth))
+            throw new ScriptRuntimeException("draw.group width cannot use a percentage or 'fill' when auto_width/auto_size is enabled");
+        if (autoHeight && (IsPercentageLength(heightValue) || fillHeight))
+            throw new ScriptRuntimeException("draw.group height cannot use a percentage or 'fill' when auto_height/auto_size is enabled");
+
+        if (fillWidth)
+            width = GetInitialGroupFillExtent(parentId, false, position.X, "width");
+        if (fillHeight)
+            height = GetInitialGroupFillExtent(parentId, true, position.Y, "height");
+
+        if (frameAsset is not null)
+        {
+            var aspect = frameAsset.Height <= 0 ? 1f : frameAsset.Width / (float)frameAsset.Height;
+            if (!fillWidth && !fillHeight)
+            {
+                if (width <= 0f && height <= 0f)
+                {
+                    width = frameAsset.Width;
+                    height = frameAsset.Height;
+                }
+                else if (width <= 0f)
+                {
+                    width = height * aspect;
+                }
+                else if (height <= 0f)
+                {
+                    height = width / Math.Max(0.0001f, aspect);
+                }
+            }
+            else
+            {
+                // A fill dimension is resolved by the parent layout. Keep the
+                // other unspecified dimension at the source size until then.
+                if (!fillWidth && width <= 0f)
+                    width = frameAsset.Width;
+                if (!fillHeight && height <= 0f)
+                    height = frameAsset.Height;
+            }
+        }
+
+        var layoutDirection = (GetOptionalString(options, "layout") ??
+                               GetOptionalString(options, "direction") ?? "none").Trim().ToLowerInvariant();
+        if (layoutDirection is "absolute") layoutDirection = "none";
+        if (layoutDirection is not ("none" or "horizontal" or "vertical"))
+            throw new ScriptRuntimeException("draw.group layout must be 'none', 'horizontal', or 'vertical'");
+
+        var gap = GetNumber(options, "gap", 0f);
+        if (!double.IsFinite(gap) || gap > float.MaxValue || gap < -float.MaxValue)
+            throw new ScriptRuntimeException("draw.group gap must be a finite number within the supported range");
+
+        var group = new SkinLayoutNode(
+            id,
+            parentId,
+            null,
+            position,
+            Vector2.Zero,
+            new Vector2((float)width, (float)height),
+            anchor,
+            false)
+        {
+            IsGroup = true,
+            AutoWidth = autoWidth,
+            AutoHeight = autoHeight,
+            FillWidth = fillWidth,
+            FillHeight = fillHeight,
+            LayoutDirection = layoutDirection,
+            LayoutGap = (float)gap,
+            LayoutAlign = NormalizeGroupAlignment(GetOptionalString(options, "align") ?? "start", "align"),
+            LayoutJustify = NormalizeGroupAlignment(GetOptionalString(options, "justify") ?? "start", "justify"),
+            Children = new List<SkinLayoutNode>(),
+        };
+        ReadGroupPadding(options, group);
+
+        if (frameAsset is not null)
+        {
+            var frameWidth = (float)width;
+            var frameHeight = (float)height;
+            var command = AcquireDrawCommand();
+            command.Kind = SkinDrawCommandKind.Sprite;
+            command.Asset = frameAsset;
+            command.Id = id;
+            command.ParentId = parentId;
+            command.Position = position;
+            command.Anchor = anchor;
+            command.Size = new Vector2(frameWidth, frameHeight);
+            command.Scale = new Vector2(
+                frameWidth / Math.Max(1, frameAsset.Width),
+                frameHeight / Math.Max(1, frameAsset.Height));
+            command.Color = GetColor(options, "frame_color", XnaColor.White);
+            command.Alpha = Math.Clamp(GetNumber(options, "frame_alpha", GetNumber(options, "alpha", 1f)), 0f, 1f);
+            command.Layer = (int)Math.Round(GetNumber(options, "frame_layer", GetNumber(options, "layer", 0f)));
+            command.SpriteEffects = (GetBool(options, "flip_x", false) ? SpriteEffects.FlipHorizontally : SpriteEffects.None) |
+                                    (GetBool(options, "flip_y", false) ? SpriteEffects.FlipVertically : SpriteEffects.None);
+            command.AdditiveBlend = string.Equals(GetString(options, "blend", string.Empty), "add", StringComparison.OrdinalIgnoreCase);
+            command.CropCover = string.Equals(GetString(options, "frame_crop", string.Empty), "cover", StringComparison.OrdinalIgnoreCase);
+            command.Fill = Math.Clamp(GetNumber(options, "fill", 1f), 0f, 1f);
+            command.NineSlice = ParseNineSlice(options.Get("nine_slice"));
+            command.ScissorClip = GetScissorClip(options);
+            command.Order = _drawOrder++;
+            _drawCommands.Add(command);
+            group.Command = command;
+            group.Size = new Vector2(frameWidth, frameHeight);
+        }
+
+        _layoutNodes.Add(id, group);
+        AttachToParentGroup(group);
+        _drawCommandsNeedLayoutResolve = true;
+
+        _drawGroupStack.Push(group);
+        try
+        {
+            if (_script is null)
+                throw new ScriptRuntimeException("draw.group can only be used while a skin render callback is active");
+            _script.Call(callback, DynValue.NewString(id));
+        }
+        finally
+        {
+            if (_drawGroupStack.Count > 0 && ReferenceEquals(_drawGroupStack.Peek(), group))
+                _drawGroupStack.Pop();
+            else
+                _drawGroupStack.Clear();
+
+            ArrangeDrawGroup(group);
+        }
+
+        return DynValue.NewString(id);
+    }
+
+    private string CreateInternalLayoutId(string kind)
+    {
+        string id;
+        do
+        {
+            id = $"__draw_{kind}_{++_nextInternalLayoutId}";
+        }
+        while (_layoutNodes.ContainsKey(id));
+        return id;
+    }
+
+    private string? GetDrawParentId(Table options)
+    {
+        var explicitParent = GetOptionalString(options, "parent")?.Trim();
+        var parentId = !string.IsNullOrWhiteSpace(explicitParent)
+            ? explicitParent
+            : _drawGroupStack.Count > 0 ? _drawGroupStack.Peek().Id : null;
+
+        // A main-axis fill group consumes the remaining flow space. Requiring it
+        // to be the final child keeps its provisional size (needed while its own
+        // callback is executing) identical to the final arranged size.
+        if (!string.IsNullOrWhiteSpace(parentId) &&
+            _layoutNodes.TryGetValue(parentId, out var parent) && parent.IsGroup)
+        {
+            if (parent.LayoutDirection == "horizontal" && parent.Children?.Any(child => child.FillWidth) == true)
+                throw new ScriptRuntimeException($"draw.group '{parent.Id}' already has a width='fill' child; place that flexible child last in the horizontal layout");
+            if (parent.LayoutDirection == "vertical" && parent.Children?.Any(child => child.FillHeight) == true)
+                throw new ScriptRuntimeException($"draw.group '{parent.Id}' already has a height='fill' child; place that flexible child last in the vertical layout");
+        }
+
+        return parentId;
+    }
+
+    private void AttachToParentGroup(SkinLayoutNode node)
+    {
+        if (!string.IsNullOrWhiteSpace(node.ParentId) &&
+            _layoutNodes.TryGetValue(node.ParentId, out var parent) &&
+            parent.IsGroup)
+        {
+            (parent.Children ??= new List<SkinLayoutNode>()).Add(node);
+        }
+    }
+
+    private static string NormalizeGroupAlignment(string value, string propertyName)
+    {
+        var normalized = value.Trim().ToLowerInvariant();
+        normalized = normalized switch
+        {
+            "left" or "top" => "start",
+            "right" or "bottom" => "end",
+            "middle" => "center",
+            _ => normalized,
+        };
+        if (normalized is not ("start" or "center" or "end" or "space-between"))
+            throw new ScriptRuntimeException($"draw.group {propertyName} must be 'start', 'center', or 'end'{(propertyName == "justify" ? ", or 'space-between'" : string.Empty)}");
+        if (propertyName == "align" && normalized == "space-between")
+            throw new ScriptRuntimeException("draw.group align must be 'start', 'center', or 'end'");
+        return normalized;
+    }
+
+    private static bool IsFillLength(DynValue value)
+        => value.Type == DataType.String &&
+           string.Equals(value.String?.Trim(), "fill", StringComparison.OrdinalIgnoreCase);
+
+    private float GetInitialGroupFillExtent(string? parentId, bool vertical, float childOffset, string propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(parentId))
+            return Math.Max(0f, (float)(vertical ? _screen.height : _screen.width) - childOffset);
+
+        if (!_layoutNodes.TryGetValue(parentId.Trim(), out var parent))
+            throw new ScriptRuntimeException($"draw.group {propertyName}='fill' requires an existing parent '{parentId}' with known dimensions");
+
+        if (!parent.IsGroup)
+        {
+            var parentExtent = vertical ? parent.Size.Y : parent.Size.X;
+            if (!float.IsFinite(parentExtent) || parentExtent <= 0f)
+                throw new ScriptRuntimeException($"draw.group {propertyName}='fill' requires a parent with positive {(vertical ? "height" : "width")}");
+            return Math.Max(0f, parentExtent - childOffset);
+        }
+
+        if (vertical ? parent.AutoHeight : parent.AutoWidth)
+            throw new ScriptRuntimeException($"draw.group {propertyName}='fill' cannot use parent '{parent.Id}' because its {(vertical ? "height" : "width")} is auto-sized");
+
+        var contentExtent = vertical
+            ? parent.Size.Y - parent.PaddingTop - parent.PaddingBottom
+            : parent.Size.X - parent.PaddingLeft - parent.PaddingRight;
+        if (!float.IsFinite(contentExtent) || contentExtent <= 0f)
+            throw new ScriptRuntimeException($"draw.group {propertyName}='fill' requires a parent with positive content {(vertical ? "height" : "width")}");
+
+        if (parent.LayoutDirection == "none")
+            return Math.Max(0f, contentExtent - childOffset);
+
+        var horizontal = parent.LayoutDirection == "horizontal";
+        var mainAxis = vertical ? !horizontal : horizontal;
+        if (!mainAxis)
+            return Math.Max(0f, contentExtent - childOffset);
+
+        var previousMain = 0f;
+        var previousCount = parent.Children?.Count ?? 0;
+        if (parent.Children is not null)
+        {
+            foreach (var sibling in parent.Children)
+            {
+                previousMain += vertical
+                    ? sibling.BaseLocalPosition.Y + sibling.Size.Y
+                    : sibling.BaseLocalPosition.X + sibling.Size.X;
+            }
+        }
+
+        var gapCount = previousCount;
+        var leadingOffset = childOffset;
+        return Math.Max(0f, contentExtent - previousMain - leadingOffset - parent.LayoutGap * gapCount);
+    }
+
+    private static void ReadGroupPadding(Table options, SkinLayoutNode group)
+    {
+        var value = options.Get("padding");
+        if (value.Type == DataType.Number)
+        {
+            var all = ReadGroupPaddingValue(value.Number, "padding");
+            group.PaddingLeft = group.PaddingRight = group.PaddingTop = group.PaddingBottom = all;
+        }
+        else if (value.Type == DataType.Table && value.Table is not null)
+        {
+            var padding = value.Table;
+            var x = ReadGroupPaddingValue(GetOptionalNumber(padding, "x", 0.0), "padding.x");
+            var y = ReadGroupPaddingValue(GetOptionalNumber(padding, "y", 0.0), "padding.y");
+            group.PaddingLeft = ReadGroupPaddingValue(GetOptionalNumber(padding, "left", x), "padding.left");
+            group.PaddingRight = ReadGroupPaddingValue(GetOptionalNumber(padding, "right", x), "padding.right");
+            group.PaddingTop = ReadGroupPaddingValue(GetOptionalNumber(padding, "top", y), "padding.top");
+            group.PaddingBottom = ReadGroupPaddingValue(GetOptionalNumber(padding, "bottom", y), "padding.bottom");
+        }
+        else if (value.Type != DataType.Nil)
+        {
+            throw new ScriptRuntimeException("draw.group padding must be a number or a table with x/y/left/right/top/bottom values");
+        }
+
+        var padX = GetOptionalNumber(options, "pad_x", double.NaN);
+        var padY = GetOptionalNumber(options, "pad_y", double.NaN);
+        if (!double.IsNaN(padX))
+            group.PaddingLeft = group.PaddingRight = ReadGroupPaddingValue(padX, "pad_x");
+        if (!double.IsNaN(padY))
+            group.PaddingTop = group.PaddingBottom = ReadGroupPaddingValue(padY, "pad_y");
+    }
+
+    private static float ReadGroupPaddingValue(double value, string name)
+    {
+        if (!double.IsFinite(value) || value < 0.0 || value > float.MaxValue)
+            throw new ScriptRuntimeException($"draw.group {name} must be a finite, non-negative number");
+        return (float)value;
+    }
+
+    private static void ArrangeDrawGroup(SkinLayoutNode group)
+    {
+        var children = group.Children ??= new List<SkinLayoutNode>();
+        var count = children.Count;
+        var direction = group.LayoutDirection;
+
+        if (direction == "none")
+        {
+            foreach (var child in children)
+            {
+                var width = child.FillWidth
+                    ? Math.Max(0f, group.Size.X - group.PaddingLeft - group.PaddingRight - child.BaseLocalPosition.X)
+                    : child.Size.X;
+                var height = child.FillHeight
+                    ? Math.Max(0f, group.Size.Y - group.PaddingTop - group.PaddingBottom - child.BaseLocalPosition.Y)
+                    : child.Size.Y;
+                var sizeChanged = Math.Abs(width - child.Size.X) > 0.001f || Math.Abs(height - child.Size.Y) > 0.001f;
+                if (sizeChanged)
+                {
+                    child.Size = new Vector2(width, height);
+                    if (child.IsGroup)
+                        ArrangeDrawGroup(child);
+                    UpdateGroupFrameSize(child);
+                }
+            }
+
+            var maxRight = 0f;
+            var maxBottom = 0f;
+            foreach (var child in children)
+            {
+                var paddedPosition = child.BaseLocalPosition + new Vector2(group.PaddingLeft, group.PaddingTop);
+                var topLeft = paddedPosition - child.Size * child.Anchor;
+                maxRight = Math.Max(maxRight, topLeft.X + child.Size.X);
+                maxBottom = Math.Max(maxBottom, topLeft.Y + child.Size.Y);
+                SetGroupChildPosition(child, paddedPosition);
+            }
+            if (group.AutoWidth)
+                group.Size = new Vector2(Math.Max(0f, maxRight + group.PaddingRight), group.Size.Y);
+            if (group.AutoHeight)
+                group.Size = new Vector2(group.Size.X, Math.Max(0f, maxBottom + group.PaddingBottom));
+            UpdateGroupFrameSize(group);
+            return;
+        }
+
+        var horizontal = direction == "horizontal";
+        var naturalMainWithoutFill = 0f;
+        var naturalCrossWithoutFill = 0f;
+        var naturalMainCursor = 0f;
+        var fillMainCount = 0;
+        for (var i = 0; i < count; i++)
+        {
+            var child = children[i];
+            var manualMain = horizontal ? child.BaseLocalPosition.X : child.BaseLocalPosition.Y;
+            var manualCross = horizontal ? child.BaseLocalPosition.Y : child.BaseLocalPosition.X;
+            var childMain = horizontal ? child.Size.X : child.Size.Y;
+            var childCross = horizontal ? child.Size.Y : child.Size.X;
+            var fillsMain = horizontal ? child.FillWidth : child.FillHeight;
+            var fillsCross = horizontal ? child.FillHeight : child.FillWidth;
+            var measuredMain = fillsMain ? 0f : childMain;
+
+            // Measure the furthest occupied edge rather than adding widths and
+            // gaps blindly. With negative gaps, later children can overlap an
+            // earlier child, so the final cursor may be before the furthest edge.
+            naturalMainCursor += manualMain;
+            naturalMainWithoutFill = Math.Max(naturalMainWithoutFill, naturalMainCursor + measuredMain);
+            naturalMainCursor += measuredMain;
+            if (i < count - 1)
+                naturalMainCursor += group.LayoutGap;
+
+            naturalCrossWithoutFill = Math.Max(naturalCrossWithoutFill, manualCross + (fillsCross ? 0f : childCross));
+            if (fillsMain)
+                fillMainCount++;
+        }
+
+        var horizontalPadding = group.PaddingLeft + group.PaddingRight;
+        var verticalPadding = group.PaddingTop + group.PaddingBottom;
+        var naturalWidth = horizontal
+            ? horizontalPadding + naturalMainWithoutFill
+            : horizontalPadding + naturalCrossWithoutFill;
+        var naturalHeight = horizontal
+            ? verticalPadding + naturalCrossWithoutFill
+            : verticalPadding + naturalMainWithoutFill;
+        if (group.AutoWidth)
+            group.Size = new Vector2(Math.Max(0f, naturalWidth), group.Size.Y);
+        if (group.AutoHeight)
+            group.Size = new Vector2(group.Size.X, Math.Max(0f, naturalHeight));
+
+        var availableMain = horizontal
+            ? Math.Max(0f, group.Size.X - horizontalPadding)
+            : Math.Max(0f, group.Size.Y - verticalPadding);
+        var availableCross = horizontal
+            ? Math.Max(0f, group.Size.Y - verticalPadding)
+            : Math.Max(0f, group.Size.X - horizontalPadding);
+
+        if (fillMainCount > 0)
+        {
+            var fixedMain = 0f;
+            foreach (var child in children)
+            {
+                var manualMain = horizontal ? child.BaseLocalPosition.X : child.BaseLocalPosition.Y;
+                var fillsMain = horizontal ? child.FillWidth : child.FillHeight;
+                var childMain = horizontal ? child.Size.X : child.Size.Y;
+                fixedMain += manualMain + (fillsMain ? 0f : childMain);
+            }
+            if (count > 1)
+                fixedMain += group.LayoutGap * (count - 1);
+            var fillShare = Math.Max(0f, availableMain - fixedMain) / fillMainCount;
+            foreach (var child in children)
+            {
+                var fillsMain = horizontal ? child.FillWidth : child.FillHeight;
+                if (!fillsMain)
+                    continue;
+                if (horizontal)
+                    child.Size = new Vector2(fillShare, child.Size.Y);
+                else
+                    child.Size = new Vector2(child.Size.X, fillShare);
+            }
+        }
+
+        foreach (var child in children)
+        {
+            var manualCross = horizontal ? child.BaseLocalPosition.Y : child.BaseLocalPosition.X;
+            var fillsCross = horizontal ? child.FillHeight : child.FillWidth;
+            if (!fillsCross)
+                continue;
+            var crossSize = Math.Max(0f, availableCross - manualCross);
+            if (horizontal)
+                child.Size = new Vector2(child.Size.X, crossSize);
+            else
+                child.Size = new Vector2(crossSize, child.Size.Y);
+        }
+
+        foreach (var child in children)
+        {
+            if (child.IsGroup)
+                ArrangeDrawGroup(child);
+            UpdateGroupFrameSize(child);
+        }
+
+        var naturalMain = 0f;
+        var naturalMainCursorAfterFill = 0f;
+        for (var i = 0; i < count; i++)
+        {
+            var child = children[i];
+            var manualMain = horizontal ? child.BaseLocalPosition.X : child.BaseLocalPosition.Y;
+            var childMain = horizontal ? child.Size.X : child.Size.Y;
+            naturalMainCursorAfterFill += manualMain;
+            naturalMain = Math.Max(naturalMain, naturalMainCursorAfterFill + childMain);
+            naturalMainCursorAfterFill += childMain;
+            if (i < count - 1)
+                naturalMainCursorAfterFill += group.LayoutGap;
+        }
+
+        var freeMain = Math.Max(0f, availableMain - naturalMain);
+        var mainOffset = group.LayoutJustify switch
+        {
+            "center" => freeMain * 0.5f,
+            "end" => freeMain,
+            _ => 0f,
+        };
+        var extraGap = group.LayoutJustify == "space-between" && count > 1
+            ? freeMain / (count - 1)
+            : 0f;
+        var cursor = mainOffset + (horizontal ? group.PaddingLeft : group.PaddingTop);
+
+        foreach (var child in children)
+        {
+            var manualMain = horizontal ? child.BaseLocalPosition.X : child.BaseLocalPosition.Y;
+            var manualCross = horizontal ? child.BaseLocalPosition.Y : child.BaseLocalPosition.X;
+            var childMain = horizontal ? child.Size.X : child.Size.Y;
+            var childCross = horizontal ? child.Size.Y : child.Size.X;
+            cursor += manualMain;
+
+            var crossStart = horizontal ? group.PaddingTop : group.PaddingLeft;
+            var crossPosition = crossStart + manualCross;
+            if (group.LayoutAlign == "center")
+                crossPosition += Math.Max(0f, availableCross - childCross - manualCross) * 0.5f;
+            else if (group.LayoutAlign == "end")
+                crossPosition += Math.Max(0f, availableCross - childCross - manualCross);
+
+            var topLeft = horizontal
+                ? new Vector2(cursor, crossPosition)
+                : new Vector2(crossPosition, cursor);
+            var anchorPosition = topLeft + child.Size * child.Anchor;
+            SetGroupChildPosition(child, anchorPosition);
+            cursor += childMain + group.LayoutGap + extraGap;
+        }
+
+        UpdateGroupFrameSize(group);
+    }
+
+    private static void SetGroupChildPosition(SkinLayoutNode child, Vector2 localPosition)
+    {
+        var delta = localPosition - child.LocalPosition;
+        child.LocalPosition = localPosition;
+        if (child.IsLine && delta != Vector2.Zero)
+            child.LocalEndPosition += delta;
+    }
+
+    private static void UpdateGroupFrameSize(SkinLayoutNode group)
+    {
+        if (group.Command is not { Kind: SkinDrawCommandKind.Sprite } command || command.Asset is null)
+            return;
+        command.Size = group.Size;
+        if (command.CropCover && group.Size.X > 0f && group.Size.Y > 0f)
+        {
+            var source = CalculateCoverSourceRect(
+                command.Asset.Width,
+                command.Asset.Height,
+                Math.Max(1, (int)MathF.Round(group.Size.X)),
+                Math.Max(1, (int)MathF.Round(group.Size.Y)));
+            command.Scale = new Vector2(
+                group.Size.X / Math.Max(1, source.Width),
+                group.Size.Y / Math.Max(1, source.Height));
+        }
+        else
+        {
+            command.Scale = new Vector2(
+                group.Size.X / Math.Max(1, command.Asset.Width),
+                group.Size.Y / Math.Max(1, command.Asset.Height));
         }
     }
 
@@ -13505,7 +14967,7 @@ public sealed class SkinRuntime : IDisposable
         if (!_quad3DCachedBatchEntries.TryGetValue(options, out var entry))
         {
             var id = GetOptionalString(options, "id")?.Trim();
-            var parentId = GetOptionalString(options, "parent")?.Trim();
+            var parentId = GetDrawParentId(options);
             if (!string.IsNullOrWhiteSpace(id) || !string.IsNullOrWhiteSpace(parentId))
                 return SubmitQuad3D(asset, options);
 
@@ -13869,7 +15331,7 @@ public sealed class SkinRuntime : IDisposable
             var screenSpaceSizing = GetBool(options, "screen_space", false);
 
             var id = GetOptionalString(options, "id")?.Trim();
-            var parentId = GetOptionalString(options, "parent")?.Trim();
+            var parentId = GetDrawParentId(options);
             if (string.IsNullOrWhiteSpace(parentId))
                 parentId = null;
 
@@ -14055,7 +15517,7 @@ public sealed class SkinRuntime : IDisposable
             var additiveBlend = string.Equals(blend, "add", StringComparison.OrdinalIgnoreCase);
             var screenSpaceSizing = GetBool(options, "screen_space", false);
             var id = GetOptionalString(options, "id")?.Trim();
-            var parentId = GetOptionalString(options, "parent")?.Trim();
+            var parentId = GetDrawParentId(options);
             if (string.IsNullOrWhiteSpace(parentId))
                 parentId = null;
 
@@ -14202,7 +15664,11 @@ public sealed class SkinRuntime : IDisposable
 
             // Use the same skin-font measurement and scale as draw.text(), rather than
             // guessing character widths in Lua. This is useful for responsive text fit.
-            var width = MeasureTextWidthForUi(text, fontPath, size);
+            var spacingValue = options.Get("spacing");
+            if (spacingValue.IsNil())
+                spacingValue = options.Get("letter_spacing");
+            var spacing = ResolveTextMetric(spacingValue, size, 0f, "spacing", allowNegative: true);
+            var width = MeasureTextWidthForUi(text, fontPath, size, spacing);
             var scale = GetScale(options);
             return DynValue.NewNumber(Math.Max(0f, width * Math.Abs(scale.X)));
         }
@@ -14238,16 +15704,23 @@ public sealed class SkinRuntime : IDisposable
             if (font is null)
                 return DynValue.NewNumber(0);
             var scale = GetScale(options);
+            var sizeBasis = Math.Max(1f, TSC.Rendering.UnicodeTextRenderer.GetLogicalFontSize(font.Font));
+            var sizeMultiplier = size / sizeBasis;
+            var spacingValue = options.Get("spacing");
+            if (spacingValue.IsNil())
+                spacingValue = options.Get("letter_spacing");
+            var displayLetterSpacing = ResolveTextMetric(
+                spacingValue, size, 0f, "spacing", allowNegative: true);
+            var letterSpacing = displayLetterSpacing / Math.Max(0.0001f, sizeMultiplier);
             var cacheKey = new SkinUserTextMeasureCacheKey(font.Font, text, size, 0f,
-                scale.X, 0f, UseLegacyUiTextSizing, Wrapped: false);
+                displayLetterSpacing, 0f, scale.X, 0f, Wrapped: false);
             if (text.Length <= 2048 && TryGetCachedUserTextMeasure(cacheKey, out var cachedWidth))
                 return DynValue.NewNumber(cachedWidth);
 
-            var measured = TSC.Rendering.BbCodeTextRenderer.Measure(font.Font, text);
+            var measured = TSC.Rendering.BbCodeTextRenderer.Measure(font.Font, text, 1f, letterSpacing);
             if (measured.X <= 0f || measured.Y <= 0f)
                 return DynValue.NewNumber(0);
-            var sizeBasis = Math.Max(1f, UseLegacyUiTextSizing ? measured.Y : font.RasterSize);
-            var width = Math.Max(0f, measured.X * (size / sizeBasis) * Math.Abs(scale.X));
+            var width = Math.Max(0f, measured.X * sizeMultiplier * Math.Abs(scale.X));
             if (text.Length <= 2048)
                 CacheUserTextMeasure(cacheKey, width);
             return DynValue.NewNumber(width);
@@ -14285,19 +15758,39 @@ public sealed class SkinRuntime : IDisposable
             if (font is null)
                 return DynValue.NewNumber(0);
             var transformScale = GetScale(options);
+            var sizeBasis = Math.Max(1f, TSC.Rendering.UnicodeTextRenderer.GetLogicalFontSize(font.Font));
+            var sizeScale = size / sizeBasis;
+            var spacingValue = options.Get("spacing");
+            if (spacingValue.IsNil())
+                spacingValue = options.Get("letter_spacing");
+            var displayLetterSpacing = ResolveTextMetric(
+                spacingValue, size, 0f, "spacing", allowNegative: true);
+            var letterSpacing = displayLetterSpacing / Math.Max(0.0001f, sizeScale);
+            var naturalLineHeight = TSC.Rendering.UnicodeTextRenderer.GetLogicalLineSpacing(font.Font);
+            var lineHeightValue = options.Get("line_height");
+            var lineHeight = 0f;
+            var displayLineHeight = 0f;
+            if (!lineHeightValue.IsNil())
+            {
+                displayLineHeight = ResolveTextMetric(
+                    lineHeightValue, naturalLineHeight * sizeScale, 0f,
+                    "line_height", allowNegative: false);
+                lineHeight = displayLineHeight / Math.Max(0.0001f, sizeScale);
+            }
             var cacheKey = new SkinUserTextMeasureCacheKey(font.Font, text, size, maxWidth,
-                transformScale.X, transformScale.Y, UseLegacyUiTextSizing, Wrapped: true);
+                displayLetterSpacing, displayLineHeight,
+                transformScale.X, transformScale.Y, Wrapped: true);
             if (text.Length <= 2048 && TryGetCachedUserTextMeasure(cacheKey, out var cachedHeight))
                 return DynValue.NewNumber(cachedHeight);
 
-            var unwrapped = TSC.Rendering.BbCodeTextRenderer.Measure(font.Font, text);
+            var unwrapped = TSC.Rendering.BbCodeTextRenderer.Measure(
+                font.Font, text, 1f, letterSpacing, lineHeight);
             if (unwrapped.Y <= 0f)
                 return DynValue.NewNumber(0);
-            var sizeBasis = Math.Max(1f, UseLegacyUiTextSizing ? unwrapped.Y : font.RasterSize);
-            var sizeScale = size / sizeBasis;
             var xScale = Math.Max(0.01f, sizeScale * Math.Abs(transformScale.X));
             var yScale = sizeScale * Math.Abs(transformScale.Y);
-            var measured = TSC.Rendering.BbCodeTextRenderer.MeasureWrapped(font.Font, text, maxWidth, xScale);
+            var measured = TSC.Rendering.BbCodeTextRenderer.MeasureWrapped(
+                font.Font, text, maxWidth, xScale, letterSpacing, lineHeight);
             var height = Math.Max(0f, measured.Y * yScale / xScale);
             if (text.Length <= 2048)
                 CacheUserTextMeasure(cacheKey, height);
@@ -14358,15 +15851,52 @@ public sealed class SkinRuntime : IDisposable
 
     private DynValue SubmitText(string text, Table options, bool userText = false)
     {
-        var position = GetPosition(options);
+        var parentId = GetDrawParentId(options);
+        var position = GetPosition(options, parentId);
         var anchor = GetAnchor(options);
         var scale = GetScale(options);
-        var size = GetNumber(options, "size", 0f);
-        var textMaxWidth = Math.Max(0f, GetNumber(options, "max_width", 0f));
+        var size = GetNumber(options, "text_size", GetNumber(options, "size", 0f));
+        var widthValue = options.Get("width");
+        var heightValue = options.Get("height");
+        var hasExplicitWidth = widthValue.Type != DataType.Nil;
+        var hasExplicitHeight = heightValue.Type != DataType.Nil;
+        var fillWidth = IsFillLength(widthValue);
+        var fillHeight = IsFillLength(heightValue);
+        var explicitWidth = fillWidth
+            ? GetInitialGroupFillExtent(parentId, false, position.X, "width")
+            : hasExplicitWidth ? GetLayoutLength(widthValue, 0f, "width", parentId, vertical: false) : 0f;
+        var explicitHeight = fillHeight
+            ? GetInitialGroupFillExtent(parentId, true, position.Y, "height")
+            : hasExplicitHeight ? GetLayoutLength(heightValue, 0f, "height", parentId, vertical: true) : 0f;
+        if ((hasExplicitWidth && (!float.IsFinite(explicitWidth) || explicitWidth < 0f)) ||
+            (hasExplicitHeight && (!float.IsFinite(explicitHeight) || explicitHeight < 0f)))
+        {
+            throw new ScriptRuntimeException("draw.text width and height must be finite, non-negative numbers, percentages, or 'fill'");
+        }
+        var textMaxWidth = Math.Max(0f,
+            GetLayoutLength(options.Get("max_width"), 0f, "max_width", parentId, vertical: false));
         var textWrap = userText && GetBool(options, "wrap", false);
+        var textFitMode = userText ? string.Empty : GetString(options, "fit", string.Empty).Trim().ToLowerInvariant();
+        if (textFitMode is not ("" or "shrink" or "crop" or "wrap"))
+            throw new ScriptRuntimeException("draw.text fit must be 'shrink', 'crop', or 'wrap'");
+        if (textFitMode.Length > 0 && textMaxWidth <= 0f)
+            throw new ScriptRuntimeException("draw.text fit requires a positive max_width");
+        var minScale = GetNumber(options, "min_scale", 0.65f);
+        if (!double.IsFinite(minScale) || minScale < 0f || minScale > 1f)
+            throw new ScriptRuntimeException("draw.text min_scale must be between 0 and 1");
         var color = GetColor(options, "color", XnaColor.White);
         var id = GetOptionalString(options, "id")?.Trim();
-        var parentId = GetOptionalString(options, "parent")?.Trim();
+        if (string.IsNullOrWhiteSpace(id) &&
+            !string.IsNullOrWhiteSpace(parentId) &&
+            _layoutNodes.TryGetValue(parentId, out var textGroupParent) &&
+            textGroupParent.IsGroup)
+        {
+            // draw.text() measures identified text at submission time. Give
+            // implicit group children an internal ID so their real font bounds
+            // are available to the group's layout pass without requiring skins
+            // to assign IDs to every label.
+            id = CreateInternalLayoutId("text");
+        }
         if (string.IsNullOrWhiteSpace(parentId)) parentId = null;
         var alpha = Math.Clamp(GetNumber(options, "alpha", 1f), 0f, 1f);
         var rotation = GetNumber(options, "rotation", 0f);
@@ -14401,35 +15931,117 @@ public sealed class SkinRuntime : IDisposable
         var stroke = ParseTextStroke(options.Get("stroke"));
 
         var layoutSize = Vector2.Zero;
+        Vector2? textAnchorBounds = null;
         SkinTextLayout? textLayout = null;
+        var textSizeBasis = 0f;
         var commandFont = font?.Font ?? _defaultFallbackFont;
-        if (!userText && commandFont is not null && _defaultFallbackFont is { } fallbackFont)
-            textLayout = GetCachedTextLayout(commandFont, fallbackFont, text);
+        var nominalFontSize = commandFont is null
+            ? Math.Max(1f, size)
+            : Math.Max(1f, TSC.Rendering.UnicodeTextRenderer.GetLogicalFontSize(commandFont));
+        var fontSizeMultiplier = size > 0f ? size / nominalFontSize : 1f;
+        var naturalLineHeight = commandFont is null
+            ? nominalFontSize
+            : Math.Max(1f, TSC.Rendering.UnicodeTextRenderer.GetLogicalLineSpacing(commandFont));
 
-        if (!string.IsNullOrWhiteSpace(id) && font is not null)
+        var spacingValue = options.Get("spacing");
+        if (spacingValue.IsNil())
+            spacingValue = options.Get("letter_spacing");
+        var displayLetterSpacing = ResolveTextMetric(
+            spacingValue,
+            size > 0f ? size : nominalFontSize,
+            0f,
+            "spacing",
+            allowNegative: true);
+        // Text layouts are measured in the font's native logical units and then
+        // multiplied by fontSizeMultiplier at draw time. Convert explicit display
+        // spacing back into that coordinate space so it stays the requested number
+        // of logical pixels regardless of font raster resolution or nominal size.
+        var letterSpacing = displayLetterSpacing / Math.Max(0.0001f, fontSizeMultiplier);
+
+        var lineHeightValue = options.Get("line_height");
+        var lineHeight = 0f;
+        if (!lineHeightValue.IsNil())
+        {
+            var displayLineHeight = ResolveTextMetric(
+                lineHeightValue,
+                naturalLineHeight * fontSizeMultiplier,
+                0f,
+                "line_height",
+                allowNegative: false);
+            lineHeight = displayLineHeight / Math.Max(0.0001f, fontSizeMultiplier);
+        }
+
+        var shouldMeasureText = !string.IsNullOrWhiteSpace(id) || textFitMode.Length > 0 ||
+                                hasExplicitWidth || hasExplicitHeight || letterSpacing != 0f || lineHeight > 0f;
+        if (!userText && shouldMeasureText && commandFont is not null && _defaultFallbackFont is { } fallbackFont)
+            textLayout = GetCachedTextLayout(commandFont, fallbackFont, text,
+                letterSpacing: letterSpacing, lineHeight: lineHeight);
+
+        if (commandFont is not null && _defaultFallbackFont is { } measureFallback && shouldMeasureText)
         {
             Vector2 measured;
             if (userText)
+            {
                 measured = textWrap && textMaxWidth > 0f
-                    ? TSC.Rendering.BbCodeTextRenderer.MeasureWrapped(font.Font, text, textMaxWidth)
-                    : TSC.Rendering.BbCodeTextRenderer.Measure(font.Font, text);
-            else if (textLayout is not null)
-                measured = textLayout.Size;
+                    ? TSC.Rendering.BbCodeTextRenderer.MeasureWrapped(
+                        commandFont, text,
+                        textMaxWidth / Math.Max(0.01f, Math.Abs(scale.X * fontSizeMultiplier)),
+                        1f, letterSpacing, lineHeight)
+                    : TSC.Rendering.BbCodeTextRenderer.Measure(commandFont, text, 1f, letterSpacing, lineHeight);
+            }
             else
-                measured = TSC.Rendering.UnicodeTextRenderer.MeasureString(font.Font, GetFontSafeText(font.Font, text));
+            {
+                var unwrapped = textLayout ?? GetCachedTextLayout(
+                    commandFont, measureFallback, text, letterSpacing: letterSpacing, lineHeight: lineHeight);
+                if (textFitMode == "wrap")
+                {
+                    var unwrappedBasis = Math.Max(1f,
+                        TSC.Rendering.UnicodeTextRenderer.GetLogicalFontSize(commandFont));
+                    var unwrappedScale = size > 0f ? size / unwrappedBasis : 1f;
+                    var targetWidth = textMaxWidth / Math.Max(0.01f, Math.Abs(scale.X * unwrappedScale));
+                    textLayout = GetCachedTextLayout(
+                        commandFont, measureFallback, text, targetWidth, letterSpacing, lineHeight);
+                }
+                measured = textLayout?.Size ?? unwrapped.Size;
+            }
 
             if (measured.X > 0f && measured.Y > 0f)
             {
                 var layoutScale = scale;
                 if (size > 0f)
                 {
-                    // Keep layout bounds in sync with the same sizing basis used while drawing.
-                    var sizeBasis = Math.Max(1f, UseLegacyUiTextSizing ? measured.Y : font.RasterSize);
+                    // Keep draw-time scaling and measured group bounds based on the
+                    // nominal font size. Line spacing is retained in the layout itself
+                    // for vertical placement, but must not reduce the glyph size.
+                    var sizeBasis = Math.Max(1f,
+                        TSC.Rendering.UnicodeTextRenderer.GetLogicalFontSize(commandFont));
+                    textSizeBasis = sizeBasis;
                     layoutScale *= size / sizeBasis;
+                }
+
+                if (textFitMode == "shrink")
+                {
+                    var renderedWidth = measured.X * Math.Abs(layoutScale.X);
+                    if (renderedWidth > textMaxWidth && renderedWidth > 0f)
+                    {
+                        var fitScale = Math.Max((float)minScale, textMaxWidth / renderedWidth);
+                        scale *= fitScale;
+                        layoutScale *= fitScale;
+                    }
                 }
                 layoutSize = measured * layoutScale;
             }
         }
+
+        // Explicit dimensions define only the layout/anchor box. The glyph run
+        // keeps its independently measured size and is deliberately not clipped
+        // or scaled to fit these dimensions.
+        if (hasExplicitWidth)
+            layoutSize.X = explicitWidth;
+        if (hasExplicitHeight)
+            layoutSize.Y = explicitHeight;
+        if (hasExplicitWidth || hasExplicitHeight)
+            textAnchorBounds = layoutSize;
 
         var command = AcquireDrawCommand();
         command.Kind = userText ? SkinDrawCommandKind.UserText : SkinDrawCommandKind.Text;
@@ -14444,7 +16056,13 @@ public sealed class SkinRuntime : IDisposable
         command.Scale = scale;
         command.TextSize = Math.Max(0f, size);
         command.TextMaxWidth = textMaxWidth;
+        command.TextSpacing = letterSpacing;
+        command.TextLineHeight = lineHeight;
+        command.TextAnchorBounds = textAnchorBounds;
+        command.TextHasExplicitWidth = hasExplicitWidth;
         command.TextWrap = textWrap;
+        command.TextFitMode = textFitMode;
+        command.TextSizeBasis = textSizeBasis;
         command.Rotation = rotation;
         command.Color = color;
         command.Alpha = alpha;
@@ -14456,6 +16074,12 @@ public sealed class SkinRuntime : IDisposable
         command.Order = _drawOrder++;
         _drawCommands.Add(command);
         RegisterLayoutNode(command, false);
+        if (!string.IsNullOrWhiteSpace(command.Id) &&
+            _layoutNodes.TryGetValue(command.Id, out var textNode))
+        {
+            textNode.FillWidth = fillWidth;
+            textNode.FillHeight = fillHeight;
+        }
 
         return DynValue.Nil;
     }
@@ -14473,9 +16097,10 @@ public sealed class SkinRuntime : IDisposable
         try
         {
             var options = GetOptions(args, 0);
-            var size = GetNumber(options, "size", 0f);
-            var width = GetNumber(options, "width", size);
-            var height = GetNumber(options, "height", size);
+            var parentId = GetDrawParentId(options);
+            var size = GetLayoutLength(options.Get("size"), 0f, "size", parentId, vertical: false);
+            var width = GetLayoutLength(options.Get("width"), size, "width", parentId, vertical: false);
+            var height = GetLayoutLength(options.Get("height"), size, "height", parentId, vertical: true);
             if (!float.IsFinite(width) || !float.IsFinite(height) || width <= 0f || height <= 0f)
                 throw new ScriptRuntimeException("draw.chart_panel(options) expects positive width/height or size");
 
@@ -14494,10 +16119,10 @@ public sealed class SkinRuntime : IDisposable
             var command = AcquireDrawCommand();
             command.Kind = SkinDrawCommandKind.ChartPanel;
             command.Id = GetOptionalString(options, "id")?.Trim();
-            command.ParentId = GetOptionalString(options, "parent")?.Trim();
+            command.ParentId = parentId;
             if (string.IsNullOrWhiteSpace(command.ParentId))
                 command.ParentId = null;
-            command.Position = GetPosition(options);
+            command.Position = GetPosition(options, command.ParentId);
             command.Anchor = GetAnchor(options);
             command.Size = new Vector2(width, height);
             command.Alpha = Math.Clamp(GetNumber(options, "alpha", 1f), 0f, 1f);
@@ -14582,11 +16207,11 @@ public sealed class SkinRuntime : IDisposable
         var positionValue = hitboxOptions.Get("position");
         var position = positionValue.IsNil()
             ? new Vector2(
-                (float)GetOptionalNumber(hitboxOptions, "x", command.Position.X),
-                (float)GetOptionalNumber(hitboxOptions, "y", command.Position.Y))
-            : GetVector(positionValue, command.Position);
-        var width = (float)GetOptionalNumber(hitboxOptions, "width", command.Size.X);
-        var height = (float)GetOptionalNumber(hitboxOptions, "height", command.Size.Y);
+                GetLayoutLength(hitboxOptions.Get("x"), command.Position.X, "hitbox.x", parentId, vertical: false),
+                GetLayoutLength(hitboxOptions.Get("y"), command.Position.Y, "hitbox.y", parentId, vertical: true))
+            : GetLayoutVector(positionValue, command.Position, "hitbox.position", parentId);
+        var width = GetLayoutLength(hitboxOptions.Get("width"), command.Size.X, "hitbox.width", parentId, vertical: false);
+        var height = GetLayoutLength(hitboxOptions.Get("height"), command.Size.Y, "hitbox.height", parentId, vertical: true);
         if (!float.IsFinite(position.X) || !float.IsFinite(position.Y) ||
             !float.IsFinite(width) || !float.IsFinite(height) || width <= 0f || height <= 0f)
             throw new ScriptRuntimeException($"chart panel hitbox '{hitboxId}' requires finite position and positive width/height");
@@ -14671,15 +16296,15 @@ public sealed class SkinRuntime : IDisposable
         try
         {
         var options = GetOptions(args, 0);
-        var position = GetPosition(options);
+        var parentId = GetDrawParentId(options);
+        var position = GetPosition(options, parentId);
         var anchor = GetAnchor(options);
-        var width = Math.Max(0f, GetNumber(options, "width", 0f));
-        var height = Math.Max(0f, GetNumber(options, "height", 0f));
+        var width = Math.Max(0f, GetLayoutLength(options.Get("width"), 0f, "width", parentId, vertical: false));
+        var height = Math.Max(0f, GetLayoutLength(options.Get("height"), 0f, "height", parentId, vertical: true));
         var color = GetColor(options, "color", XnaColor.White);
         var alpha = Math.Clamp(GetNumber(options, "alpha", 1f), 0f, 1f);
         var layer = (int)Math.Round(GetNumber(options, "layer", 0f));
         var id = GetOptionalString(options, "id")?.Trim();
-        var parentId = GetOptionalString(options, "parent")?.Trim();
         if (string.IsNullOrWhiteSpace(parentId)) parentId = null;
         var blend = GetString(options, "blend", string.Empty);
         var additiveBlend = string.Equals(blend, "add", StringComparison.OrdinalIgnoreCase);
@@ -14721,10 +16346,11 @@ public sealed class SkinRuntime : IDisposable
         try
         {
             var options = GetOptions(args, 0);
-            var position = GetPosition(options);
+            var parentId = GetDrawParentId(options);
+            var position = GetPosition(options, parentId);
             var anchor = GetAnchor(options);
-            var width = Math.Max(0f, GetNumber(options, "width", 0f));
-            var height = Math.Max(0f, GetNumber(options, "height", 0f));
+            var width = Math.Max(0f, GetLayoutLength(options.Get("width"), 0f, "width", parentId, vertical: false));
+            var height = Math.Max(0f, GetLayoutLength(options.Get("height"), 0f, "height", parentId, vertical: true));
             if (width <= 0f || height <= 0f)
                 return DynValue.Nil;
 
@@ -14738,7 +16364,6 @@ public sealed class SkinRuntime : IDisposable
             var rotation = GetNumber(options, "rotation", 0f);
             var layer = (int)Math.Round(GetNumber(options, "layer", 0f));
             var id = GetOptionalString(options, "id")?.Trim();
-            var parentId = GetOptionalString(options, "parent")?.Trim();
             if (string.IsNullOrWhiteSpace(parentId)) parentId = null;
             var blend = GetString(options, "blend", string.Empty);
             var additiveBlend = string.Equals(blend, "add", StringComparison.OrdinalIgnoreCase);
@@ -15078,15 +16703,15 @@ public sealed class SkinRuntime : IDisposable
 
     private DynValue SubmitLine(Table options)
     {
-        var start = GetVector(options.Get("start"), Vector2.Zero);
+        var parentId = GetDrawParentId(options);
+        var start = GetLayoutVector(options.Get("start"), Vector2.Zero, "start", parentId);
         var finishValue = options.Get("finish");
         if (finishValue.Type == DataType.Nil)
             finishValue = options.Get("end");
-        var end = GetVector(finishValue, start);
+        var end = GetLayoutVector(finishValue, start, "finish", parentId);
         var width = Math.Max(0.1f, GetNumber(options, "width", 1f));
         var color = GetColor(options, "color", XnaColor.White);
         var id = GetOptionalString(options, "id")?.Trim();
-        var parentId = GetOptionalString(options, "parent")?.Trim();
         if (string.IsNullOrWhiteSpace(parentId)) parentId = null;
         var alpha = Math.Clamp(GetNumber(options, "alpha", 1f), 0f, 1f);
         var layer = (int)Math.Round(GetNumber(options, "layer", 0f));
@@ -15119,8 +16744,16 @@ public sealed class SkinRuntime : IDisposable
     /// </summary>
     private void RegisterLayoutNode(SkinDrawCommand command, bool isLine)
     {
-        var rawId = command.Id;
         var rawParentId = command.ParentId;
+        if (string.IsNullOrWhiteSpace(command.Id) &&
+            !string.IsNullOrWhiteSpace(rawParentId) &&
+            _layoutNodes.TryGetValue(rawParentId.Trim(), out var groupParent) &&
+            groupParent.IsGroup)
+        {
+            command.Id = CreateInternalLayoutId("child");
+        }
+
+        var rawId = command.Id;
         if (string.IsNullOrWhiteSpace(rawId) && string.IsNullOrWhiteSpace(rawParentId))
             return;
 
@@ -15132,15 +16765,28 @@ public sealed class SkinRuntime : IDisposable
         if (_layoutNodes.ContainsKey(id))
             throw new ScriptRuntimeException($"draw.{command.Kind.ToString().ToLowerInvariant()} id '{id}' is already used in this render");
 
-        _layoutNodes[id] = new SkinLayoutNode(
+        var layoutSize = command.Size;
+        if (command.Kind == SkinDrawCommandKind.Text &&
+            !command.TextHasExplicitWidth &&
+            string.Equals(command.TextFitMode, "crop", StringComparison.Ordinal) &&
+            command.TextMaxWidth > 0f)
+        {
+            // A cropped text element occupies only its visible width in an
+            // automatic parent layout, even though its full glyph run is drawn.
+            layoutSize.X = Math.Min(Math.Abs(layoutSize.X), command.TextMaxWidth);
+        }
+
+        var node = new SkinLayoutNode(
             id,
             string.IsNullOrWhiteSpace(command.ParentId) ? null : command.ParentId.Trim(),
             command,
             command.Position,
             command.EndPosition,
-            command.Size,
+            layoutSize,
             command.Anchor,
             isLine);
+        _layoutNodes[id] = node;
+        AttachToParentGroup(node);
     }
 
     /// <summary>
@@ -15163,7 +16809,7 @@ public sealed class SkinRuntime : IDisposable
         if (_layoutNodes.ContainsKey(id))
             throw new ScriptRuntimeException($"ui control '{id}' is already used in this render");
 
-        _layoutNodes[id] = new SkinLayoutNode(
+        var node = new SkinLayoutNode(
             id,
             string.IsNullOrWhiteSpace(parentId) ? null : parentId.Trim(),
             null,
@@ -15174,6 +16820,8 @@ public sealed class SkinRuntime : IDisposable
             false,
             button,
             slider);
+        _layoutNodes[id] = node;
+        AttachToParentGroup(node);
     }
 
     /// <summary>
@@ -15237,6 +16885,22 @@ public sealed class SkinRuntime : IDisposable
             node.Command.Position = parentTopLeft + node.LocalPosition;
             if (node.IsLine)
                 node.Command.EndPosition = parentTopLeft + node.LocalEndPosition;
+
+            if ((node.Command.Kind is SkinDrawCommandKind.Text or SkinDrawCommandKind.UserText) &&
+                node.Command.TextAnchorBounds is { } textBounds)
+            {
+                if (node.FillWidth)
+                {
+                    textBounds.X = node.Size.X;
+                    node.Command.Size = new Vector2(node.Size.X, node.Command.Size.Y);
+                }
+                if (node.FillHeight)
+                {
+                    textBounds.Y = node.Size.Y;
+                    node.Command.Size = new Vector2(node.Command.Size.X, node.Size.Y);
+                }
+                node.Command.TextAnchorBounds = textBounds;
+            }
         }
 
         node.Button?.SetResolvedPosition(node.AbsoluteTopLeft);
@@ -15338,15 +17002,103 @@ public sealed class SkinRuntime : IDisposable
         return args[index].Table;
     }
 
-    private static Vector2 GetPosition(Table options)
+    private Vector2 GetPosition(Table options, string? parentId = null)
     {
+        parentId ??= GetDrawParentId(options);
         var position = options.Get("position");
+        if (position.Type == DataType.Table && position.Table is not null)
+            return GetLayoutVector(position, Vector2.Zero, "position", parentId);
         if (position.Type != DataType.Nil)
             return GetVector(position, Vector2.Zero);
 
         return new Vector2(
-            GetNumber(options, "x", 0f),
-            GetNumber(options, "y", 0f));
+            GetLayoutLength(options.Get("x"), 0f, "x", parentId, vertical: false),
+            GetLayoutLength(options.Get("y"), 0f, "y", parentId, vertical: true));
+    }
+
+    private Vector2 GetLayoutVector(DynValue value, Vector2 fallback, string propertyName, string? parentId)
+    {
+        if (value.Type != DataType.Table || value.Table is null)
+            return GetVector(value, fallback);
+
+        var table = value.Table;
+        var x = table.Get("x");
+        var y = table.Get("y");
+        if (x.Type == DataType.Nil) x = table.Get(1);
+        if (y.Type == DataType.Nil) y = table.Get(2);
+        return new Vector2(
+            GetLayoutLength(x, fallback.X, $"{propertyName}.x", parentId, vertical: false),
+            GetLayoutLength(y, fallback.Y, $"{propertyName}.y", parentId, vertical: true));
+    }
+
+    // Numeric lengths remain pixel values for compatibility. Percentage strings use
+    // the parent group's content extent (the group's bounds minus padding), or the
+    // current viewport when no parent exists. The special "fill" value is handled
+    // by draw.group and draw.text because it needs the parent's flow-layout remainder,
+    // not just the parent's full extent. Auto-sized parent axes are rejected for both forms.
+    private float GetLayoutLength(DynValue value, float fallback, string propertyName, string? parentId, bool vertical)
+    {
+        if (value.Type == DataType.Nil)
+            return fallback;
+
+        if (value.Type == DataType.Number)
+        {
+            if (!double.IsFinite(value.Number) || value.Number < -float.MaxValue || value.Number > float.MaxValue)
+                throw new ScriptRuntimeException($"draw layout {propertyName} must be a finite number or percentage");
+            return (float)value.Number;
+        }
+
+        if (value.Type != DataType.String)
+            throw new ScriptRuntimeException($"draw layout {propertyName} must be a number or percentage string such as '50%'");
+
+        var text = (value.String ?? string.Empty).Trim();
+        if (string.Equals(text, "fill", StringComparison.OrdinalIgnoreCase))
+            throw new ScriptRuntimeException($"draw layout {propertyName}='fill' is supported only by draw.group or draw.text width and height");
+        if (text.Length < 2 || text[^1] != '%' ||
+            !float.TryParse(text.AsSpan(0, text.Length - 1), NumberStyles.Float, CultureInfo.InvariantCulture, out var percentage) ||
+            !float.IsFinite(percentage))
+        {
+            throw new ScriptRuntimeException($"draw layout {propertyName} must be a valid percentage string such as '50%'");
+        }
+
+        var reference = GetLayoutReferenceExtent(parentId, vertical, propertyName);
+        var resolved = reference * (percentage / 100f);
+        if (!float.IsFinite(resolved))
+            throw new ScriptRuntimeException($"draw layout {propertyName} percentage is outside the supported range");
+        return resolved;
+    }
+
+    private static bool IsPercentageLength(DynValue value)
+        => value.Type == DataType.String && (value.String?.TrimEnd().EndsWith('%') ?? false);
+
+    private float GetLayoutReferenceExtent(string? parentId, bool vertical, string propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(parentId))
+            return (float)(vertical ? _screen.height : _screen.width);
+
+        if (!_layoutNodes.TryGetValue(parentId.Trim(), out var parent))
+            throw new ScriptRuntimeException($"draw layout {propertyName} percentage requires an existing parent '{parentId}' with known dimensions");
+
+        if (parent.IsGroup)
+        {
+            if (vertical ? parent.AutoHeight : parent.AutoWidth)
+            {
+                var axis = vertical ? "height" : "width";
+                throw new ScriptRuntimeException($"draw layout {propertyName} percentage cannot use parent '{parent.Id}' because its {axis} is auto-sized");
+            }
+
+            var extent = vertical
+                ? parent.Size.Y - parent.PaddingTop - parent.PaddingBottom
+                : parent.Size.X - parent.PaddingLeft - parent.PaddingRight;
+            if (!float.IsFinite(extent) || extent <= 0f)
+                throw new ScriptRuntimeException($"draw layout {propertyName} percentage requires a parent with positive content {(vertical ? "height" : "width")}");
+            return extent;
+        }
+
+        var parentExtent = vertical ? parent.Size.Y : parent.Size.X;
+        if (!float.IsFinite(parentExtent) || parentExtent <= 0f)
+            throw new ScriptRuntimeException($"draw layout {propertyName} percentage requires a parent with positive {(vertical ? "height" : "width")}");
+        return parentExtent;
     }
 
     private static Vector2 GetScale(Table options)
@@ -15359,6 +17111,43 @@ public sealed class SkinRuntime : IDisposable
         }
 
         return GetVector(value, Vector2.One);
+    }
+
+    private static float ResolveTextMetric(
+        DynValue value, float percentageReference, float fallback,
+        string propertyName, bool allowNegative)
+    {
+        if (value.IsNil())
+            return fallback;
+
+        float resolved;
+        if (value.Type == DataType.Number)
+        {
+            if (!double.IsFinite(value.Number) || value.Number < -float.MaxValue || value.Number > float.MaxValue)
+                throw new ScriptRuntimeException($"draw.text {propertyName} must be a finite number or percentage");
+            resolved = (float)value.Number;
+        }
+        else if (value.Type == DataType.String)
+        {
+            var text = (value.String ?? string.Empty).Trim();
+            if (text.Length < 2 || text[^1] != '%' ||
+                !float.TryParse(text.AsSpan(0, text.Length - 1), NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out var percentage) || !float.IsFinite(percentage))
+            {
+                throw new ScriptRuntimeException($"draw.text {propertyName} must be a number or percentage such as '10%'");
+            }
+            resolved = percentageReference * (percentage / 100f);
+        }
+        else
+        {
+            throw new ScriptRuntimeException($"draw.text {propertyName} must be a number or percentage such as '10%'");
+        }
+
+        if (!float.IsFinite(resolved) || (!allowNegative && resolved <= 0f))
+            throw new ScriptRuntimeException(allowNegative
+                ? $"draw.text {propertyName} must be finite"
+                : $"draw.text {propertyName} must be greater than zero");
+        return resolved;
     }
 
     private static Vector2 GetPivot(Table options)
@@ -15396,10 +17185,26 @@ public sealed class SkinRuntime : IDisposable
         if (value.Type == DataType.String)
         {
             var text = value.String.AsSpan();
-            if (text.Equals("left".AsSpan(), StringComparison.OrdinalIgnoreCase)) return new Vector2(0f, 0.5f);
-            if (text.Equals("right".AsSpan(), StringComparison.OrdinalIgnoreCase)) return new Vector2(1f, 0.5f);
-            if (text.Equals("top".AsSpan(), StringComparison.OrdinalIgnoreCase)) return new Vector2(0.5f, 0f);
-            if (text.Equals("bottom".AsSpan(), StringComparison.OrdinalIgnoreCase)) return new Vector2(0.5f, 1f);
+            if (text.Equals("left".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("center-left".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("center_left".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("left-center".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("left_center".AsSpan(), StringComparison.OrdinalIgnoreCase)) return new Vector2(0f, 0.5f);
+            if (text.Equals("right".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("center-right".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("center_right".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("right-center".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("right_center".AsSpan(), StringComparison.OrdinalIgnoreCase)) return new Vector2(1f, 0.5f);
+            if (text.Equals("top".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("top-center".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("top_center".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("center-top".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("center_top".AsSpan(), StringComparison.OrdinalIgnoreCase)) return new Vector2(0.5f, 0f);
+            if (text.Equals("bottom".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("bottom-center".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("bottom_center".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("center-bottom".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                text.Equals("center_bottom".AsSpan(), StringComparison.OrdinalIgnoreCase)) return new Vector2(0.5f, 1f);
             if (text.Equals("top-left".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
                 text.Equals("top_left".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
                 text.Equals("topleft".AsSpan(), StringComparison.OrdinalIgnoreCase)) return new Vector2(0f, 0f);

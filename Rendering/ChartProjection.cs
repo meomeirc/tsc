@@ -108,14 +108,43 @@ public sealed class PrecomputedNoteMotionPath
         var next = Samples[index + 1];
         var fraction = samplePosition - index;
         var sample = Samples[index];
+
+        // The dynamic BuildStandingNoteBasis path normalizes its interpolated
+        // across and normal vectors before returning them. Match that invariant
+        // here: linear interpolation between unit vectors shortens them whenever
+        // their direction changes. Leaving that shrink in the cached path narrows
+        // plane notes at intermediate depths (making tails/endpoints look elongated)
+        // while lane-aligned connector thickness remains unchanged.
+        var across = Vector3.Lerp(sample.Across, next.Across, fraction);
+        if (across.LengthSquared() < 0.000001f)
+            across = sample.Across;
+        if (across.LengthSquared() < 0.000001f)
+            across = Vector3.UnitX;
+        else
+            across.Normalize();
+
+        var normal = Vector3.Lerp(sample.Normal, next.Normal, fraction);
+        if (normal.LengthSquared() < 0.000001f)
+            normal = Vector3.UnitY;
+        else
+            normal.Normalize();
+
+        // A zero standing axis means callers should derive it from Along/Normal,
+        // just as they do for a dynamically-built basis.
+        var standingAxis = Vector3.Lerp(sample.StandingAxis, next.StandingAxis, fraction);
+        if (standingAxis.LengthSquared() > 0.5f)
+            standingAxis.Normalize();
+        else
+            standingAxis = Vector3.Zero;
+
         return new StandingNoteBasis(
             Vector3.Lerp(sample.Center, next.Center, fraction),
-            Vector3.Lerp(sample.Across, next.Across, fraction),
+            across,
             Along,
-            Vector3.Lerp(sample.Normal, next.Normal, fraction),
+            normal,
             MathHelper.Lerp(sample.CameraDistance, next.CameraDistance, fraction),
             BankWidth,
-            Vector3.Lerp(sample.StandingAxis, next.StandingAxis, fraction));
+            standingAxis);
     }
 
     public ProjectedPoint SamplePoint(float travelPixels)

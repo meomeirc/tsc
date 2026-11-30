@@ -20,20 +20,20 @@ public sealed partial class Playfield
 
     private void DrawLinkChainUnified(ChartEvent root, GearState currentState, Dictionary<(string Bank, int Tick), int> counts,
         List<TexturedBodyCommand> bodyCommands, List<TexturedQuadCommand> connectorCommands,
-        List<TexturedQuadCommand> headCommands, double currentTick)
+        List<TexturedQuadCommand> headCommands, double currentTick, bool forceEditorPreview = false)
     {
         if (_chart is null || _tempo is null)
             return;
 
-        var interactive = _gameplayMode;
-        var placementPreview = _editorNoteGroupPlacementPreviewRendering;
+        var interactive = UsesGameplayNoteRendering && !forceEditorPreview;
+        var isSplitPreview = forceEditorPreview &&
+            ReferenceEquals(_editorConnectorSplitPreviewRoot, root) &&
+            _editorConnectorSplitPreviewNodes is { Count: > 1 };
+        var placementPreview = _editorNoteGroupPlacementPreviewRendering || isSplitPreview;
         HoldRuntime? runtime = interactive ? GetOrCreateHoldRuntime(root) : null;
         if (interactive && runtime!.Completed)
             return;
 
-        var isSplitPreview = !interactive &&
-            ReferenceEquals(_editorConnectorSplitPreviewRoot, root) &&
-            _editorConnectorSplitPreviewNodes is { Count: > 1 };
         var nodeList = isSplitPreview
             ? _editorConnectorSplitPreviewNodes!
             : interactive ? runtime!.ChainNodes : BuildHoldChain(root);
@@ -64,7 +64,8 @@ public sealed partial class Playfield
         var showLinkHead = isSplitPreview || placementPreview ||
             (!rootHasReachedJudge && !IsEditorConnectorPreviewReplacingTargetHead(root));
         if (interactive)
-            showLinkHead = runtime!.StartMissed || runtime.Dropped || !runtime.Started || !rootHasReachedJudge;
+            showLinkHead = (runtime!.StartMissed || runtime.Dropped || !runtime.Started || !rootHasReachedJudge) &&
+                           !IsEditorConnectorPreviewReplacingTargetHead(root);
 
         if (showLinkHead)
         {
@@ -329,6 +330,10 @@ public sealed partial class Playfield
                     continue;
                 connectedTail = nextLink.Tail;
             }
+            // Keep the source-side intermediate tail on horizontal connections,
+            // including those that end in a short terminal arrow. The destination
+            // marker is independently suppressed below so the target remains arrow-only.
+
             var connectedTailEndTick = connectedTail.Tick;
             // The source hold end-marker belongs to the connected LinkTail.
             // Reaching the authored LinkTail tick does not make it disappear by
@@ -360,7 +365,8 @@ public sealed partial class Playfield
                 connectedTailTravel,
                 tailTexture,
                 _projection.TailTextureWidth,
-                layer: 2);
+                layer: 2,
+                componentOverride: _skinRuntime.IsNeoClassic ? "intermediate_endpoint" : "endpoint");
             if (_performanceDebugInstrumentFrame)
                 _debugLinkTailEndQuads++;
         }
@@ -412,8 +418,26 @@ public sealed partial class Playfield
 
             if (tailTexture is not null)
             {
+                // The incoming segment and terminal endpoint share the same
+                // position when the final LinkTail has no hold duration. In that
+                // case the terminal arrow replaces the incoming tail marker; do
+                // not submit both textures on top of one another.
+                var incomingToShortTerminal = !terminalNode &&
+                    i + 1 == nodeList.Count - 1 && endpointNode.Duration <= 6;
+                if (incomingToShortTerminal)
+                    continue;
+
+                var endpointComponent = _skinRuntime.IsNeoClassic
+                    ? (terminalNode
+                        ? (endpointNode.Duration > 6 ? "terminal_hold_endpoint" : "terminal_arrow_endpoint")
+                        : "intermediate_endpoint")
+                    : "endpoint";
+                var sourceTrack = terminalNode && i > 0 ? nodeList[i - 1].Track : node.Track;
                 AddLinkBodyEndTailCommand(
-                    headCommands, endpointNode, bodyEndTick, currentTick, currentState, tailTexture);
+                    headCommands, endpointNode, bodyEndTick, currentTick, currentState, tailTexture,
+                    componentOverride: endpointComponent,
+                    geometrySourceTrack: sourceTrack,
+                    isTerminalLinkTail: terminalNode);
             }
         }
 
@@ -529,7 +553,7 @@ public sealed partial class Playfield
     {
         return IsRenderableNoteEvent(ev) &&
                (_editorNoteGroupPlacementPreviewRendering || !(_chart?.PlayTick > 0 && ev.Tick > _chart.PlayTick)) &&
-               (!_gameplayMode || !IsHit(ev)) &&
+               (!UsesInteractiveGameplayRendering || !IsHit(ev)) &&
                (_editorNoteGroupPlacementPreviewRendering || ShouldRenderInCurrentBank(ev, state));
     }
 
@@ -646,7 +670,10 @@ public sealed partial class Playfield
         int bodyEndTick,
         double currentTick,
         GearState currentState,
-        Texture2D texture)
+        Texture2D texture,
+        string componentOverride = "endpoint",
+        int geometrySourceTrack = -1,
+        bool isTerminalLinkTail = false)
     {
         var bodyEndTravel = (float)_projection.ScrollPixelsAtTicks(bodyEndTick, currentTick);
         var nodePosition = GearState.Position(node.Track);
@@ -665,7 +692,10 @@ public sealed partial class Playfield
             (float)bodyEndTravel,
             texture,
             _projection.TailTextureWidth,
-            layer: 2);
+            layer: 2,
+            componentOverride: componentOverride,
+            geometrySourceTrack: geometrySourceTrack,
+            isTerminalLinkTail: isTerminalLinkTail);
         if (_performanceDebugInstrumentFrame)
             _debugLinkTailEndQuads++;
     }
@@ -703,7 +733,10 @@ public sealed partial class Playfield
         Texture2D? texture,
         float nominalWidth,
         Color? tint = null,
-        int layer = 0)
+        int layer = 0,
+        string componentOverride = "endpoint",
+        int geometrySourceTrack = -1,
+        bool isTerminalLinkTail = false)
     {
         if (texture is null)
             return;
@@ -719,10 +752,32 @@ public sealed partial class Playfield
         Color? effectiveTint = tint;
         if (opacity < 0.999f)
             effectiveTint = (tint ?? Color.White) * opacity;
+
+        // Neo-Classic keeps intermediate tails at the configured noteWidth/4,
+        // while arrows and hold ends use noteWidth/2. The base TailTextureWidth
+        // is noteWidth/4, so widen only the hold-end/arrow source quads here.
+        var isHoldEndOrArrow = _skinRuntime.IsNeoClassic &&
+            (componentOverride is
+                "hold_endpoint" or "terminal_hold_endpoint" or "terminal_arrow_endpoint" ||
+                (componentOverride == "endpoint" && _skinNoteGeometryContext?.NoteType == NoteType.SingleLong));
+        if (isHoldEndOrArrow)
+            nominalWidth *= 2f;
+
         var measureLinkTail = _performanceDebugInstrumentFrame &&
             _skinNoteGeometryContext?.NoteType == NoteType.LinkHead;
         var linkTailStartTimestamp = measureLinkTail ? Stopwatch.GetTimestamp() : 0L;
         var linkTailStartAllocatedBytes = measureLinkTail ? GC.GetAllocatedBytesForCurrentThread() : 0L;
+        // Neo-Classic renders hold-end components in the final head pass so
+        // they cannot be buried by a body quad at the same depth. The generic
+        // endpoint role is intentionally a body-pass role for legacy skins.
+        var resolvedComponentOverride = componentOverride;
+        if (_skinRuntime.IsNeoClassic &&
+            string.Equals(componentOverride, "endpoint", StringComparison.OrdinalIgnoreCase) &&
+            _skinNoteGeometryContext?.NoteType == NoteType.SingleLong)
+        {
+            resolvedComponentOverride = "hold_endpoint";
+        }
+
         _body3DCommands.Add(BuildFlatCardCommand(
             texture,
             point,
@@ -730,7 +785,10 @@ public sealed partial class Playfield
             nominalWidth,
             travelPixels,
             effectiveTint,
-            layer));
+            layer,
+            componentOverride: resolvedComponentOverride,
+            geometrySourceTrack: geometrySourceTrack,
+            isTerminalLinkTail: isTerminalLinkTail));
         if (measureLinkTail)
         {
             _debugLinkTailBuildMs += (Stopwatch.GetTimestamp() - linkTailStartTimestamp) * 1000.0 / Stopwatch.Frequency;

@@ -18,6 +18,142 @@ public sealed partial class Playfield
 {
     // Note/hold drawing and note visibility rules.
 
+    private void CollectNeoClassicSuperFlickWarnings(
+        string activeLeftBank,
+        string activeRightBank,
+        List<SkinSuperFlickWarningSnapshot> warnings)
+    {
+        warnings.Clear();
+        _superFlickWarningEdgeCache.Clear();
+
+        // The incoming warning is a Neo Classic HUD demo. Keep it independent
+        // from the normal render-distance list so it can see SuperFlicks a full
+        // two seconds before they enter the note renderer's culling window.
+        if (!_skinRuntime.IsNeoClassic || !_playing ||
+            (_chartEditorMode && !_editorPreviewMode) ||
+            _eventSeconds.Count == 0 ||
+            _eventSeconds.Count != _orderedRenderableEvents.Count)
+            return;
+
+        const double warningLeadSeconds = 2.0;
+        const double warningExitSeconds = 0.20;
+
+        // Expire warning latches only after their full slide-out interval has
+        // elapsed. A bank switch must not invalidate a warning already shown.
+        _neoClassicSuperFlickWarningExpiredScratch.Clear();
+        foreach (var entry in _neoClassicSuperFlickWarningExpiry)
+        {
+            if (entry.Value <= _playSeconds)
+                _neoClassicSuperFlickWarningExpiredScratch.Add(entry.Key);
+        }
+        foreach (var key in _neoClassicSuperFlickWarningExpiredScratch)
+            _neoClassicSuperFlickWarningExpiry.Remove(key);
+
+        var first = LowerBound(_eventSeconds, _playSeconds - warningExitSeconds);
+        var last = UpperBound(_eventSeconds, _playSeconds + warningLeadSeconds);
+        SkinSuperFlickWarningSnapshot? nearestLeft = null;
+        SkinSuperFlickWarningSnapshot? nearestRight = null;
+
+        for (var eventIndex = first; eventIndex < last; eventIndex++)
+        {
+            var ev = _orderedRenderableEvents[eventIndex];
+            if (ev.Kind != "Note" || !ev.IsSuperFlick || ev.Track is < 0 or > 15)
+                continue;
+
+            var eventSeconds = _eventSeconds[eventIndex];
+            var secondsUntil = eventSeconds - _playSeconds;
+            if (secondsUntil < -warningExitSeconds || secondsUntil > warningLeadSeconds)
+                continue;
+
+            var position = GearState.Position(ev.Track);
+            if (position is null)
+                continue;
+            var side = ev.GetSuperFlickRenderSide() ?? position.Value.Side;
+            if (!side.Equals("left", StringComparison.OrdinalIgnoreCase) &&
+                !side.Equals("right", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var family = ev.GetSuperFlickFamily(_gear?.AtTick(ev.Tick, includeTickChanges: false)) switch
+            {
+                SuperFlickFamily.Inner => "inner",
+                SuperFlickFamily.Outer => "outer",
+                _ => string.Empty
+            };
+            if (family.Length == 0)
+                continue;
+
+            var key = KeyOf(ev);
+            var superFlickKey = SuperFlickKeyOf(ev);
+            if (!_neoClassicSuperFlickWarningExpiry.ContainsKey(superFlickKey))
+            {
+                // A warning may only begin before the event, while its source
+                // bank is active and the event is still available. Once latched,
+                // these conditions are deliberately not re-evaluated: the
+                // SuperFlick's own bank switch must not cut off its exit motion.
+                if (secondsUntil < 0 || _hitEvents.Contains(key) || _missedEvents.Contains(key) ||
+                    _gameplayIgnoredEvents.Contains(key) || _resolvedSuperFlicks.Contains(superFlickKey))
+                    continue;
+
+                if (_compact)
+                {
+                    var activeBank = position.Value.Side.Equals("left", StringComparison.OrdinalIgnoreCase)
+                        ? activeLeftBank
+                        : activeRightBank;
+                    if (!string.Equals(activeBank, position.Value.Bank, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                }
+
+                _neoClassicSuperFlickWarningExpiry[superFlickKey] = eventSeconds + warningExitSeconds;
+            }
+
+            var targetBank = GetSuperFlickTargetBankLabel(ev);
+            var candidate = new SkinSuperFlickWarningSnapshot(
+                side, family, targetBank, secondsUntil, 0f);
+
+            if (side.Equals("left", StringComparison.OrdinalIgnoreCase))
+            {
+                if (IsPreferredSuperFlickWarning(candidate, nearestLeft))
+                    nearestLeft = candidate;
+            }
+            else if (IsPreferredSuperFlickWarning(candidate, nearestRight))
+            {
+                nearestRight = candidate;
+            }
+        }
+
+        if (nearestLeft is { } left)
+        {
+            var edgeX = GetSuperFlickWarningOuterEdgeScreenX("left");
+            if (float.IsFinite(edgeX))
+                warnings.Add(left with { OuterEdgeScreenX = edgeX });
+        }
+
+        if (nearestRight is { } right)
+        {
+            var edgeX = GetSuperFlickWarningOuterEdgeScreenX("right");
+            if (float.IsFinite(edgeX))
+                warnings.Add(right with { OuterEdgeScreenX = edgeX });
+        }
+    }
+
+    private static bool IsPreferredSuperFlickWarning(
+        SkinSuperFlickWarningSnapshot candidate,
+        SkinSuperFlickWarningSnapshot? current)
+    {
+        if (current is null)
+            return true;
+
+        // Prefer the nearest upcoming event so a new warning is not delayed
+        // by the brief exit animation of the previous event on the same side.
+        var candidateIsFuture = candidate.SecondsUntil >= 0.0;
+        var currentIsFuture = current.Value.SecondsUntil >= 0.0;
+        if (candidateIsFuture != currentIsFuture)
+            return candidateIsFuture;
+        return candidateIsFuture
+            ? candidate.SecondsUntil < current.Value.SecondsUntil
+            : candidate.SecondsUntil > current.Value.SecondsUntil;
+    }
+
     private void DrawNotes(double currentTick, GearState currentState)
     {
         _skinReplacedSuperFlickComponents.Clear();
@@ -85,6 +221,7 @@ public sealed partial class Playfield
         var renderBehind = _projection.GetRenderDistanceBehind();
         var activeLeftBank = GearTimeline.ActiveBankForSide(currentState, "left");
         var activeRightBank = GearTimeline.ActiveBankForSide(currentState, "right");
+        var superFlickWarnings = _superFlickWarningScratch;
 
         // Track geometry is static; calculate the 16 normalized centers once per
         // frame instead of repeating GearState/column resolution for every event.
@@ -119,8 +256,12 @@ public sealed partial class Playfield
                     var trackSurface = GetNoteSurface(position.Side, position.Bank);
                     noteTravelContexts[track] = _projection.BuildStandingNoteTravelContext(
                         trackSurface, normalizedXByTrack[track], position.Side, position.Bank);
-                    noteJudgeBases[track] = GetBankJudgeBasis(
-                        trackSurface, position.Side, position.Bank);
+                    // Keep dynamic-transition notes on the same per-track judge
+                    // reference as GetTrackNoteBasis()/link connectors. A bank-center
+                    // reference gives plane notes a different native height from a
+                    // connector at the same lane when the bank is rotated.
+                    noteJudgeBases[track] = _projection.BuildStandingNoteBasis(
+                        noteTravelContexts[track], 0f);
                 }
             }
         }
@@ -164,7 +305,7 @@ public sealed partial class Playfield
         superFlicks.Clear();
         var groupMarkerBuffer = _editorNoteGroupMarkerBuffer;
         var collectGroupMarkers = _chartEditorMode && !_editorPanelsViewEnabled &&
-            !_editorPreviewMode && !_gameplayMode && !_editorNoteGroupPlacementPreviewRendering;
+            !_editorPreviewMode && !UsesInteractiveGameplayRendering && !_editorNoteGroupPlacementPreviewRendering;
         // Build label layouts and reserve the reusable marker buffer before the
         // normal render pass starts appending visible candidates.
         if (collectGroupMarkers)
@@ -227,7 +368,7 @@ public sealed partial class Playfield
             // In collapsed gameplay mode, only the currently active bank exists
             // visually. Preserve IsActiveEvent's exact gameplay/non-gameplay state
             // semantics while avoiding its redundant renderable-position lookup.
-            if (_compact && _gameplayMode && !_gameplayState.IsActive(ev.Track))
+            if (_compact && UsesGameplayNoteRendering && !_gameplayState.IsActive(ev.Track))
                 continue;
 
             // The gameplay-specific hold/link renderers have their own geometry
@@ -302,8 +443,8 @@ public sealed partial class Playfield
 
             if (showEditorAttributes && ev.Track is >= 0 and <= 15 && renderInBank &&
                 (_editorNoteGroupPlacementPreviewRendering || _chart.PlayTick <= 0 || ev.Tick <= _chart.PlayTick) &&
-                (!_gameplayMode || !_hitEvents.Contains(eventKey)) &&
-                (_gameplayMode || isLongOrLinkBody || startTravel > 0f))
+                (!UsesInteractiveGameplayRendering || !_hitEvents.Contains(eventKey)) &&
+                (UsesInteractiveGameplayRendering || isLongOrLinkBody || startTravel > 0f))
             {
                 var isLinkedChainNode = ev.NoteType == NoteType.LinkHead
                     ? _linkHeadKeys.Contains(eventKey)
@@ -320,7 +461,21 @@ public sealed partial class Playfield
                 }
             }
 
-            if (_gameplayMode && ev.NoteType is NoteType.SingleLong or NoteType.Vibrato)
+            // Connector split previews must use the editor's proposed topology,
+            // even when the chart is being auditioned in manual gameplay mode.
+            // Otherwise the live HoldRuntime renderer bypasses the preview nodes
+            // and leaves the original connector/body underneath the ghost path.
+            if (_chartEditorMode && !_editorPreviewMode && _editorConnectorMode && renderInBank &&
+                ReferenceEquals(_editorConnectorSplitPreviewRoot, ev) &&
+                _editorConnectorSplitPreviewNodes is { Count: > 1 })
+            {
+                DrawLinkChainUnified(
+                    ev, currentState, counts, bodyCommands, connectorCommands, headCommands, currentTick,
+                    forceEditorPreview: true);
+                continue;
+            }
+
+            if (UsesGameplayNoteRendering && ev.NoteType is NoteType.SingleLong or NoteType.Vibrato)
             {
                 // The event cache already contains tempo seconds and scroll units.
                 // Reuse the values resolved above instead of converting this hold
@@ -340,7 +495,7 @@ public sealed partial class Playfield
                 continue;
             }
 
-            if (_gameplayMode && ev.NoteType == NoteType.LinkHead && _linkHeadKeys.Contains(eventKey))
+            if (UsesGameplayNoteRendering && ev.NoteType == NoteType.LinkHead && _linkHeadKeys.Contains(eventKey))
             {
                 if (_performanceDebugInstrumentFrame)
                 {
@@ -359,24 +514,13 @@ public sealed partial class Playfield
             // A connected LinkTail is drawn by its chain's LinkHead pass. An
             // orphaned tail has no chain pass to draw it, so let it fall through
             // to the ordinary note rendering below instead of silently dropping it.
-            if (_gameplayMode && ev.NoteType == NoteType.LinkTail && _linkHeadByTailKey.ContainsKey(eventKey))
+            if (UsesGameplayNoteRendering && ev.NoteType == NoteType.LinkTail && _linkHeadByTailKey.ContainsKey(eventKey))
                 continue;
-
-            // A regular hold being split is temporarily rendered through the link
-            // renderer so the ghost path replaces the original hold body instead of
-            // drawing both on top of each other.
-            if (!_gameplayMode && renderInBank &&
-                ReferenceEquals(_editorConnectorSplitPreviewRoot, ev) &&
-                _editorConnectorSplitPreviewNodes is { Count: > 1 })
-            {
-                DrawLinkChainUnified(ev, currentState, counts, bodyCommands, connectorCommands, headCommands, currentTick);
-                continue;
-            }
 
             // Real link chains use the exact same renderer in autoplay and gameplay.
             // Only their state model differs; geometry, projection, connectors and tails
             // are generated by DrawLinkChainUnified.
-            if (!_gameplayMode &&
+            if (!UsesGameplayNoteRendering &&
                 ev.NoteType == NoteType.LinkHead &&
                 _linkHeadKeys.Contains(eventKey) &&
                 renderInBank)
@@ -398,21 +542,20 @@ public sealed partial class Playfield
             // DrawLinkChainUnified. This includes the terminal LinkTail; letting
             // it fall through here draws its dim/light endpoint a second time and
             // can also duplicate its tail plane.
-            if (!_gameplayMode && ev.NoteType == NoteType.LinkTail &&
+            if (!UsesGameplayNoteRendering && ev.NoteType == NoteType.LinkTail &&
                 (_linkHeadByTailKey.ContainsKey(eventKey) || _linkHeadKeys.Contains(eventKey)))
                 continue;
 
             if ((!_editorNoteGroupPlacementPreviewRendering && _chart.PlayTick > 0 && ev.Tick > _chart.PlayTick) ||
-                (_gameplayMode && _hitEvents.Contains(eventKey)) ||
+                (UsesGameplayNoteRendering && _hitEvents.Contains(eventKey)) ||
                 !renderInBank)
                 continue;
 
-            // In autoplay, ordinary notes are a judge-time visual only: once the
-            // head reaches the judgement line, the note disappears immediately.
-            // Holds and links are intentionally excluded because their bodies/tails
-            // have their own past-judge rendering lifetime. Gameplay already removes
-            // successfully hit ordinary notes through ShouldIncludeRenderableEvent.
-            if (!_editorNoteGroupPlacementPreviewRendering && !_gameplayMode && !isLongOrLinkBody && startTravel <= 0f)
+            // Non-gameplay editor/autoplay rendering treats ordinary notes as
+            // judge-time-only. Manual editor gameplay must use the gameplay travel
+            // lifetime instead, allowing missed notes to pass the judge like regular
+            // gameplay while successfully hit notes are filtered above.
+            if (!_editorNoteGroupPlacementPreviewRendering && !UsesGameplayNoteRendering && !isLongOrLinkBody && startTravel <= 0f)
                 continue;
 
             var startPastJudgement = startTravel < -1f;
@@ -653,15 +796,11 @@ public sealed partial class Playfield
                 }
             }
 
-            // In autoplay/preview, a hold's endpoint keeps its body alive as it
-            // passes the judge, but the dim/light endpoint marker itself should
-            // disappear at the judge line. Interactive gameplay renders holds in
-            // DrawGameplayRegularHold instead and retains its own hit/miss rules.
-            // In autoplay/preview, endpoint art should disappear as soon as the
-            // authored end passes the judgement line. Manual gameplay keeps its
-            // hit/miss endpoint feedback through the separate gameplay hold renderer.
+            // In non-gameplay preview, endpoint art disappears as soon as the
+            // authored end passes the judgement line. Gameplay note rendering keeps
+            // the endpoint feedback alive using the same hit/miss rules as normal play.
             var showAutoplayEndpointOverlay = _editorNoteGroupPlacementPreviewRendering ||
-                                              _gameplayMode || endTravel > 0f;
+                                              UsesGameplayNoteRendering || endTravel > 0f;
             if (ev.NoteType == NoteType.Vibrato)
             {
                 var endDim = simultaneous ? dimMultiTexture : dimVibratoTexture;
@@ -724,7 +863,10 @@ public sealed partial class Playfield
                         (float)endTravel,
                         endTailTexture,
                         _projection.TailTextureWidth,
-                        layer: 2);
+                        layer: 2,
+                        componentOverride: ev.NoteType == NoteType.LinkHead
+                            ? "hold_endpoint"
+                            : "endpoint");
                 }
             }
 
@@ -736,7 +878,15 @@ public sealed partial class Playfield
                 if (!startPastJudgement && !IsEditorConnectorPreviewReplacingTargetHead(ev) &&
                     !(isTerminalLinkTail && ev.Duration <= 6))
                 {
-                    AddLanePlaneTailCommand(headCommands, p, ev.Track, startPastJudgement ? 0f : (float)startTravel, tailTexture, _projection.TailTextureWidth);
+                    var sourceTrack = _linkHeadByTailKey.TryGetValue(eventKey, out var sourceLinkHead)
+                        ? sourceLinkHead.Track
+                        : -1;
+                    AddLanePlaneTailCommand(
+                        headCommands, p, ev.Track, startPastJudgement ? 0f : (float)startTravel,
+                        tailTexture, _projection.TailTextureWidth,
+                        componentOverride: _skinRuntime.IsNeoClassic ? "intermediate_endpoint" : "endpoint",
+                        geometrySourceTrack: sourceTrack,
+                        isTerminalLinkTail: isTerminalLinkTail);
                 }
 
                 // The body-end marker uses the same endpoint helper as the chain
@@ -745,8 +895,19 @@ public sealed partial class Playfield
                 if (showAutoplayEndpointOverlay && tailTexture is not null &&
                     (!isTerminalLinkTail || ev.Duration > 6 || effectiveEndTick == ev.Tick))
                 {
+                    var endpointComponent = _skinRuntime.IsNeoClassic
+                        ? (isTerminalLinkTail
+                            ? (ev.Duration > 6 ? "terminal_hold_endpoint" : "terminal_arrow_endpoint")
+                            : "intermediate_endpoint")
+                        : "endpoint";
+                    var sourceTrack = _linkHeadByTailKey.TryGetValue(eventKey, out var sourceLinkHead)
+                        ? sourceLinkHead.Track
+                        : -1;
                     AddLinkBodyEndTailCommand(
-                        headCommands, ev, effectiveEndTick, currentTick, currentState, tailTexture);
+                        headCommands, ev, effectiveEndTick, currentTick, currentState, tailTexture,
+                        componentOverride: endpointComponent,
+                        geometrySourceTrack: sourceTrack,
+                        isTerminalLinkTail: isTerminalLinkTail);
                 }
                 continue;
             }
@@ -776,7 +937,11 @@ public sealed partial class Playfield
                 if (ev.NoteType == NoteType.LinkHead && ev.Duration > 6 && showAutoplayEndpointOverlay)
                 {
                     var tailTexture = simultaneous ? tailMultiTextureDefault : tailTextureDefault;
-                    AddLanePlaneTailCommand(headCommands, end, ev.Track, (float)endTravel, tailTexture, _projection.TailTextureWidth, layer: 2);
+                    AddLanePlaneTailCommand(
+                        headCommands, end, ev.Track, (float)endTravel,
+                        tailTexture, _projection.TailTextureWidth,
+                        layer: 2,
+                        componentOverride: "hold_endpoint");
                 }
             }
             else
@@ -853,7 +1018,7 @@ public sealed partial class Playfield
             {
                 var bridgeStartTimestamp = Stopwatch.GetTimestamp();
                 var bridgeAllocationStart = GC.GetAllocatedBytesForCurrentThread();
-                ApplySkinPlayfieldNoteRenderer(currentTick, currentState, superFlicks, headCommands);
+                ApplySkinPlayfieldNoteRenderer(currentTick, currentState, superFlicks, headCommands, superFlickWarnings);
                 _debugSkinNoteBridgeMs += ElapsedMilliseconds(bridgeStartTimestamp);
                 _debugSkinNoteBridgeAllocatedBytes +=
                     GC.GetAllocatedBytesForCurrentThread() - bridgeAllocationStart;
@@ -861,7 +1026,7 @@ public sealed partial class Playfield
             else
 #endif
             {
-                ApplySkinPlayfieldNoteRenderer(currentTick, currentState, superFlicks, headCommands);
+                ApplySkinPlayfieldNoteRenderer(currentTick, currentState, superFlicks, headCommands, superFlickWarnings);
             }
         }
 
@@ -1120,6 +1285,15 @@ public sealed partial class Playfield
 
         var geometryTrack = command.GeometryTrack >= 0 ? command.GeometryTrack : command.Track;
         var position = GearState.Position(geometryTrack);
+        var linkDirection = "none";
+        if (command.GeometrySourceTrack >= 0)
+        {
+            var sourceX = _projection.LaneNormalizedX(command.GeometrySourceTrack);
+            var destinationX = _projection.LaneNormalizedX(geometryTrack);
+            linkDirection = destinationX < sourceX - 0.0001f
+                ? "left"
+                : destinationX > sourceX + 0.0001f ? "right" : "none";
+        }
         var eventKey = new ChartEventKey(command.Tick, command.Track, command.EventIndex);
         geometry.Add(new SkinPlayfieldGeometrySnapshot(
             command.Vertices,
@@ -1140,15 +1314,22 @@ public sealed partial class Playfield
             geometryTrack,
             command.LaneBasis,
             currentState.GlobalMode,
-            currentState.SideMode(position?.Side ?? string.Empty)));
+            currentState.SideMode(position?.Side ?? string.Empty),
+            linkDirection,
+            command.IsTerminalLinkTail,
+            command.Texture.Height / (float)Math.Max(1, command.Texture.Width)));
     }
 
     private bool TryRebuildIndependentComponentPlane(
         VertexPositionColorTexture[] destination,
         VertexPositionColorTexture[] source,
         SkinPlayfieldGeometrySpace geometrySpace,
-        StandingNoteBasis? laneBasis)
+        StandingNoteBasis? laneBasis,
+        string side,
+        bool followLaneRotation,
+        out bool preserveSourceFlipU)
     {
+        preserveSourceFlipU = false;
         if (geometrySpace == SkinPlayfieldGeometrySpace.NoteSurface)
             return true;
         if (destination.Length != 6 || source.Length != 6)
@@ -1182,10 +1363,51 @@ public sealed partial class Playfield
         Vector3 axisY;
         if (geometrySpace == SkinPlayfieldGeometrySpace.Billboard)
         {
-            // Playfield geometry is already expressed in camera coordinates
-            // (camera looks down -Z), so X/Y form a camera-facing plane.
-            axisX = Vector3.UnitX;
-            axisY = Vector3.UnitY;
+            // A billboard normally faces the camera with fixed screen-horizontal
+            // U. Some note skins need its artwork to turn with the bank instead.
+            // Use the source quad's projected local U tangent to rotate the
+            // camera-facing plane around its normal while preserving its apparent size.
+            if (followLaneRotation)
+            {
+                // The source positions contain the lane rotation and any note-local
+                // directional rotation (for example an Up flick). Texture U can also
+                // contain a chart-authored horizontal flick flip, though. That flip
+                // must stay in the UVs; using it to choose the billboard tangent turns
+                // the entire quad 180 degrees and makes a right flick upside down.
+                var projectedAcross =
+                    (screenTopRight - screenTopLeft) +
+                    (screenBottomRight - screenBottomLeft);
+
+                // Normalize the bank's physical inner-to-outer parameterization only.
+                // Recover the chart-authored horizontal flip separately and reapply
+                // it to the rebuilt billboard's U coordinates below.
+                var isLeftBank = string.Equals(side, "left", StringComparison.OrdinalIgnoreCase);
+                var sourceU = source[1].TextureCoordinate.X - source[0].TextureCoordinate.X;
+                var sourceMappingIsFlipped = sourceU < -0.0001f;
+                preserveSourceFlipU = sourceMappingIsFlipped ^ isLeftBank;
+                if (isLeftBank)
+                    projectedAcross = -projectedAcross;
+
+                if (projectedAcross.LengthSquared() > 0.0001f)
+                {
+                    projectedAcross.Normalize();
+                    // Screen Y grows downward, so invert it when converting the
+                    // screen tangent back into camera-space X/Y.
+                    axisX = new Vector3(projectedAcross.X, -projectedAcross.Y, 0f);
+                    axisX.Normalize();
+                    axisY = new Vector3(-axisX.Y, axisX.X, 0f);
+                }
+                else
+                {
+                    axisX = Vector3.UnitX;
+                    axisY = Vector3.UnitY;
+                }
+            }
+            else
+            {
+                axisX = Vector3.UnitX;
+                axisY = Vector3.UnitY;
+            }
         }
         else
         {
@@ -1221,21 +1443,392 @@ public sealed partial class Playfield
         vertex = destination[5]; vertex.Position = newBottomLeft; destination[5] = vertex;
         if (geometrySpace == SkinPlayfieldGeometrySpace.Billboard)
         {
-            vertex = destination[0]; vertex.TextureCoordinate = new Vector2(0f, 0f); destination[0] = vertex;
-            vertex = destination[1]; vertex.TextureCoordinate = new Vector2(1f, 0f); destination[1] = vertex;
-            vertex = destination[2]; vertex.TextureCoordinate = new Vector2(1f, 1f); destination[2] = vertex;
-            vertex = destination[3]; vertex.TextureCoordinate = new Vector2(0f, 0f); destination[3] = vertex;
-            vertex = destination[4]; vertex.TextureCoordinate = new Vector2(1f, 1f); destination[4] = vertex;
-            vertex = destination[5]; vertex.TextureCoordinate = new Vector2(0f, 1f); destination[5] = vertex;
+            var uLeft = preserveSourceFlipU ? 1f : 0f;
+            var uRight = preserveSourceFlipU ? 0f : 1f;
+            vertex = destination[0]; vertex.TextureCoordinate = new Vector2(uLeft, 0f); destination[0] = vertex;
+            vertex = destination[1]; vertex.TextureCoordinate = new Vector2(uRight, 0f); destination[1] = vertex;
+            vertex = destination[2]; vertex.TextureCoordinate = new Vector2(uRight, 1f); destination[2] = vertex;
+            vertex = destination[3]; vertex.TextureCoordinate = new Vector2(uLeft, 0f); destination[3] = vertex;
+            vertex = destination[4]; vertex.TextureCoordinate = new Vector2(uRight, 1f); destination[4] = vertex;
+            vertex = destination[5]; vertex.TextureCoordinate = new Vector2(uLeft, 1f); destination[5] = vertex;
         }
         return true;
+    }
+
+    private (float ScaleX, float ScaleY) GetSkinPlayfieldGeometryAspectScales(
+        in SkinPlayfieldGeometryDrawRequest request,
+        VertexPositionColorTexture[] source)
+    {
+        var geometryScaleX = request.GeometryScaleX;
+        var geometryScaleY = request.GeometryScaleY;
+        if ((request.AutoAspectWidth || request.AutoAspectHeight) &&
+            request.Asset is { Width: > 0, Height: > 0 } aspectAsset && source.Length >= 6)
+        {
+            // Match the projected-size measurement used by independent-plane
+            // rebuilding. Lane-surface geometry uses its authored source texture
+            // aspect, while camera-facing billboards use their current projected
+            // aspect because their dimensions are reconstructed in camera space.
+            var screenTopLeft = _projection.ScreenPositionFromCameraSpace(source[0].Position);
+            var screenTopRight = _projection.ScreenPositionFromCameraSpace(source[1].Position);
+            var screenBottomRight = _projection.ScreenPositionFromCameraSpace(source[2].Position);
+            var screenBottomLeft = _projection.ScreenPositionFromCameraSpace(source[5].Position);
+            var projectedHalfWidth = (
+                Vector2.Distance(screenTopLeft, screenTopRight) +
+                Vector2.Distance(screenBottomLeft, screenBottomRight)) * 0.25f;
+            var projectedHalfHeight = (
+                Vector2.Distance(screenTopLeft, screenBottomLeft) +
+                Vector2.Distance(screenTopRight, screenBottomRight)) * 0.25f;
+            if (float.IsFinite(projectedHalfWidth) && float.IsFinite(projectedHalfHeight) &&
+                projectedHalfWidth > 0.0001f && projectedHalfHeight > 0.0001f)
+            {
+                var sourceAspect = request.GeometrySpace == SkinPlayfieldGeometrySpace.LaneSurface
+                    ? request.Geometry.SourceTextureAspect
+                    : projectedHalfHeight / projectedHalfWidth;
+                var textureAspect = aspectAsset.Height / (float)aspectAsset.Width;
+                if (float.IsFinite(sourceAspect) && float.IsFinite(textureAspect) &&
+                    sourceAspect > 0.0001f && textureAspect > 0.0001f)
+                {
+                    if (request.AutoAspectHeight)
+                        geometryScaleY *= textureAspect / sourceAspect;
+                    if (request.AutoAspectWidth)
+                        geometryScaleX *= sourceAspect / textureAspect;
+                }
+            }
+        }
+
+        return (geometryScaleX, geometryScaleY);
+    }
+
+    private static bool TryMeasureQuadHalfExtent(
+        VertexPositionColorTexture[] vertices,
+        bool axisX,
+        out float halfExtent)
+    {
+        halfExtent = 0f;
+        if (vertices.Length != 6)
+            return false;
+
+        var topLeft = vertices[0].Position;
+        var topRight = vertices[1].Position;
+        var bottomRight = vertices[2].Position;
+        var bottomLeft = vertices[5].Position;
+        halfExtent = axisX
+            ? (Vector3.Distance(topLeft, topRight) + Vector3.Distance(bottomLeft, bottomRight)) * 0.25f
+            : (Vector3.Distance(topLeft, bottomLeft) + Vector3.Distance(topRight, bottomRight)) * 0.25f;
+        return float.IsFinite(halfExtent) && halfExtent > 0.0001f;
+    }
+
+    private static bool TryScaleQuadAxisToHalfExtent(
+        VertexPositionColorTexture[] vertices,
+        bool axisX,
+        float targetHalfExtent)
+    {
+        if (vertices.Length != 6 || !float.IsFinite(targetHalfExtent) || targetHalfExtent <= 0.0001f ||
+            !TryMeasureQuadHalfExtent(vertices, axisX, out var currentHalfExtent))
+            return false;
+
+        var topLeft = vertices[0].Position;
+        var topRight = vertices[1].Position;
+        var bottomRight = vertices[2].Position;
+        var bottomLeft = vertices[5].Position;
+        var center = (topLeft + topRight + bottomRight + bottomLeft) * 0.25f;
+        var across = (topRight - topLeft) + (bottomRight - bottomLeft);
+        var along = (bottomLeft - topLeft) + (bottomRight - topRight);
+        if (across.LengthSquared() < 0.000001f || along.LengthSquared() < 0.000001f)
+            return false;
+
+        var axisAcross = Vector3.Normalize(across);
+        var axisAlong = along - axisAcross * Vector3.Dot(along, axisAcross);
+        if (axisAlong.LengthSquared() < 0.000001f)
+            return false;
+        axisAlong.Normalize();
+        var axis = axisX ? axisAcross : axisAlong;
+        var scale = targetHalfExtent / currentHalfExtent;
+        if (!float.IsFinite(scale) || scale <= 0f)
+            return false;
+
+        for (var i = 0; i < vertices.Length; i++)
+        {
+            var vertex = vertices[i];
+            var offset = vertex.Position - center;
+            var axisOffset = Vector3.Dot(offset, axis);
+            vertex.Position += axis * (axisOffset * (scale - 1f));
+            vertices[i] = vertex;
+        }
+        return true;
+    }
+
+    private bool TryMeasureProjectedSkinPlayfieldQuadHalfExtents(
+        VertexPositionColorTexture[] vertices,
+        out Vector2 halfExtents)
+    {
+        halfExtents = Vector2.Zero;
+        if (vertices.Length != 6)
+            return false;
+
+        var screenTopLeft = _projection.ScreenPositionFromCameraSpace(vertices[0].Position);
+        var screenTopRight = _projection.ScreenPositionFromCameraSpace(vertices[1].Position);
+        var screenBottomRight = _projection.ScreenPositionFromCameraSpace(vertices[2].Position);
+        var screenBottomLeft = _projection.ScreenPositionFromCameraSpace(vertices[5].Position);
+        var halfWidth = (
+            Vector2.Distance(screenTopLeft, screenTopRight) +
+            Vector2.Distance(screenBottomLeft, screenBottomRight)) * 0.25f;
+        var halfHeight = (
+            Vector2.Distance(screenTopLeft, screenBottomLeft) +
+            Vector2.Distance(screenTopRight, screenBottomRight)) * 0.25f;
+        if (!float.IsFinite(halfWidth) || !float.IsFinite(halfHeight) ||
+            halfWidth <= 0.0001f || halfHeight <= 0.0001f)
+            return false;
+
+        halfExtents = new Vector2(halfWidth, halfHeight);
+        return true;
+    }
+
+    private bool TryMeasureSkinPlayfieldComponentSourceHalfExtents(
+        in SkinPlayfieldGeometryDrawRequest request,
+        out Vector2 halfExtents)
+    {
+        halfExtents = Vector2.Zero;
+        var source = request.Geometry.Vertices;
+        if (source.Length != 6 ||
+            !TryMeasureQuadHalfExtent(source, true, out var sourceHalfWidth) ||
+            !TryMeasureQuadHalfExtent(source, false, out var sourceHalfHeight))
+            return false;
+
+        var (geometryScaleX, geometryScaleY) =
+            GetSkinPlayfieldGeometryAspectScales(request, source);
+        var scaleX = request.Transform.ScaleX * geometryScaleX;
+        var scaleY = request.Transform.ScaleY * geometryScaleY;
+        if (!float.IsFinite(scaleX) || !float.IsFinite(scaleY) || scaleX <= 0f || scaleY <= 0f)
+            return false;
+
+        // A role reference is its native physical size before the target's own
+        // geometry-space rebuild. Applying the reference before billboard
+        // conversion lets the target acquire the correct perspective at its own
+        // position instead of inheriting the reference component's depth.
+        halfExtents = new Vector2(sourceHalfWidth * scaleX, sourceHalfHeight * scaleY);
+        return float.IsFinite(halfExtents.X) && float.IsFinite(halfExtents.Y) &&
+            halfExtents.X > 0.0001f && halfExtents.Y > 0.0001f;
+    }
+
+    private bool TryCalculateSkinPlayfieldRoleReferenceHalfPixelsAtTarget(
+        in SkinPlayfieldGeometryDrawRequest request,
+        out float halfPixels)
+    {
+        halfPixels = 0f;
+        // Read the nullable basis into a local before validating the remaining
+        // request fields so it is definitely assigned for all calculations below.
+        if (request.Geometry.LaneBasis is null)
+            return false;
+        var targetBasis = request.Geometry.LaneBasis.Value;
+        if (!request.SizeReferenceAxisX &&
+            (request.SizeReferenceTextureAspect <= 0f ||
+             !float.IsFinite(request.SizeReferenceTextureAspect) ||
+             !request.SizeReferenceAutoAspectHeight))
+            return false;
+
+        var track = request.Geometry.GeometryTrack >= 0
+            ? request.Geometry.GeometryTrack
+            : request.Geometry.Track;
+        if (track is < 0 or > 15 ||
+            string.IsNullOrWhiteSpace(request.Geometry.Side) ||
+            string.IsNullOrWhiteSpace(request.Geometry.Bank))
+            return false;
+
+        var across = targetBasis.Across;
+        if (across.LengthSquared() < 0.000001f)
+            return false;
+        across.Normalize();
+
+        var laneTrackWidth = Math.Max(0.0001f, _projection.LaneTrackWidth);
+        var nativeHeadHalfWidth = Math.Max(0.0001f,
+            targetBasis.BankWidth / 3f * 0.5f * (_projection.NoteWidth / laneTrackWidth));
+        if (request.SizeReferenceAxisX)
+        {
+            nativeHeadHalfWidth *= Math.Max(0.001f, request.SizeReferenceScaleX);
+            var screenAcrossA = _projection.ScreenPositionFromCameraSpace(
+                targetBasis.Center - across * nativeHeadHalfWidth);
+            var screenAcrossB = _projection.ScreenPositionFromCameraSpace(
+                targetBasis.Center + across * nativeHeadHalfWidth);
+            halfPixels = Vector2.Distance(screenAcrossA, screenAcrossB) * 0.5f;
+            return float.IsFinite(halfPixels) && halfPixels > 0.0001f;
+        }
+
+        // Recreate the base note head at the endpoint's actual lane pose before
+        // measuring the size that its billboard component will display. The base
+        // source texture and noteStandAngle affect the projected top/bottom edge
+        // positions, especially on rotated banks and long links. Measuring only
+        // the center-line width is not equivalent to the shared head geometry path.
+        var baseHeadTexture = _textures.Get(
+            request.Geometry.Missed
+                ? NoteTextureAsset.NoteMiss
+                : request.Geometry.Simultaneous
+                    ? NoteTextureAsset.NoteMulti
+                    : NoteTextureAsset.NoteLong);
+        var baseHeadAspect = baseHeadTexture is { Width: > 0, Height: > 0 }
+            ? baseHeadTexture.Height / (float)baseHeadTexture.Width
+            : request.Geometry.SourceTextureAspect;
+        if (!float.IsFinite(baseHeadAspect) || baseHeadAspect <= 0.0001f)
+            return false;
+
+        var normalizedX = _projection.LaneNormalizedX(track);
+        // Use the same per-track judge basis as note positions and endpoint
+        // cards. Mixing the live basis into gameplay-only size references while
+        // their target pose comes from the cached motion path changes apparent
+        // component height at depth.
+        _ = GetTrackNoteBasis(
+            track, request.Geometry.Side, request.Geometry.Bank, normalizedX, 0f,
+            out var judgeBasis);
+
+        var standAngleDegrees = MathHelper.Clamp(_projection.NoteStandAngleDegrees, 0f, 90f);
+        var standAngle = MathHelper.ToRadians(standAngleDegrees);
+        var standCos = MathF.Cos(standAngle);
+        var standSin = MathF.Sin(standAngle);
+        var hasStandingAngle = MathF.Abs(standAngleDegrees) > 0.0001f;
+
+        var standingAxis = targetBasis.StandingAxis;
+        var hasPrecomputedStandingAxis = standingAxis.LengthSquared() > 0.5f;
+        if (hasPrecomputedStandingAxis)
+        {
+            standingAxis.Normalize();
+        }
+        else if (hasStandingAngle)
+        {
+            standingAxis = targetBasis.Along * standCos + targetBasis.Normal * standSin;
+            if (standingAxis.LengthSquared() < 0.000001f)
+                standingAxis = targetBasis.Along;
+            else
+                standingAxis.Normalize();
+        }
+        else
+        {
+            standingAxis = targetBasis.Along;
+        }
+
+        var judgeStandingAxis = judgeBasis.Along * standCos + judgeBasis.Normal * standSin;
+        if (judgeStandingAxis.LengthSquared() < 0.000001f)
+            judgeStandingAxis = judgeBasis.Along;
+        else
+            judgeStandingAxis.Normalize();
+
+        var targetHalfHeightPixels = Math.Max(0.5f,
+            _projection.NoteWidth * 0.5f * baseHeadAspect);
+        var nativeHalfHeight = _projection.WorldHalfExtentForScreenPixels(
+            judgeBasis.Center, judgeStandingAxis, targetHalfHeightPixels);
+        // BuildCardVertices applies perspective-size compensation only to flat
+        // notes. Standing notes instead blend their native judge-plane extent
+        // with the current-depth aspect-matched extent below.
+        var halfHeight = hasStandingAngle
+            ? nativeHalfHeight
+            : _projection.CompensatedHalfExtentForScreenPixels(
+                targetBasis.Center, standingAxis, targetHalfHeightPixels, nativeHalfHeight);
+
+        if (hasStandingAngle)
+        {
+            // Match BuildCardVertices' standing-angle aspect blend. The native
+            // source head is measured at its four projected corners, not just at
+            // the centerline, because a tilted plane changes its apparent width
+            // from its top edge to its bottom edge.
+            var projectedHalfWidthDelta =
+                _projection.ScreenPositionFromCameraSpace(
+                    targetBasis.Center + across * nativeHeadHalfWidth) -
+                _projection.ScreenPositionFromCameraSpace(
+                    targetBasis.Center - across * nativeHeadHalfWidth);
+            var projectedHalfWidthPixels = Math.Max(0.5f,
+                projectedHalfWidthDelta.Length() * 0.5f);
+            var aspectMatchedHalfHeightPixels = Math.Max(0.5f,
+                projectedHalfWidthPixels * baseHeadAspect);
+            var aspectMatchedHalfHeight = _projection.WorldHalfExtentForScreenPixels(
+                targetBasis.Center, standingAxis, aspectMatchedHalfHeightPixels);
+            halfHeight = MathHelper.Lerp(halfHeight, aspectMatchedHalfHeight, standSin);
+        }
+
+        if (!float.IsFinite(halfHeight) || halfHeight <= 0.0001f)
+            return false;
+
+        var topLeft = targetBasis.Center - across * nativeHeadHalfWidth + standingAxis * halfHeight;
+        var topRight = targetBasis.Center + across * nativeHeadHalfWidth + standingAxis * halfHeight;
+        var bottomRight = targetBasis.Center + across * nativeHeadHalfWidth - standingAxis * halfHeight;
+        var bottomLeft = targetBasis.Center - across * nativeHeadHalfWidth - standingAxis * halfHeight;
+        var screenTopLeft = _projection.ScreenPositionFromCameraSpace(topLeft);
+        var screenTopRight = _projection.ScreenPositionFromCameraSpace(topRight);
+        var screenBottomRight = _projection.ScreenPositionFromCameraSpace(bottomRight);
+        var screenBottomLeft = _projection.ScreenPositionFromCameraSpace(bottomLeft);
+        var projectedHalfWidth = (
+            Vector2.Distance(screenTopLeft, screenTopRight) +
+            Vector2.Distance(screenBottomLeft, screenBottomRight)) * 0.25f;
+        var referenceHalfHeightPixels = projectedHalfWidth *
+            request.SizeReferenceTextureAspect * Math.Max(0.001f, request.SizeReferenceScaleY);
+        if (!float.IsFinite(referenceHalfHeightPixels) || referenceHalfHeightPixels <= 0.0001f)
+            return false;
+
+        // Keep the size in projected pixels. A billboard's source plane can use
+        // a precomputed StandingAxis that differs from Along; converting the
+        // target back into a world extent along either axis and then rebuilding
+        // the camera-facing plane performs a second, depth-dependent conversion.
+        // The caller applies the reference after billboard reconstruction.
+        halfPixels = referenceHalfHeightPixels;
+        return float.IsFinite(halfPixels) && halfPixels > 0.0001f;
+    }
+
+    private void BuildSkinPlayfieldRoleSizeReferences(
+        IReadOnlyList<SkinPlayfieldGeometryDrawRequest> requests)
+    {
+        _skinPlayfieldRoleSizeReferences.Clear();
+        _skinPlayfieldRoleSizeReferenceNeeds.Clear();
+
+        // Only calculate physical-space role dimensions that another component
+        // actually uses. Billboard references are solved directly in projected
+        // pixels at their target depth and do not need this source-role pass.
+        // Native note charts can contain many visible components, so avoid the
+        // extra aspect and extent work for unrelated roles on every frame.
+        for (var i = 0; i < requests.Count; i++)
+        {
+            var request = requests[i];
+            if (!request.IsNativeComponent ||
+                request.GeometrySpace == SkinPlayfieldGeometrySpace.Billboard ||
+                string.IsNullOrWhiteSpace(request.SizeReferenceRole))
+                continue;
+
+            _skinPlayfieldRoleSizeReferenceNeeds.Add(new SkinPlayfieldRoleSizeReferenceKey(
+                request.Geometry.NoteType,
+                request.Geometry.Track,
+                request.Geometry.Tick,
+                request.Geometry.EventIndex,
+                request.SizeReferenceRole));
+        }
+
+        if (_skinPlayfieldRoleSizeReferenceNeeds.Count == 0)
+            return;
+
+        for (var i = 0; i < requests.Count; i++)
+        {
+            var request = requests[i];
+            var role = request.Geometry.Component;
+            if (!request.IsNativeComponent || string.IsNullOrWhiteSpace(role))
+                continue;
+
+            var key = new SkinPlayfieldRoleSizeReferenceKey(
+                request.Geometry.NoteType,
+                request.Geometry.Track,
+                request.Geometry.Tick,
+                request.Geometry.EventIndex,
+                role);
+            if (!_skinPlayfieldRoleSizeReferenceNeeds.Contains(key) ||
+                _skinPlayfieldRoleSizeReferences.ContainsKey(key))
+                continue;
+
+            if (TryMeasureSkinPlayfieldComponentSourceHalfExtents(request, out var halfExtents))
+                _skinPlayfieldRoleSizeReferences.Add(key, halfExtents);
+        }
     }
 
     private void ApplySkinPlayfieldNoteRenderer(
         double currentTick,
         GearState currentState,
         List<(float Depth, ChartEvent Event, ProjectedPoint Point, string Side, string Bank, SuperFlickFamily Family)> superFlicks,
-        List<TexturedQuadCommand> headCommands)
+        List<TexturedQuadCommand> headCommands,
+        List<SkinSuperFlickWarningSnapshot> superFlickWarnings)
     {
 #if DEBUG
         var measureBridgeStages = _performanceDebugInstrumentFrame;
@@ -1316,12 +1909,13 @@ public sealed partial class Playfield
         }
 #endif
         var replaceRequested = _skinRuntime.InvokePlayfieldNoteRenderer(
-            geometry, spriteGeometry, _playSeconds, currentTick, _uiTimeSeconds);
+            geometry, spriteGeometry, superFlickWarnings, _playSeconds, currentTick, _uiTimeSeconds);
 #if DEBUG
         var applyStartTimestamp = measureBridgeStages ? Stopwatch.GetTimestamp() : 0L;
         var applyStartAllocatedBytes = measureBridgeStages ? GC.GetAllocatedBytesForCurrentThread() : 0L;
 #endif
         var requests = _skinRuntime.PlayfieldGeometryDrawRequests;
+        BuildSkinPlayfieldRoleSizeReferences(requests);
         var customHeads = _skinPlayfieldHeadScratch;
         var customBodies = _skinPlayfieldBodyScratch;
         var replacedVertices = _skinPlayfieldReplacedGeometryVertices;
@@ -1380,9 +1974,48 @@ public sealed partial class Playfield
             if (source.Length == 0)
                 continue;
 
+            var (geometryScaleX, geometryScaleY) =
+                GetSkinPlayfieldGeometryAspectScales(request, source);
+            var referencedHalfExtents = Vector2.Zero;
+            var hasPhysicalSizeReference = false;
+            var referencedHalfExtent = 0f;
+            var hasBillboardSizeReference = false;
+            var referencedHalfPixels = 0f;
+            if (request.SizeReferenceRole is { Length: > 0 } sizeReferenceRole)
+            {
+                // Billboard references stay in projected pixels. This avoids
+                // converting the same size through the endpoint's lane axis and
+                // then through the camera-facing billboard plane a second time.
+                hasBillboardSizeReference =
+                    request.GeometrySpace == SkinPlayfieldGeometrySpace.Billboard &&
+                    TryCalculateSkinPlayfieldRoleReferenceHalfPixelsAtTarget(
+                        request, out referencedHalfPixels);
+
+                // Retain the physical-space reference fallback for components
+                // that remain attached to a lane or note surface.
+                if (!hasBillboardSizeReference &&
+                    request.GeometrySpace != SkinPlayfieldGeometrySpace.Billboard &&
+                    _skinPlayfieldRoleSizeReferences.TryGetValue(
+                        new SkinPlayfieldRoleSizeReferenceKey(
+                            request.Geometry.NoteType,
+                            request.Geometry.Track,
+                            request.Geometry.Tick,
+                            request.Geometry.EventIndex,
+                            sizeReferenceRole),
+                        out referencedHalfExtents))
+                {
+                    hasPhysicalSizeReference = true;
+                    referencedHalfExtent = request.SizeReferenceAxisX
+                        ? referencedHalfExtents.X
+                        : referencedHalfExtents.Y;
+                }
+            }
+
             var isIdentity = !request.IsIndependentGeometry && !request.RebuildGeometryPlane &&
-                MathF.Abs(request.GeometryScaleX - 1f) < 0.0001f &&
-                MathF.Abs(request.GeometryScaleY - 1f) < 0.0001f &&
+                !request.AutoAspectWidth && !request.AutoAspectHeight &&
+                request.SizeReferenceRole is null &&
+                MathF.Abs(geometryScaleX - 1f) < 0.0001f &&
+                MathF.Abs(geometryScaleY - 1f) < 0.0001f &&
                 !request.FlipU && !request.FlipV &&
                 request.Tint == Color.White &&
                 request.Alpha >= 0.9999f &&
@@ -1411,32 +2044,92 @@ public sealed partial class Playfield
                     (byte)Math.Clamp((int)MathF.Round(sourceColor.A * (tint.A / 255f) * alpha), 0, 255));
                 vertices[vertexIndex] = vertex;
             }
+
+            var aspectSource = source;
+            var targetReferenceScale = request.SizeReferenceAxisX
+                ? request.Transform.ScaleX * geometryScaleX
+                : request.Transform.ScaleY * geometryScaleY;
+            var sourceReferenceHalfExtent = hasPhysicalSizeReference &&
+                float.IsFinite(targetReferenceScale) && targetReferenceScale > 0.0001f
+                    ? referencedHalfExtent / targetReferenceScale
+                    : referencedHalfExtent;
+            if (hasPhysicalSizeReference && TryScaleQuadAxisToHalfExtent(
+                vertices, request.SizeReferenceAxisX, sourceReferenceHalfExtent))
+            {
+                // Lane-surface references remain physical. Recalculate the
+                // target's aspect from the adjusted source so its own texture
+                // continues to control the unreferenced axis.
+                aspectSource = vertices;
+                (geometryScaleX, geometryScaleY) =
+                    GetSkinPlayfieldGeometryAspectScales(request, aspectSource);
+            }
+
+            var preserveSourceFlipU = false;
+            var rebuiltIndependentPlane = false;
             if ((request.IsIndependentGeometry || request.RebuildGeometryPlane) &&
                 request.GeometrySpace != SkinPlayfieldGeometrySpace.NoteSurface)
             {
                 if (!TryRebuildIndependentComponentPlane(
-                    vertices, source, request.GeometrySpace, request.Geometry.LaneBasis))
+                    vertices, aspectSource, request.GeometrySpace, request.Geometry.LaneBasis,
+                    request.Geometry.Side, request.FollowLaneRotation, out preserveSourceFlipU))
                 {
                     ReturnBody3DVertexArray(vertices);
                     continue;
                 }
+                rebuiltIndependentPlane = true;
             }
-            if (request.FlipU || request.FlipV)
+            var flipU = request.FlipU ^ preserveSourceFlipU;
+            if (flipU || request.FlipV)
             {
                 for (var vertexIndex = 0; vertexIndex < vertices.Length; vertexIndex++)
                 {
                     var vertex = vertices[vertexIndex];
                     var uv = vertex.TextureCoordinate;
-                    if (request.FlipU) uv.X = 1f - uv.X;
+                    if (flipU) uv.X = 1f - uv.X;
                     if (request.FlipV) uv.Y = 1f - uv.Y;
                     vertex.TextureCoordinate = uv;
                     vertices[vertexIndex] = vertex;
                 }
             }
+            var componentScaleX = request.Transform.ScaleX * geometryScaleX;
+            var componentScaleY = request.Transform.ScaleY * geometryScaleY;
+            if (hasBillboardSizeReference && rebuiltIndependentPlane &&
+                TryMeasureProjectedSkinPlayfieldQuadHalfExtents(vertices, out var rebuiltHalfPixels))
+            {
+                // The camera-facing billboard's local X/Y dimensions now map to
+                // projected pixel dimensions. Apply the reference at this stage,
+                // at the endpoint's own depth, avoiding a world-space conversion
+                // along a potentially different StandingAxis.
+                var targetAspect = request.Asset is { Width: > 0, Height: > 0 } targetAsset
+                    ? targetAsset.Height / (float)targetAsset.Width
+                    : 0f;
+                if (request.SizeReferenceAxisX)
+                {
+                    componentScaleX = referencedHalfPixels / rebuiltHalfPixels.X *
+                        request.Transform.ScaleX * request.GeometryScaleX;
+                    if (request.AutoAspectHeight && targetAspect > 0.0001f)
+                    {
+                        componentScaleY = referencedHalfPixels * targetAspect / rebuiltHalfPixels.Y *
+                            request.Transform.ScaleY * request.GeometryScaleY;
+                    }
+                }
+                else
+                {
+                    componentScaleY = referencedHalfPixels / rebuiltHalfPixels.Y *
+                        request.Transform.ScaleY * request.GeometryScaleY;
+                    if (request.AutoAspectWidth && targetAspect > 0.0001f)
+                    {
+                        var targetHalfWidthPixels = referencedHalfPixels / targetAspect;
+                        componentScaleX = targetHalfWidthPixels / rebuiltHalfPixels.X *
+                            request.Transform.ScaleX * request.GeometryScaleX;
+                    }
+                }
+            }
+
             TransformPlayfieldQuadInPlane(
                 vertices,
-                request.Transform.ScaleX * request.GeometryScaleX,
-                request.Transform.ScaleY * request.GeometryScaleY,
+                componentScaleX,
+                componentScaleY,
                 0f, 0f, 0.5f, 0.5f);
             TransformPlayfieldQuadInLocalSpace(
                 vertices,
@@ -1464,10 +2157,16 @@ public sealed partial class Playfield
                 geometrySnapshot.Simultaneous,
                 geometrySnapshot.GeometryTrack);
 
+            var isBodyOrConnectorComponent =
+                string.Equals(geometrySnapshot.Component, "body", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(geometrySnapshot.Component, "connector", StringComparison.OrdinalIgnoreCase);
+            var isEndpointComponent = string.Equals(
+                geometrySnapshot.Component, "endpoint", StringComparison.OrdinalIgnoreCase);
+            var isElevatedNeoClassicEndpoint = _skinRuntime.IsNeoClassic &&
+                isEndpointComponent && request.Layer >= 10;
+
             if (!request.IsIndependentGeometry &&
-                (string.Equals(geometrySnapshot.Component, "body", StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(geometrySnapshot.Component, "connector", StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(geometrySnapshot.Component, "endpoint", StringComparison.OrdinalIgnoreCase)))
+                (isBodyOrConnectorComponent || (isEndpointComponent && !isElevatedNeoClassicEndpoint)))
                 customBodies.Add(command);
             else
                 customHeads.Add(command);
@@ -1869,7 +2568,7 @@ public sealed partial class Playfield
 
     private void DrawEditorNoteGroupMarkers()
     {
-        if (!_chartEditorMode || _editorPanelsViewEnabled || _editorPreviewMode || _gameplayMode ||
+        if (!_chartEditorMode || _editorPanelsViewEnabled || _editorPreviewMode ||
             _editorNoteGroupPlacementPreviewRendering ||
             _chart is null || _pixel is null || _font is null)
             return;
@@ -2026,7 +2725,7 @@ public sealed partial class Playfield
 
     private void DrawEditorEditedGroupHighlights()
     {
-        if (!_chartEditorMode || _editorPreviewMode || _gameplayMode ||
+        if (!_chartEditorMode || _editorPreviewMode ||
             _editorNoteGroupPlacementPreviewRendering || !_editorNoteGroupEditMode ||
             !_editorEditingNoteGroupId.HasValue || !_editorEditingNoteGroupInstanceId.HasValue ||
             _pixel is null || _editorEditedGroupHighlightBounds.Count == 0)
@@ -2602,30 +3301,44 @@ public sealed partial class Playfield
 
         if (tailTexture is not null)
         {
-            void AddPreviewTail(int tick)
+            void AddPreviewTail(int track, int tick, string componentOverride)
             {
                 var travel = (float)_projection.ScrollPixelsAtTicks(tick, currentTick);
                 if (!_projection.WithinRenderDistance(travel))
                     return;
-                var point = _projection.ProjectAtTicks(targetTrack, tick, currentTick, currentState);
+                var point = _projection.ProjectAtTicks(track, tick, currentTick, currentState);
                 AddLanePlaneTailCommand(
                     _editorConnectorPreviewHeadCommands,
                     point,
-                    targetTrack,
+                    track,
                     travel,
                     tailTexture,
                     _projection.TailTextureWidth,
                     Color.White,
-                    layer: 5);
+                    layer: 5,
+                    componentOverride: componentOverride,
+                    geometrySourceTrack: source.Track,
+                    isTerminalLinkTail: true);
             }
 
-            // In horizontal-first mode, a simple target note becomes the duration
-            // end of the LinkTail at the connection tick. The endpoint is therefore
-            // the old tap tick or (for a target hold) its original end tick, not a
-            // second link point at the target's old head.
-            AddPreviewTail(horizontalFirst ? connectionTick : previewEndTick);
-            if (horizontalFirst && hoveredExistingNote is not null && targetTick > connectionTick)
-                AddPreviewTail(previewEndTick);
+            // Horizontal-first connectors retain a tail on the source hold at
+            // the connection point. The destination receives only its terminal
+            // arrow for a short ending, or the hold-end at the end of a long one.
+            if (horizontalFirst)
+            {
+                AddPreviewTail(source.Track, connectionTick, "intermediate_endpoint");
+                AddPreviewTail(
+                    targetTrack,
+                    extensionPointDuration > 6 ? previewEndTick : connectionTick,
+                    extensionPointDuration > 6 ? "terminal_hold_endpoint" : "terminal_arrow_endpoint");
+            }
+            else
+            {
+                AddPreviewTail(
+                    targetTrack,
+                    previewEndTick,
+                    extensionPointDuration > 6 ? "terminal_hold_endpoint" : "terminal_arrow_endpoint");
+            }
         }
 
         // A plain tap becomes a LinkHead after placement. Replacing it in the
@@ -2926,8 +3639,11 @@ public sealed partial class Playfield
         StandingNoteBasis? bankJudgeBasisOverride = null)
     {
         var direction = ev.FlickDirection; // 1=left, 3=up, 5=right
-        // Source artwork points left. Keep left unmodified, mirror right, and
-        // rotate the whole card for the upward flick.
+        // Flick direction is authored as left, up or right in the chart's
+        // lane-local direction system. Do not infer it from the projected screen
+        // axis: bank rotation and the side's physical orientation are handled by
+        // the note geometry itself. The source artwork points left, so only a
+        // logical right flick needs a U flip.
         var rotation = direction == 3 ? -MathF.PI * 0.5f : 0f;
         var flipU = direction == 5;
 
@@ -3086,6 +3802,9 @@ public sealed partial class Playfield
         StandingNoteBasis? basisOverride = null,
         StandingNoteBasis? bankJudgeBasisOverride = null)
     {
+        if (direction is not (1 or 3 or 5))
+            return null;
+
         // The small-flick attachment is intentionally a 2D billboard. Its position
         // must nevertheless be derived from the NOTE itself, not from the lane
         // surface. In particular, noteStandAngle and lane skew can change the
@@ -3119,35 +3838,22 @@ public sealed partial class Playfield
         var bottomLeft = _projection.ScreenPositionFromCameraSpace(noteVertices[5].Position);
         var noteCenter = (topLeft + topRight + bottomRight + bottomLeft) * 0.25f;
 
-        // The card's local topLeft/topRight naming follows the physical Across
-        // basis. On the left bank that basis runs in the opposite screen direction,
-        // so a local "left" edge can actually project onto screen-right. For a
-        // billboard attachment, choose the actual projected screen edge instead of
-        // assuming the local vertex naming is also screen-space naming.
+        // The flick head's arrow tip is on texture U=0. BuildCardVertices applies
+        // ResolveFlipU(side, flipU) when assigning UVs, so the visible tip edge is
+        // not always the same named Across edge on both banks. Select the exact
+        // geometric edge that receives U=0; this keeps the attachment on the
+        // chart-defined flick edge while the bank rotates, without using screen X
+        // or making a separate left/right-bank assumption here.
         var edgeA = (topLeft + bottomLeft) * 0.5f;
         var edgeB = (topRight + bottomRight) * 0.5f;
-        var screenLeftEdge = edgeA.X <= edgeB.X ? edgeA : edgeB;
-        var screenRightEdge = edgeA.X <= edgeB.X ? edgeB : edgeA;
+        var position = GearState.Position(track);
+        var side = position?.Side ?? (point.Position.X < _projection.JudgeX ? "left" : "right");
+        var effectiveNoteFlipU = ResolveFlipU(side, flipU);
+        var edgeCenter = effectiveNoteFlipU ? edgeB : edgeA;
 
-        var endA = (topLeft + topRight) * 0.5f;
-        var endB = (bottomLeft + bottomRight) * 0.5f;
-        var screenTopEdge = endA.Y <= endB.Y ? endA : endB;
-
-        Vector2 edgeCenter;
-        switch (direction)
-        {
-            case 1: // left
-                edgeCenter = screenLeftEdge;
-                break;
-            case 5: // right
-                edgeCenter = screenRightEdge;
-                break;
-            case 3: // up
-                edgeCenter = screenTopEdge;
-                break;
-            default:
-                return null;
-        }
+        var projectedNoteWidth = 0.5f * (
+            Vector2.Distance(topLeft, topRight) +
+            Vector2.Distance(bottomLeft, bottomRight));
 
         var outward = edgeCenter - noteCenter;
         if (outward.LengthSquared() < 0.0001f)
@@ -3168,9 +3874,6 @@ public sealed partial class Playfield
         // Size the billboard from the note's actual projected width at this depth.
         // This preserves the existing playfield configuration relationship without making the
         // attach inherit the lane-plane foreshortening itself.
-        var projectedNoteWidth = 0.5f * (
-            Vector2.Distance(topLeft, topRight) +
-            Vector2.Distance(bottomLeft, bottomRight));
         var noteScale = projectedNoteWidth / Math.Max(0.0001f, noteWidth);
         var halfW = Math.Max(0.5f, attachWidth * 0.5f * noteScale);
         var aspect = texture.Height / (float)Math.Max(1, texture.Width);
@@ -3196,7 +3899,28 @@ public sealed partial class Playfield
             MathF.Abs(Vector2.Dot(ux, outward)) * halfW +
             MathF.Abs(Vector2.Dot(uy, outward)) * halfH;
         var gap = Math.Max(0f, gapPixels * noteScale);
-        var center = edgeCenter + outward * (attachmentExtentAlongOutward + gap);
+        Vector2 center;
+        if (_skinRuntime.IsNeoClassic)
+        {
+            // Neo Classic uses the same direction-aware attachment source as
+            // Default, but floats it above the note instead of outside the flick
+            // edge. Derive the upward vector from the actual projected note quad
+            // so lane rotation/skew and perspective remain consistent.
+            var noteTopCenter = (topLeft + topRight) * 0.5f;
+            var above = noteTopCenter - noteCenter;
+            if (above.LengthSquared() < 0.0001f)
+                above = new Vector2(0f, -1f);
+            else
+                above.Normalize();
+            var attachmentExtentAbove =
+                MathF.Abs(Vector2.Dot(ux, above)) * halfW +
+                MathF.Abs(Vector2.Dot(uy, above)) * halfH;
+            center = noteTopCenter + above * (attachmentExtentAbove + gap);
+        }
+        else
+        {
+            center = edgeCenter + outward * (attachmentExtentAlongOutward + gap);
+        }
 
         var a = ux * halfW;
         var b = uy * halfH;
@@ -3363,7 +4087,8 @@ public sealed partial class Playfield
             : _textures.Get(missVisual
                 ? NoteTextureAsset.BodyMiss
                 : (simultaneous ? NoteTextureAsset.BodyMulti : NoteTextureAsset.Body));
-        if (body is not null && position is not null)
+        if (body is not null && position is not null &&
+            !IsEditorConnectorPreviewReplacingAbsorbedTargetBody(ev))
         {
             // Before the hold head is actually hit, let the authored body continue
             // through the judgement plane. Once the head is successfully hit, the
@@ -3393,7 +4118,8 @@ public sealed partial class Playfield
         // only after that point. Missed/dropped holds use the miss texture
         // instead of disappearing.
         var headHasReachedJudge = _playSeconds >= startSeconds;
-        if (missVisual || !runtime.Started || !headHasReachedJudge)
+        if ((missVisual || !runtime.Started || !headHasReachedJudge) &&
+            !IsEditorConnectorPreviewReplacingTargetHead(ev))
         {
             if (ev.NoteType == NoteType.Vibrato)
             {
@@ -3414,7 +4140,7 @@ public sealed partial class Playfield
             }
         }
 
-        if (ev.NoteType == NoteType.Vibrato)
+        if (!IsEditorConnectorPreviewReplacingAbsorbedTargetBody(ev) && ev.NoteType == NoteType.Vibrato)
         {
             // Match missed holds: a dropped/missed vibrato keeps its miss body,
             // but must not show the normal dim end-cap or light end-indicator.
@@ -3431,7 +4157,7 @@ public sealed partial class Playfield
                 }
             }
         }
-        else
+        else if (!IsEditorConnectorPreviewReplacingAbsorbedTargetBody(ev))
         {
             var endTailTexture = missVisual ? _textures.Get(NoteTextureAsset.TailMiss) : _textures.Get(simultaneous ? NoteTextureAsset.TailMulti : NoteTextureAsset.Tail);
             if (endTailTexture is not null && !OutsideNoteView(endPoint, endPoint))

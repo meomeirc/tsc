@@ -3896,22 +3896,36 @@ public sealed partial class Playfield
                         var font = command.Font?.Font ?? _font;
                         var text = userText ? command.Text ?? string.Empty : FontSafeText(font, command.Text ?? string.Empty);
                         var baseMeasured = userText
-                            ? BbCodeTextRenderer.Measure(font, text)
-                            : UnicodeTextRenderer.MeasureString(font, text);
+                            ? BbCodeTextRenderer.Measure(font, text, 1f,
+                                command.TextSpacing, command.TextLineHeight)
+                            : UnicodeTextRenderer.MeasureSpacedString(font, text,
+                                command.TextSpacing, command.TextLineHeight);
                         if (baseMeasured.X <= 0f || baseMeasured.Y <= 0f)
                             break;
 
                         var scale = command.Scale;
                         if (command.TextSize > 0f)
                         {
-                            var uniform = command.TextSize / baseMeasured.Y;
-                            scale *= uniform;
+                            // Keep gameplay/editor text sizing consistent with
+                            // SkinRuntime.RenderDrawCommands(). TextSize describes
+                            // the nominal font size, not the measured line box.
+                            // Using baseMeasured.Y here made these screens shrink
+                            // text by the font's ascent/descent/line-gap metrics.
+                            var sizeBasis = command.TextSizeBasis > 0f
+                                ? command.TextSizeBasis
+                                : Math.Max(1f, UnicodeTextRenderer.GetLogicalFontSize(font));
+                            scale *= command.TextSize / sizeBasis;
                         }
                         var measured = userText && command.TextWrap && command.TextMaxWidth > 0f
                             ? BbCodeTextRenderer.MeasureWrapped(font, text,
-                                command.TextMaxWidth / Math.Max(0.01f, Math.Abs(scale.X)))
+                                command.TextMaxWidth / Math.Max(0.01f, Math.Abs(scale.X)),
+                                1f, command.TextSpacing, command.TextLineHeight)
                             : baseMeasured;
 
+                        // TextAnchorBounds control the layout/crop box. The flow
+                        // layout has already positioned the anchor point using that
+                        // box, so rendering must anchor the measured glyph block or
+                        // the two offsets cancel and every anchor looks identical.
                         var origin = new Vector2(
                             measured.X * command.Anchor.X,
                             measured.Y * command.Anchor.Y);
@@ -3927,11 +3941,12 @@ public sealed partial class Playfield
                             {
                                 BbCodeTextRenderer.DrawTransformed(_spriteBatch, _pixel, drawFont, text,
                                     position, tint, command.Rotation, drawScale, command.Anchor,
-                                    command.TextMaxWidth, command.TextWrap);
+                                    command.TextMaxWidth, command.TextWrap,
+                                    command.TextSpacing, command.TextLineHeight);
                             }
                             else
                             {
-                                UnicodeTextRenderer.DrawString(_spriteBatch,
+                                UnicodeTextRenderer.DrawTextWithSpacing(_spriteBatch,
                                     drawFont,
                                     text,
                                     position,
@@ -3940,7 +3955,9 @@ public sealed partial class Playfield
                                     drawOrigin,
                                     drawScale,
                                     SpriteEffects.None,
-                                    0f);
+                                    0f,
+                                    command.TextSpacing,
+                                    command.TextLineHeight);
                             }
                         }
 
@@ -3963,8 +3980,10 @@ public sealed partial class Playfield
                             else if (shadow.RasterFont is not null)
                             {
                                 var shadowMeasured = userText
-                                    ? BbCodeTextRenderer.Measure(shadowFont, text)
-                                    : UnicodeTextRenderer.MeasureString(shadowFont, text);
+                                    ? BbCodeTextRenderer.Measure(shadowFont, text, 1f,
+                                        command.TextSpacing, command.TextLineHeight)
+                                    : UnicodeTextRenderer.MeasureSpacedString(shadowFont, text,
+                                        command.TextSpacing, command.TextLineHeight);
                                 if (shadowMeasured.X > 0f && shadowMeasured.Y > 0f)
                                 {
                                     shadowScale = new Vector2(
@@ -4093,25 +4112,45 @@ public sealed partial class Playfield
         }
     }
 
+    private static int TimingFeedbackJudgementRank(string? judgement)
+        => judgement?.Trim().ToUpperInvariant() switch
+        {
+            "PERFECT+" or "PERFECT PLUS" => 0,
+            "PERFECT" => 1,
+            "GOOD" => 2,
+            "MISS" => 3,
+            _ => -1
+        };
+
+    private bool MeetsTimingFeedbackJudgementThreshold(string threshold)
+    {
+        var actualRank = TimingFeedbackJudgementRank(_lastJudgement);
+        var thresholdRank = TimingFeedbackJudgementRank(GameConfig.NormalizeJudgementThreshold(threshold) switch
+        {
+            "perfect_plus" => "PERFECT+",
+            "perfect" => "PERFECT",
+            "good" => "GOOD",
+            _ => "MISS"
+        });
+        return actualRank >= 0 && actualRank >= thresholdRank;
+    }
+
     private void DrawTimingFeedbackUi()
     {
         if (!_hasTimingOffset)
             return;
 
-        var absOffsetMs = Math.Abs(_lastTimingOffsetMs);
         var color = TimingDirectionColor(_lastTimingOffsetMs);
         var direction = TimingDirectionText(_lastTimingOffsetMs);
 
-        // Keep these thresholds in gameConfig so they can be changed globally
-        // without touching the skin layout/configuration.
         if (!string.IsNullOrEmpty(direction) &&
-            absOffsetMs > Math.Max(0f, _skin.GameConfig.EarlyLateMinimumOffsetMs))
+            MeetsTimingFeedbackJudgementThreshold(_skin.GameConfig.EarlyLateJudgementThreshold))
         {
             DrawTextUiElement(direction, _skin.UIConfig.EarlyLate, color,
                 _earlyLateUiTimer, _earlyLatePulseTimer);
         }
 
-        if (absOffsetMs > Math.Max(0f, _skin.GameConfig.TimingOffsetMinimumOffsetMs))
+        if (MeetsTimingFeedbackJudgementThreshold(_skin.GameConfig.TimingOffsetJudgementThreshold))
         {
             DrawTextUiElement(FormatTimingOffset(_lastTimingOffsetMs), _skin.UIConfig.TimingOffset, color,
                 _timingOffsetUiTimer, _timingOffsetPulseTimer);
