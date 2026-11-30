@@ -1,5 +1,10 @@
 hi hello for bugs and feedbacks ping me (@phigos)
 
+# 0.0.68
+
+- added dedicated skin error log
+- fixed song metadata loading for gameplay
+
 # 0.0.67
 
 - updated the updater
