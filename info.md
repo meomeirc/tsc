@@ -1,5 +1,9 @@
 hi hello for bugs and feedbacks ping me (@phigos)
 
+# 0.0.66
+
+- i forgot to push the skin lmao
+
 # 0.0.65
 
 - added Neo-Classic skin
