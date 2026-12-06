@@ -5291,7 +5291,8 @@ public sealed partial class Playfield
             MarkActiveEditorDifficultySourceFile(activeDifficultyCode, fullTarget);
         }
         StoreActiveEditorDifficulty();
-        MarkEditorSaved();
+        if (adoptOutputAsSource)
+            MarkEditorSaved();
         if (previewRangeSyncFailures.Count > 0)
             _statusMessage = "Chart saved, but preview timing could not be synchronized to: " +
                 string.Join(", ", previewRangeSyncFailures);
@@ -5698,7 +5699,8 @@ public sealed partial class Playfield
             MarkActiveEditorDifficultySourceFile(activeDifficultyCode, fullTarget);
         }
         StoreActiveEditorDifficulty();
-        MarkEditorSaved();
+        if (adoptOutputAsSource)
+            MarkEditorSaved();
         if (previewRangeSyncFailures.Count > 0)
             _statusMessage = "Chart saved, but preview timing could not be synchronized to: " +
                 string.Join(", ", previewRangeSyncFailures);
@@ -5717,7 +5719,8 @@ public sealed partial class Playfield
         if (_editorDifficultySessionActive)
         {
             SaveEditorDifficultySessionAsFpk(fullTarget, adoptOutputAsSource);
-            MarkEditorSaved();
+            if (adoptOutputAsSource)
+                MarkEditorSaved();
             return;
         }
 
@@ -5860,7 +5863,8 @@ public sealed partial class Playfield
                 RestoreEditorChartMediaState(_chart, originalMediaState);
         }
         StoreActiveEditorDifficulty();
-        MarkEditorSaved();
+        if (adoptOutputAsSource)
+            MarkEditorSaved();
     }
 
     private void SaveEditorDifficultySessionAsFpk(string fullTarget, bool adoptOutputAsSource = false)
@@ -6395,7 +6399,7 @@ public sealed partial class Playfield
             try { if (File.Exists(fullTarget + ".tmp")) File.Delete(fullTarget + ".tmp"); } catch { }
             throw;
         }
-        if (markSaved)
+        if (markSaved && adoptOutputAsSource)
             MarkEditorSaved();
     }
 

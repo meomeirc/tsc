@@ -2094,6 +2094,7 @@ public sealed partial class Playfield
         AresChart Chart,
         long Revision,
         string Category,
+        double? LevelEstimate,
         string DifficultyCode,
         bool DifficultyHasChart,
         bool JudgementEnabled,
@@ -2330,10 +2331,20 @@ public sealed partial class Playfield
         var effectiveStatsData = string.Equals(category, "STATS", StringComparison.OrdinalIgnoreCase)
             ? statsData ?? GetEditorMetaStatsData()
             : statsData;
+        // The predicted level is useful even when the chart already has an
+        // authored level: show it in the row label while keeping the editable
+        // field value bound to chart.Level. Request it when the SONG metadata
+        // page is built, rather than waiting for song.json save/export to prime
+        // the per-chart cache. GetEditorEstimatedLevel caches the result, so
+        // repeated INFO layout, drawing, and input queries do not re-analyze.
+        var editorLevelEstimate = string.Equals(category, "SONG", StringComparison.OrdinalIgnoreCase)
+            ? GetEditorEstimatedLevel(chart)
+            : null;
         var cacheKey = new EditorMetaRowsCacheKey(
             chart,
             _editorRecoveryRevision,
             category,
+            editorLevelEstimate,
             difficultyCode,
             difficultyHasChart,
             _editorCustomJudgementWindowsEnabled,
@@ -2364,13 +2375,12 @@ public sealed partial class Playfield
         };
         var seriesValue = _editorBundleTemplate == ChartBundleTemplate.Tsts ? "Unsupported by TSTS" : Show(chart.Series);
         var judgementPrefix = _editorCustomJudgementWindowsEnabled;
-        var hasCachedLevelEstimate = _editorLevelEstimateCache.TryGetValue(chart, out var cachedLevelEstimate) &&
-            cachedLevelEstimate.HasValue;
-        var levelLabel = chart.Level.HasValue || !hasCachedLevelEstimate
-            ? "LEVEL"
-            : $"LEVEL (ESTIMATED ~{cachedLevelEstimate!.Value.ToString("F1", CultureInfo.InvariantCulture)})";
+        var hasCachedLevelEstimate = editorLevelEstimate.HasValue;
+        var levelLabel = hasCachedLevelEstimate
+            ? $"LEVEL (ESTIMATED ~{editorLevelEstimate!.Value.ToString("F1", CultureInfo.InvariantCulture)})"
+            : "LEVEL";
         var levelValue = chart.Level?.ToString(CultureInfo.InvariantCulture) ??
-            (hasCachedLevelEstimate ? cachedLevelEstimate!.Value.ToString("F1", CultureInfo.InvariantCulture) : "Not set");
+            (hasCachedLevelEstimate ? editorLevelEstimate!.Value.ToString("F1", CultureInfo.InvariantCulture) : "Not set");
 
         var rows = _editorMetaCategory switch
         {
@@ -2914,6 +2924,7 @@ public sealed partial class Playfield
         "SC PASSCODE" => "sc_passcode",
         "SERIES" when _editorBundleTemplate != ChartBundleTemplate.Tsts => "series",
         "LEVEL" => "level",
+        _ when label.StartsWith("LEVEL (PREDICTED ", StringComparison.OrdinalIgnoreCase) => "level",
         _ when label.StartsWith("LEVEL (ESTIMATED ", StringComparison.OrdinalIgnoreCase) => "level",
         "BPM" => "metadata_bpm",
         "PERFECT+ MS" when _editorCustomJudgementWindowsEnabled => "judgment_perfect_plus_ms",
