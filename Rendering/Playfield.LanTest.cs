@@ -557,6 +557,51 @@ public sealed partial class Playfield
         return Math.Max(0.0, seconds).ToString("0.000", System.Globalization.CultureInfo.InvariantCulture) + "s";
     }
 
+    private static byte[] CreateEditorLanTestAttenuatedPreviewBytes(byte[] sourcePreviewBytes)
+    {
+        if (sourcePreviewBytes.Length == 0)
+            throw new InvalidDataException("The Local Test preview is empty.");
+
+        // A 5x amplitude reduction is approximately -13.98 dB. Work from a
+        // temporary copy so the original preview.opus in the chart/source is
+        // never rewritten or replaced.
+        const string gain = "1/5";
+        var ffmpeg = FindTstsFfmpegExecutable();
+        if (ffmpeg is null)
+            throw ExternalDependencyPrompts.CreateFfmpegNotFoundException("reduce the Local Test preview volume");
+
+        var temporaryDirectory = Path.Combine(Path.GetTempPath(), "TSC-local-test-preview-volume-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temporaryDirectory);
+        var inputPath = Path.Combine(temporaryDirectory, "source-preview.opus");
+        var outputPath = Path.Combine(temporaryDirectory, "lan-test-preview.opus");
+        try
+        {
+            File.WriteAllBytes(inputPath, sourcePreviewBytes);
+            RunEditorPreviewFfmpeg(ffmpeg, new[]
+            {
+                "-hide_banner", "-loglevel", "error", "-y", "-i", inputPath,
+                "-map", "0:a:0", "-vn",
+                "-af", $"volume={gain}:precision=double",
+                "-ac", "2", "-ar", "48000",
+                "-c:a", "libopus", "-b:a", "160k", "-application", "audio", "-vbr", "on", "-f", "opus",
+                outputPath
+            });
+
+            if (!File.Exists(outputPath))
+                throw new InvalidDataException("FFmpeg did not create the attenuated Local Test preview.");
+
+            var outputInfo = new FileInfo(outputPath);
+            if (outputInfo.Length is <= 0 or > LanEditorTestMetadataPacket.MaxPreviewBytes)
+                throw new InvalidDataException("The attenuated Local Test preview is empty or exceeds the 8 MiB metadata limit.");
+
+            return File.ReadAllBytes(outputPath);
+        }
+        finally
+        {
+            try { Directory.Delete(temporaryDirectory, recursive: true); } catch { }
+        }
+    }
+
     private byte[]? CaptureEditorLanTestMetadataPacket()
     {
         if (_chart is null)
@@ -633,8 +678,45 @@ public sealed partial class Playfield
             // music Local Test remain available.
         }
 
+        // Live metadata v2 carries the exact preview audio and SC passcode used by
+        // the external TST LAN test helper. The preview remains plain Ogg Opus; it
+        // is never passed through the full-song game-resource wrapper.
+        byte[]? previewBytes = null;
+        try
+        {
+            var sourcePreviewBytes = GetExistingEditorPreviewBytes();
+            if (sourcePreviewBytes is { Length: > 0 })
+            {
+                // Attenuate only the copy embedded in Local Test metadata. The
+                // editor's source preview and all in-memory preview assets remain
+                // byte-for-byte untouched.
+                previewBytes = CreateEditorLanTestAttenuatedPreviewBytes(sourcePreviewBytes);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
+                                   ArgumentException or NotSupportedException or InvalidOperationException or
+                                   System.ComponentModel.Win32Exception)
+        {
+            // Preview metadata is optional for Local Test. Fall back to the legacy
+            // v1 packet so charts/music still work and older clients retain metadata.
+        }
+
         foreach (var cover in coverCandidates)
         {
+            if (previewBytes is { Length: > 0 })
+            {
+                try
+                {
+                    return LanEditorTestMetadataPacket.EncodeV2(
+                        9999992, title, artist, bpm, cover, _chart.ScPasscode, previewBytes);
+                }
+                catch (InvalidDataException)
+                {
+                    // A missing/oversized/non-Opus preview or invalid SC passcode
+                    // disables only v2 metadata. Keep legacy title/artist/BPM/cover.
+                }
+            }
+
             try
             {
                 return LanEditorTestMetadataPacket.Encode(9999992, title, artist, bpm, cover);
@@ -655,7 +737,22 @@ public sealed partial class Playfield
             {
                 var info = new FileInfo(artworkPath);
                 if (info.Length is > 0 and <= LanEditorTestMetadataPacket.MaxImageBytes)
-                    return LanEditorTestMetadataPacket.Encode(9999992, title, artist, bpm, File.ReadAllBytes(artworkPath));
+                {
+                    var artwork = File.ReadAllBytes(artworkPath);
+                    if (previewBytes is { Length: > 0 })
+                    {
+                        try
+                        {
+                            return LanEditorTestMetadataPacket.EncodeV2(
+                                9999992, title, artist, bpm, artwork, _chart.ScPasscode, previewBytes);
+                        }
+                        catch (InvalidDataException)
+                        {
+                            // Preserve the legacy metadata path if v2-only fields are unsuitable.
+                        }
+                    }
+                    return LanEditorTestMetadataPacket.Encode(9999992, title, artist, bpm, artwork);
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or InvalidOperationException or InvalidDataException)

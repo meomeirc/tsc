@@ -175,29 +175,20 @@ internal static class LanGameResourceOpus
 internal static class LanEditorTestMetadataPacket
 {
     public const int MaxImageBytes = 2 * 1024 * 1024;
+    public const int MaxPreviewBytes = 8 * 1024 * 1024;
     private const int MaxTextBytes = 1024;
-    private const int HeaderBytes = 32;
-    private const int MaxPacketBytes = HeaderBytes + MaxTextBytes * 2 + MaxImageBytes;
+    private const int HeaderV1Bytes = 32;
+    private const int HeaderV2Bytes = 40;
+    private const int MaxPacketBytes = HeaderV2Bytes + MaxTextBytes * 2 + MaxImageBytes + MaxPreviewBytes;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     public static byte[] Encode(int songId, string title, string artist, double bpm, ReadOnlySpan<byte> image)
     {
-        if (songId is not (9999991 or 9999992 or 9999993))
-            throw new InvalidDataException("Unknown Local Test song ID.");
-        var titleBytes = EncodeText(title, "title");
-        var artistBytes = EncodeText(artist, "artist");
-        if (!double.IsFinite(bpm) || bpm <= 0 || bpm > 1_000_000)
-            throw new InvalidDataException("Metadata BPM must be a positive finite number.");
-        ValidateImage(image);
-
-        var packet = new byte[checked(HeaderBytes + titleBytes.Length + artistBytes.Length + image.Length)];
+        ValidateCommon(songId, title, artist, bpm, image, out var titleBytes, out var artistBytes);
+        var packet = new byte[checked(HeaderV1Bytes + titleBytes.Length + artistBytes.Length + image.Length)];
         "TSTMETA1"u8.CopyTo(packet);
-        BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(8, 4), (uint)songId);
-        BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(12, 8), BitConverter.DoubleToInt64Bits(bpm));
-        BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(20, 4), (uint)titleBytes.Length);
-        BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(24, 4), (uint)artistBytes.Length);
-        BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(28, 4), (uint)image.Length);
-        var offset = HeaderBytes;
+        WriteCommonHeader(packet, songId, bpm, titleBytes.Length, artistBytes.Length, image.Length);
+        var offset = HeaderV1Bytes;
         titleBytes.CopyTo(packet, offset);
         offset += titleBytes.Length;
         artistBytes.CopyTo(packet, offset);
@@ -206,40 +197,143 @@ internal static class LanEditorTestMetadataPacket
         return packet;
     }
 
+    /// <summary>Encodes the complete live metadata v2 packet used by the TST LAN test helper.</summary>
+    public static byte[] EncodeV2(
+        int songId,
+        string title,
+        string artist,
+        double bpm,
+        ReadOnlySpan<byte> image,
+        string? scPasscode,
+        ReadOnlySpan<byte> preview)
+    {
+        ValidateCommon(songId, title, artist, bpm, image, out var titleBytes, out var artistBytes);
+        var passcodeBytes = EncodeScPasscode(scPasscode);
+        ValidatePreview(preview);
+
+        var packet = new byte[checked(HeaderV2Bytes + titleBytes.Length + artistBytes.Length + image.Length + passcodeBytes.Length + preview.Length)];
+        "TSTMETA2"u8.CopyTo(packet);
+        WriteCommonHeader(packet, songId, bpm, titleBytes.Length, artistBytes.Length, image.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(32, 4), (uint)preview.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(36, 4), (uint)passcodeBytes.Length);
+
+        var offset = HeaderV2Bytes;
+        titleBytes.CopyTo(packet, offset);
+        offset += titleBytes.Length;
+        artistBytes.CopyTo(packet, offset);
+        offset += artistBytes.Length;
+        image.CopyTo(packet.AsSpan(offset));
+        offset += image.Length;
+        passcodeBytes.CopyTo(packet, offset);
+        offset += passcodeBytes.Length;
+        preview.CopyTo(packet.AsSpan(offset));
+        return packet;
+    }
+
     public static void Validate(ReadOnlySpan<byte> packet)
     {
-        if (packet.Length < HeaderBytes || packet.Length > MaxPacketBytes ||
-            !packet[..8].SequenceEqual("TSTMETA1"u8))
+        if (packet.Length < HeaderV1Bytes || packet.Length > MaxPacketBytes)
+            throw new InvalidDataException("Invalid live metadata packet size.");
+
+        var version2 = packet[..8].SequenceEqual("TSTMETA2"u8);
+        if (!version2 && !packet[..8].SequenceEqual("TSTMETA1"u8))
             throw new InvalidDataException("Invalid live metadata packet header.");
+
+        var headerBytes = version2 ? HeaderV2Bytes : HeaderV1Bytes;
+        if (packet.Length < headerBytes)
+            throw new InvalidDataException("Truncated live metadata packet header.");
 
         var songId = BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(8, 4));
         var bpm = BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(packet.Slice(12, 8)));
         var titleLength = BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(20, 4));
         var artistLength = BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(24, 4));
         var imageLength = BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(28, 4));
+        var previewLength = version2 ? BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(32, 4)) : 0u;
+        var passcodeLength = version2 ? BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(36, 4)) : 0u;
+        var expectedLength = (ulong)headerBytes + titleLength + artistLength + imageLength + passcodeLength + previewLength;
+
         if (songId is not (9999991u or 9999992u or 9999993u) ||
             !double.IsFinite(bpm) || bpm <= 0 || bpm > 1_000_000 ||
             titleLength is 0 or > MaxTextBytes || artistLength is 0 or > MaxTextBytes ||
             imageLength is 0 or > MaxImageBytes ||
-            (ulong)HeaderBytes + titleLength + artistLength + imageLength != (ulong)packet.Length)
+            version2 && (previewLength is 0 or > MaxPreviewBytes || passcodeLength is not (0 or 8)) ||
+            expectedLength != (ulong)packet.Length)
             throw new InvalidDataException("Invalid live metadata packet fields.");
 
-        var titleStart = HeaderBytes;
+        var titleStart = headerBytes;
         var artistStart = checked(titleStart + (int)titleLength);
         var imageStart = checked(artistStart + (int)artistLength);
         ValidateText(packet.Slice(titleStart, (int)titleLength), "title");
         ValidateText(packet.Slice(artistStart, (int)artistLength), "artist");
         ValidateImage(packet.Slice(imageStart, (int)imageLength));
+
+        if (version2)
+        {
+            var passcodeStart = checked(imageStart + (int)imageLength);
+            var previewStart = checked(passcodeStart + (int)passcodeLength);
+            ValidateScPasscode(packet.Slice(passcodeStart, (int)passcodeLength));
+            ValidatePreview(packet.Slice(previewStart, (int)previewLength));
+        }
     }
 
-    public static byte[] BindSongId(ReadOnlySpan<byte> packet, int songId)
+    /// <summary>
+    /// Binds the requested Local Test slot and returns the requested wire version.
+    /// A v2 packet can be downgraded to v1 for older clients; v1 cannot be upgraded
+    /// because it contains neither preview audio nor an SC passcode.
+    /// </summary>
+    public static byte[] BindSongId(ReadOnlySpan<byte> packet, int songId, int requestedVersion)
     {
         if (songId is not (9999991 or 9999992 or 9999993))
             throw new InvalidDataException("Unknown Local Test song ID.");
+        if (requestedVersion is not (1 or 2))
+            throw new InvalidDataException("Unsupported live metadata protocol version.");
         Validate(packet);
-        var result = packet.ToArray();
-        BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(8, 4), (uint)songId);
-        return result;
+
+        var sourceV2 = packet[..8].SequenceEqual("TSTMETA2"u8);
+        if (requestedVersion == 2 && !sourceV2)
+            throw new InvalidDataException("Complete metadata v2 is unavailable; preview audio is required.");
+
+        if (requestedVersion == 2 || !sourceV2)
+        {
+            var result = packet.ToArray();
+            BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(8, 4), (uint)songId);
+            return result;
+        }
+
+        // Convert TSTMETA2 to the legacy TSTMETA1 shape without changing the
+        // source snapshot. Legacy clients simply do not receive preview/SC data.
+        var bpm = BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(packet.Slice(12, 8)));
+        var titleLength = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(20, 4)));
+        var artistLength = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(24, 4)));
+        var imageLength = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(28, 4)));
+        var titleStart = HeaderV2Bytes;
+        var artistStart = titleStart + titleLength;
+        var imageStart = artistStart + artistLength;
+        var title = StrictUtf8.GetString(packet.Slice(titleStart, titleLength));
+        var artist = StrictUtf8.GetString(packet.Slice(artistStart, artistLength));
+        return Encode(songId, title, artist, bpm, packet.Slice(imageStart, imageLength));
+    }
+
+    private static void ValidateCommon(
+        int songId, string title, string artist, double bpm, ReadOnlySpan<byte> image,
+        out byte[] titleBytes, out byte[] artistBytes)
+    {
+        if (songId is not (9999991 or 9999992 or 9999993))
+            throw new InvalidDataException("Unknown Local Test song ID.");
+        titleBytes = EncodeText(title, "title");
+        artistBytes = EncodeText(artist, "artist");
+        if (!double.IsFinite(bpm) || bpm <= 0 || bpm > 1_000_000)
+            throw new InvalidDataException("Metadata BPM must be a positive finite number.");
+        ValidateImage(image);
+    }
+
+    private static void WriteCommonHeader(Span<byte> packet, int songId, double bpm, int titleLength, int artistLength, int imageLength)
+    {
+        BinaryPrimitives.WriteUInt32LittleEndian(packet.Slice(8, 4), (uint)songId);
+        BinaryPrimitives.WriteInt64LittleEndian(packet.Slice(12, 8), BitConverter.DoubleToInt64Bits(bpm));
+        BinaryPrimitives.WriteUInt32LittleEndian(packet.Slice(20, 4), (uint)titleLength);
+        BinaryPrimitives.WriteUInt32LittleEndian(packet.Slice(24, 4), (uint)artistLength);
+        BinaryPrimitives.WriteUInt32LittleEndian(packet.Slice(28, 4), (uint)imageLength);
     }
 
     private static byte[] EncodeText(string? value, string name)
@@ -257,6 +351,33 @@ internal static class LanEditorTestMetadataPacket
         {
             throw new InvalidDataException($"Metadata {name} is not valid UTF-8 text.", ex);
         }
+    }
+
+    private static byte[] EncodeScPasscode(string? value)
+    {
+        value ??= string.Empty;
+        if (value.Length == 0)
+            return [];
+        if (value.Length != 8 || value.Any(character => character is < '1' or > '4'))
+            throw new InvalidDataException("SC passcode must be empty or exactly 8 digits using only 1, 2, 3 and 4.");
+        return Encoding.ASCII.GetBytes(value);
+    }
+
+    private static void ValidateScPasscode(ReadOnlySpan<byte> passcode)
+    {
+        if (passcode.Length is not (0 or 8))
+            throw new InvalidDataException("SC passcode must be empty or exactly 8 digits.");
+        foreach (var digit in passcode)
+            if (digit < (byte)'1' || digit > (byte)'4')
+                throw new InvalidDataException("SC passcode must contain only digits 1, 2, 3 and 4.");
+    }
+
+    private static void ValidatePreview(ReadOnlySpan<byte> preview)
+    {
+        if (preview.Length is < 1 or > MaxPreviewBytes ||
+            !preview[..Math.Min(preview.Length, 4)].SequenceEqual("OggS"u8) ||
+            preview[..Math.Min(preview.Length, 512)].IndexOf("OpusHead"u8) < 0)
+            throw new InvalidDataException("Preview must be plain Ogg Opus, up to 8 MiB.");
     }
 
     private static void ValidateText(ReadOnlySpan<byte> bytes, string name)
@@ -382,7 +503,7 @@ internal sealed class LanEditorTestService : IDisposable
     private const int MaxMusicBytes = 100 * 1024 * 1024;
     private const int MaxChartBytes = 8 * 1024 * 1024;
     private const int MaxJudgmentsBytes = 1024 * 1024;
-    private const int MaxMetadataPacketBytes = 32 + 2 * 1024 + LanEditorTestMetadataPacket.MaxImageBytes;
+    private const int MaxMetadataPacketBytes = 40 + 2 * 1024 + LanEditorTestMetadataPacket.MaxImageBytes + LanEditorTestMetadataPacket.MaxPreviewBytes;
     private const int MaxActiveClients = 32;
     private const int MaxActivePlays = 8;
     private const long PlayLifetimeMs = 120_000;
@@ -402,7 +523,7 @@ internal sealed class LanEditorTestService : IDisposable
     private static readonly Regex PlayIdPattern = new(@"\A[0-9a-f]{16}\z", RegexOptions.Compiled);
     private static readonly Regex NoncePattern = new(@"\A[0-9a-f]{32}\z", RegexOptions.Compiled);
     private static readonly Regex AvailabilityPathPattern = new(@"\A/tst-editor/v1/songs/(999999[123])/(easy|normal|hard|expert|sc)/availability\z", RegexOptions.Compiled);
-    private static readonly Regex MetadataPathPattern = new(@"\A/tst-editor/v1/songs/(999999[123])/metadata\z", RegexOptions.Compiled);
+    private static readonly Regex MetadataPathPattern = new(@"\A/tst-editor/v([12])/songs/(999999[123])/metadata\z", RegexOptions.Compiled);
     private static readonly Regex ResourcePathPattern = new(@"\A/tst-editor/v1/songs/(999999[123])/(easy|normal|hard|expert|sc)/(chart\.ares|music\.opus)\z", RegexOptions.Compiled);
 
     private readonly object _sync = new();
@@ -923,8 +1044,9 @@ internal sealed class LanEditorTestService : IDisposable
                     throw new LanRequestException(404, "Unknown LAN resource");
                 if (rawQuery.Length != 0)
                     throw new LanRequestException(400, "Metadata takes no query parameters");
-                var songId = int.Parse(metadataMatch.Groups[1].Value, CultureInfo.InvariantCulture);
-                var metadataPacket = GetMetadataPacket(songId);
+                var metadataVersion = int.Parse(metadataMatch.Groups[1].Value, CultureInfo.InvariantCulture);
+                var songId = int.Parse(metadataMatch.Groups[2].Value, CultureInfo.InvariantCulture);
+                var metadataPacket = GetMetadataPacket(songId, metadataVersion);
                 Reply(stream, 200, "OK", metadataPacket, "application/octet-stream");
                 return;
             }
@@ -1089,7 +1211,7 @@ internal sealed class LanEditorTestService : IDisposable
         _ => "Error"
     };
 
-    private byte[] GetMetadataPacket(int songId)
+    private byte[] GetMetadataPacket(int songId, int metadataVersion)
     {
         if (songId is not (9999991 or 9999992 or 9999993))
             throw new LanRequestException(404, "Unknown Local Test song ID");
@@ -1099,7 +1221,7 @@ internal sealed class LanEditorTestService : IDisposable
                 throw new LanRequestException(404, "Complete live metadata is unavailable");
             try
             {
-                return LanEditorTestMetadataPacket.BindSongId(packet, songId);
+                return LanEditorTestMetadataPacket.BindSongId(packet, songId, metadataVersion);
             }
             catch (InvalidDataException ex)
             {
