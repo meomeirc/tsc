@@ -1,5 +1,11 @@
 hi hello for bugs and feedbacks ping me (@phigos)
 
+# 0.0.69
+
+- added song preview and sc passcode to lan test metadata
+- fixed editor level estimator. you can now view the estimated level in the level label again
+- fixed editor export flow from automatically marking the editor state as saved
+
 # 0.0.68
 
 - added dedicated skin error log
