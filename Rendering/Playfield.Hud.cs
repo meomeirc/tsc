@@ -2400,7 +2400,7 @@ public sealed partial class Playfield
                 ("START GEAR", $"{initialMode} (attr {chart.InitialGearAttr})"),
                 ("PLAYABLE TICK LENGTH", chart.PlayTick.ToString(CultureInfo.InvariantCulture)),
                 ("CHART DURATION", $"{chart.PlayTime:0.###} s"),
-                ("AUDIO ORIGIN TICK", chart.AudioOriginTick.ToString(CultureInfo.InvariantCulture)),
+                ("AUDIO OFFSET TICK", chart.AudioOriginTick.ToString(CultureInfo.InvariantCulture)),
             },
             "MEDIA" => new List<(string Label, string Value)>
             {
@@ -2933,7 +2933,7 @@ public sealed partial class Playfield
         "INITIAL CHART BPM" => "initial_chart_bpm",
         "START GEAR" => "start_gear",
         "CHART DURATION" => "play_time",
-        "AUDIO ORIGIN TICK" => "audio_origin_tick",
+        "AUDIO OFFSET TICK" => "audio_origin_tick",
         _ => null
     };
 

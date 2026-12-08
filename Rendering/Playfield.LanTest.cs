@@ -562,10 +562,10 @@ public sealed partial class Playfield
         if (sourcePreviewBytes.Length == 0)
             throw new InvalidDataException("The Local Test preview is empty.");
 
-        // A 5x amplitude reduction is approximately -13.98 dB. Work from a
+        // A 6x amplitude reduction is approximately -15.56 dB. Work from a
         // temporary copy so the original preview.opus in the chart/source is
         // never rewritten or replaced.
-        const string gain = "1/5";
+        const string gain = "1/6";
         var ffmpeg = FindTstsFfmpegExecutable();
         if (ffmpeg is null)
             throw ExternalDependencyPrompts.CreateFfmpegNotFoundException("reduce the Local Test preview volume");
