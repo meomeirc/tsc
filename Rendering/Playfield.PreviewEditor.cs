@@ -1314,6 +1314,22 @@ public sealed partial class Playfield
         => _skin.GameConfig.PreviewVideoVisualizerFftSize is 1024 or 2048 or 4096
             ? _skin.GameConfig.PreviewVideoVisualizerFftSize : 2048;
 
+    private string GetEditorPreviewVideoVisualizerBlendMode()
+        => GameConfig.NormalizePreviewVideoVisualizerBlendMode(
+            _skin.GameConfig.PreviewVideoVisualizerBlendMode);
+
+    private static string BuildEditorPreviewVideoVisualizerBlendExpression(
+        string blendMode, int colorComponent, double opacity)
+    {
+        var amount = Math.Clamp(opacity, 0.0, 1.0).ToString("0.######", CultureInfo.InvariantCulture);
+        return blendMode switch
+        {
+            "additive" => $"min(255,A+B*{amount}*{colorComponent}/255)",
+            "multiply" => $"A*(1-B*{amount}*{255 - colorComponent}/65025)",
+            _ => $"A*(1-B*{amount}/255)+B*{amount}*{colorComponent}/255"
+        };
+    }
+
     private void SaveEditorPreviewVideoVisualizerSettings()
     {
         try
@@ -1325,6 +1341,7 @@ public sealed partial class Playfield
             _skin.GameConfig.PreviewVideoVisualizerGap = GetEditorPreviewVideoVisualizerGap();
             _skin.GameConfig.PreviewVideoVisualizerImagePulse = GetEditorPreviewVideoVisualizerImagePulse();
             _skin.GameConfig.PreviewVideoVisualizerFftSize = GetEditorPreviewVideoVisualizerFftSize();
+            _skin.GameConfig.PreviewVideoVisualizerBlendMode = GetEditorPreviewVideoVisualizerBlendMode();
             SkinConfigStore.SaveGameConfig(UserDataPaths.GameConfigPath, _skin.GameConfig);
             _statusMessage = "Preview visualizer settings saved.";
         }
@@ -1335,8 +1352,8 @@ public sealed partial class Playfield
     }
 
     /// <summary>
-    /// Exports the saved preview range as an MP4 with album artwork and a
-    /// non-additive, element-coloured frequency-bar visualizer.
+    /// Exports the saved preview range as an MP4 with album artwork and an
+    /// element-coloured frequency-bar visualizer using the selected blend mode.
     /// </summary>
     public void ExportEditorPreviewVideo(string outputPath)
     {
@@ -1391,7 +1408,7 @@ public sealed partial class Playfield
         var visualizerBarCount = GetEditorPreviewVideoVisualizerBarCount();
         var visualizerGap = GetEditorPreviewVideoVisualizerGap();
         var visualizerOpacity = GetEditorPreviewVideoVisualizerOpacity();
-        var visualizerAlpha = (visualizerOpacity / 100.0).ToString("0.###", CultureInfo.InvariantCulture);
+        var visualizerBlendMode = GetEditorPreviewVideoVisualizerBlendMode();
         var visualizerGain = GetEditorPreviewVideoVisualizerGain();
         var visualizerFftSize = GetEditorPreviewVideoVisualizerFftSize();
         var imagePulse = GetEditorPreviewVideoVisualizerImagePulse();
@@ -1403,14 +1420,28 @@ public sealed partial class Playfield
             $"pad={outputSize}:{outputSize}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1";
         if (!string.IsNullOrWhiteSpace(pulseZoomExpression))
             coverFilter += $",zoompan=z='{pulseZoomExpression}':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={outputSize}x{outputSize}:fps={frameRate}";
+        // The input is a grayscale bar mask (white bars, black elsewhere). Keep
+        // composition in full-range GBR so Normal, Additive and Multiply all use
+        // the same channel math as the live editor preview. In GBRP, c0=G, c1=B,
+        // and c2=R.
+        var blendOpacity = visualizerOpacity / 100.0;
+        var greenBlendExpression = BuildEditorPreviewVideoVisualizerBlendExpression(
+            visualizerBlendMode, visualizerColor.G, blendOpacity);
+        var blueBlendExpression = BuildEditorPreviewVideoVisualizerBlendExpression(
+            visualizerBlendMode, visualizerColor.B, blendOpacity);
+        var redBlendExpression = BuildEditorPreviewVideoVisualizerBlendExpression(
+            visualizerBlendMode, visualizerColor.R, blendOpacity);
         var filter =
             $"[1:a:0]asetpts=PTS-STARTPTS," +
             $"afade=t=in:st=0:d={fade}:curve=tri," +
             $"afade=t=out:st={fadeOut}:d={fade}:curve=tri," +
             $"volume={volume}[previewAudio];" +
-            $"[2:v:0]format=rgba,geq=r='{visualizerColor.R}':g='{visualizerColor.G}':b='{visualizerColor.B}':a='r(X,Y)*{visualizerAlpha}'[bars];" +
-            $"[0:v:0]{coverFilter}[cover];" +
-            $"[cover][bars]overlay=x=0:y={visualizerTop}:format=auto:shortest=1,format=yuv420p[video]";
+            $"[0:v:0]{coverFilter},format=gbrp[cover];" +
+            $"[2:v:0]format=gray,pad={outputSize}:{outputSize}:0:{visualizerTop}:color=black,format=gbrp[barMask];" +
+            $"[cover][barMask]blend=shortest=1:" +
+            $"c0_expr='{greenBlendExpression}':" +
+            $"c1_expr='{blueBlendExpression}':" +
+            $"c2_expr='{redBlendExpression}',format=yuv420p[video]";
 
         var temporaryDirectory = Path.Combine(Path.GetTempPath(), "TSC-preview-video-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(temporaryDirectory);
@@ -3109,6 +3140,7 @@ public sealed partial class Playfield
         _skin.GameConfig.PreviewVideoVisualizerGap = 2;
         _skin.GameConfig.PreviewVideoVisualizerImagePulse = 0;
         _skin.GameConfig.PreviewVideoVisualizerFftSize = 2048;
+        _skin.GameConfig.PreviewVideoVisualizerBlendMode = "normal";
         SaveEditorPreviewVideoVisualizerSettings();
     }
 
@@ -3188,6 +3220,7 @@ public sealed partial class Playfield
                 _skin.GameConfig.PreviewVideoVisualizerGap = 2;
                 _skin.GameConfig.PreviewVideoVisualizerImagePulse = 0;
                 _skin.GameConfig.PreviewVideoVisualizerFftSize = 2048;
+                _skin.GameConfig.PreviewVideoVisualizerBlendMode = "normal";
                 SaveEditorPreviewVideoVisualizerSettings();
                 return true;
             }

@@ -51,6 +51,15 @@ public sealed class GameConfig
     public int PreviewVideoVisualizerGap { get; set; } = 2;
     public int PreviewVideoVisualizerImagePulse { get; set; } = 0;
     public int PreviewVideoVisualizerFftSize { get; set; } = 2048;
+    public string PreviewVideoVisualizerBlendMode { get; set; } = "normal";
+
+    public static string NormalizePreviewVideoVisualizerBlendMode(string? value)
+        => value?.Trim().ToLowerInvariant() switch
+        {
+            "add" or "additive" => "additive",
+            "multiply" or "mul" => "multiply",
+            _ => "normal"
+        };
 
     public static string NormalizeJudgementThreshold(string? value)
         => value?.Trim().ToLowerInvariant() switch

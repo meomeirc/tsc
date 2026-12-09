@@ -3657,7 +3657,7 @@ public sealed partial class Playfield
 
         var batchOpen = false;
         var quad3DRunOpen = false;
-        var batchAdditive = false;
+        BlendState? batchBlend = null;
         var batchSampler = SamplerState.LinearClamp;
         Rectangle? batchScissor = null;
         var originalScissor = _graphics.ScissorRectangle;
@@ -3682,12 +3682,16 @@ public sealed partial class Playfield
 
         void BeginBatch(SkinDrawCommand command, Rectangle? scissor)
         {
-            var additive = command.AdditiveBlend;
+            var blend = command.MultiplyBlend
+                ? runtime.MultiplyRectBlendState
+                : command.AdditiveBlend
+                    ? BlendState.Additive
+                    : BlendState.NonPremultiplied;
             var sampler = command.Kind == SkinDrawCommandKind.Sprite && command.NineSlice is not null
                 ? SamplerState.PointClamp
                 : SamplerState.LinearClamp;
 
-            if (batchOpen && batchAdditive == additive &&
+            if (batchOpen && ReferenceEquals(batchBlend, blend) &&
                 ReferenceEquals(batchSampler, sampler) && batchScissor == scissor)
                 return;
 
@@ -3697,10 +3701,10 @@ public sealed partial class Playfield
             _graphics.ScissorRectangle = scissor ?? originalScissor;
             _spriteBatch.Begin(
                 samplerState: sampler,
-                blendState: additive ? BlendState.Additive : BlendState.NonPremultiplied,
+                blendState: blend,
                 rasterizerState: scissor.HasValue ? _skinUiScissorRasterizerState : null);
             batchOpen = true;
-            batchAdditive = additive;
+            batchBlend = blend;
             batchSampler = sampler;
             batchScissor = scissor;
         }
@@ -3712,6 +3716,7 @@ public sealed partial class Playfield
 
             _spriteBatch.End();
             batchOpen = false;
+            batchBlend = null;
             batchScissor = null;
             _graphics.ScissorRectangle = originalScissor;
         }
@@ -4045,7 +4050,17 @@ public sealed partial class Playfield
                             (int)MathF.Round(topLeft.Y),
                             Math.Max(1, (int)MathF.Round(command.Size.X)),
                             Math.Max(1, (int)MathF.Round(command.Size.Y)));
-                        _spriteBatch.Draw(_pixel, rect, command.Color * command.Alpha);
+                        var rectColor = command.Color * command.Alpha;
+                        if (command.MultiplyBlend)
+                        {
+                            var sourceAlpha = rectColor.A / 255f;
+                            rectColor = new Color(
+                                (byte)Math.Clamp((int)MathF.Round(rectColor.R * sourceAlpha), 0, 255),
+                                (byte)Math.Clamp((int)MathF.Round(rectColor.G * sourceAlpha), 0, 255),
+                                (byte)Math.Clamp((int)MathF.Round(rectColor.B * sourceAlpha), 0, 255),
+                                rectColor.A);
+                        }
+                        _spriteBatch.Draw(_pixel, rect, rectColor);
                         break;
                     }
 

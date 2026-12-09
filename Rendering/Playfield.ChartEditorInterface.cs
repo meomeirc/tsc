@@ -983,6 +983,7 @@ public sealed partial class Playfield
             ["visualizer_opacity"] = GetEditorPreviewVideoVisualizerOpacity(),
             ["visualizer_gap"] = GetEditorPreviewVideoVisualizerGap(),
             ["visualizer_image_pulse"] = GetEditorPreviewVideoVisualizerImagePulse(),
+            ["visualizer_blend_mode"] = GetEditorPreviewVideoVisualizerBlendMode(),
             ["visualizer_preview_bands"] = GetEditorVisualizerSkinPreviewBands(),
             ["visualizer_preview_image_scale"] = _editorVisualizerPreviewImageScale,
             ["visualizer_fft_size"] = GetEditorPreviewVideoVisualizerFftSize(),
@@ -1464,6 +1465,14 @@ public sealed partial class Playfield
                 return true;
             case "editor.visualizer.image_pulse.change":
                 SetEditorPreviewVideoVisualizerSetting("image_pulse", value);
+                return true;
+            case "editor.visualizer.blend_mode":
+                if (value is string blendMode)
+                {
+                    _skin.GameConfig.PreviewVideoVisualizerBlendMode =
+                        GameConfig.NormalizePreviewVideoVisualizerBlendMode(blendMode);
+                    SaveEditorPreviewVideoVisualizerSettings();
+                }
                 return true;
             case "editor.visualizer.save":
                 SaveEditorPreviewVideoVisualizerSettings();

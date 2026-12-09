@@ -1,4 +1,4 @@
-using Microsoft.Xna.Framework;
+﻿using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using XnaColor = Microsoft.Xna.Framework.Color;
 using XnaRectangle = Microsoft.Xna.Framework.Rectangle;
@@ -3314,6 +3314,7 @@ public sealed class SkinDrawCommand
     internal long Order { get; set; }
     public SpriteEffects SpriteEffects { get; internal set; } = SpriteEffects.None;
     public bool AdditiveBlend { get; internal set; }
+    public bool MultiplyBlend { get; internal set; }
     /// <summary>Renders the sampled texture as a white silhouette while preserving its alpha.</summary>
     public bool ForceWhiteColor { get; internal set; }
     public bool CropCover { get; internal set; }
@@ -3413,6 +3414,7 @@ public sealed class SkinDrawCommand
         Order = 0L;
         SpriteEffects = SpriteEffects.None;
         AdditiveBlend = false;
+        MultiplyBlend = false;
         ForceWhiteColor = false;
         CropCover = false;
         CropUv = null;
@@ -3588,6 +3590,18 @@ public sealed class SkinRuntime : IDisposable
     private bool _initialLoadDeferred;
     private string? _activeScriptPath;
     private readonly GraphicsDevice _graphics;
+    // draw.rect supports a premultiplied Multiply mode for the preview-video
+    // visualizer. Its RGB input is premultiplied by alpha before this state is used.
+    private readonly BlendState _multiplyRectBlendState = new()
+    {
+        ColorSourceBlend = Microsoft.Xna.Framework.Graphics.Blend.DestinationColor,
+        ColorDestinationBlend = Microsoft.Xna.Framework.Graphics.Blend.InverseSourceAlpha,
+        ColorBlendFunction = BlendFunction.Add,
+        AlphaSourceBlend = Microsoft.Xna.Framework.Graphics.Blend.Zero,
+        AlphaDestinationBlend = Microsoft.Xna.Framework.Graphics.Blend.One,
+        AlphaBlendFunction = BlendFunction.Add,
+    };
+    internal BlendState MultiplyRectBlendState => _multiplyRectBlendState;
     private readonly SkinShaderStore _shaderStore;
     private readonly SkinGlShaderRenderer _shaderRenderer;
     private readonly float[] _skinShaderQuadVertices = new float[6 * 9];
@@ -6883,9 +6897,11 @@ public sealed class SkinRuntime : IDisposable
                 }
 
                 var isSprite = command.Kind == SkinDrawCommandKind.Sprite;
-                var blend = command.AdditiveBlend
-                    ? BlendState.Additive
-                    : BlendState.NonPremultiplied;
+                var blend = command.MultiplyBlend
+                    ? _multiplyRectBlendState
+                    : command.AdditiveBlend
+                        ? BlendState.Additive
+                        : BlendState.NonPremultiplied;
                 var sampler = isSprite && command.NineSlice is not null
                     ? SamplerState.PointClamp
                     : SamplerState.LinearClamp;
@@ -7158,7 +7174,20 @@ public sealed class SkinRuntime : IDisposable
                             (int)MathF.Round(topLeft.Y),
                             Math.Max(1, (int)MathF.Round(command.Size.X)),
                             Math.Max(1, (int)MathF.Round(command.Size.Y)));
-                        spriteBatch.Draw(fallbackPixel, rect, command.Color * command.Alpha);
+                        var rectColor = command.Color * command.Alpha;
+                        if (command.MultiplyBlend)
+                        {
+                            // The Multiply blend state combines premultiplied
+                            // source RGB with the destination and preserves the
+                            // destination alpha channel.
+                            var sourceAlpha = rectColor.A / 255f;
+                            rectColor = new XnaColor(
+                                (byte)Math.Clamp((int)MathF.Round(rectColor.R * sourceAlpha), 0, 255),
+                                (byte)Math.Clamp((int)MathF.Round(rectColor.G * sourceAlpha), 0, 255),
+                                (byte)Math.Clamp((int)MathF.Round(rectColor.B * sourceAlpha), 0, 255),
+                                rectColor.A);
+                        }
+                        spriteBatch.Draw(fallbackPixel, rect, rectColor);
                         break;
                     }
 
@@ -16297,6 +16326,7 @@ public sealed class SkinRuntime : IDisposable
         if (string.IsNullOrWhiteSpace(parentId)) parentId = null;
         var blend = GetString(options, "blend", string.Empty);
         var additiveBlend = string.Equals(blend, "add", StringComparison.OrdinalIgnoreCase);
+        var multiplyBlend = string.Equals(blend, "multiply", StringComparison.OrdinalIgnoreCase);
 
         var command = AcquireDrawCommand();
         command.Kind = SkinDrawCommandKind.Rect;
@@ -16310,6 +16340,7 @@ public sealed class SkinRuntime : IDisposable
         command.Alpha = alpha;
         command.Layer = layer;
         command.AdditiveBlend = additiveBlend;
+        command.MultiplyBlend = multiplyBlend;
         command.Order = _drawOrder++;
         _drawCommands.Add(command);
         RegisterLayoutNode(command, false);
@@ -17598,6 +17629,7 @@ public sealed class SkinRuntime : IDisposable
         ClearTextLayoutCache();
         _fonts.Dispose();
         _skin3DWhiteTexture.Dispose();
+        _multiplyRectBlendState.Dispose();
         _skin3DEffect.Dispose();
         _skinWaveformEffect.Dispose();
         _uiScissorRasterizerState.Dispose();

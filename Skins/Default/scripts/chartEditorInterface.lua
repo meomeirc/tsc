@@ -2729,7 +2729,7 @@ local function drawVisualizerSettings(state, w, h, layer)
     local scale = ACTIVE_SCALE
     local base = layer or 210
     local panelW = math.min(1060 * scale, w - 40 * scale)
-    local panelH = math.min(680 * scale, h - 40 * scale)
+    local panelH = math.min(740 * scale, h - 40 * scale)
     panelW = math.max(1, panelW)
     panelH = math.max(1, panelH)
     local x = (w - panelW) * 0.5
@@ -2797,16 +2797,21 @@ local function drawVisualizerSettings(state, w, h, layer)
         local gapPx = previewSize * (num(state.visualizer_gap, 2) / 720)
         local barHeightScale = num(state.visualizer_height, 180) / 720 * previewSize
         local opacity = clamp(num(state.visualizer_opacity, 60) / 100, 0, 1)
-        -- The skin renderer uses NonPremultiplied blending. Put opacity in the
-        -- color's alpha channel instead of draw.rect's separate alpha option:
-        -- that option scales RGB too, which makes the bars look darker than
-        -- FFmpeg's export (where RGB stays at full strength and only alpha fades).
+        local blendMode = tostring(state.visualizer_blend_mode or "normal")
+        local additive = blendMode == "additive"
+        -- Normal uses straight-alpha blending. Additive uses premultiplied RGB
+        -- because the GPU additive state sums source RGB directly. Multiply is
+        -- handled by the chart-editor rect renderer with the same opacity math
+        -- as the exported-video filter.
+        local colorScale = additive and opacity or 1
         local barColor = {
-            r = clamp(num(previewColor.r, 248), 0, 255),
-            g = clamp(num(previewColor.g, 113), 0, 255),
-            b = clamp(num(previewColor.b, 113), 0, 255),
+            r = clamp(num(previewColor.r, 248), 0, 255) * colorScale,
+            g = clamp(num(previewColor.g, 113), 0, 255) * colorScale,
+            b = clamp(num(previewColor.b, 113), 0, 255) * colorScale,
             a = math.floor(opacity * 255 + 0.5),
         }
+        local barBlend = blendMode == "additive" and "add"
+            or (blendMode == "multiply" and "multiply" or nil)
         for index = 1, count do
             local barHeight = clamp(num(bands[index], 0) * barHeightScale, 0, previewSize)
             if barHeight > 0 then
@@ -2814,7 +2819,8 @@ local function drawVisualizerSettings(state, w, h, layer)
                 local nextX = previewX + index * cellWidth
                 local barW = math.max(1, nextX - barX - gapPx)
                 draw.rect({ x = barX, y = previewY + previewSize - barHeight,
-                    width = barW, height = barHeight, color = barColor, layer = base + 6 })
+                    width = barW, height = barHeight, color = barColor,
+                    blend = barBlend, layer = base + 6 })
             end
         end
     else
@@ -2924,7 +2930,27 @@ local function drawVisualizerSettings(state, w, h, layer)
     drawVisualizerSlider("gap", "BAR GAP", state.visualizer_gap, 0, 6, " px", 4)
     drawVisualizerSlider("image_pulse", "IMAGE PULSE", state.visualizer_image_pulse, 0, 100, "%", 5)
 
-    local fftY = controlTop + 6 * rowHeight + 2 * scale
+    local blendY = controlTop + 6 * rowHeight + 2 * scale
+    label("BAR BLENDING", controlsX, blendY, fontSize("small"), C.muted, nil, base + 4, F.medium)
+    local blendModes = {
+        { id = "normal", label = "NORMAL" },
+        { id = "additive", label = "ADDITIVE" },
+        { id = "multiply", label = "MULTIPLY" },
+    }
+    local blendGap = 8 * scale
+    local blendButtonW = math.max(1, (controlsW - blendGap * 2) / 3)
+    for index, option in ipairs(blendModes) do
+        local selected = tostring(state.visualizer_blend_mode or "normal") == option.id
+        UI.draw_button({ id = "editor_visualizer_modal_blend_" .. option.id,
+            x = controlsX + (index - 1) * (blendButtonW + blendGap),
+            y = blendY + 22 * scale, width = blendButtonW, height = 32 * scale,
+            label = option.label, action = "editor.visualizer.blend_mode", value = option.id,
+            selected = selected, variant = selected and "primary" or "secondary",
+            font = F.medium, text_size = fontSize("small"),
+            hit_test_priority = 700, layer = base + 8 })
+    end
+
+    local fftY = blendY + 58 * scale
     label("FFT WINDOW", controlsX, fftY, fontSize("small"), C.muted, nil, base + 4, F.medium)
     local fftGap = 8 * scale
     local fftW = math.max(1, (controlsW - fftGap * 2) / 3)
