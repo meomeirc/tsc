@@ -54,8 +54,17 @@ public sealed partial class Playfield
     public event Action? ImportEditorSongRequested;
     public event Action<string>? EditorMediaPickRequested;
     public event Action? EditorPreviewVideoExportRequested;
+    public event Action<double, double>? EditorPreviewSaveRequested;
     public event Action? EditorExitRequested;
     public event Action? EditorSettingsRequested;
+
+    private Action<double, string, string>? _editorExportProgressReporter;
+
+    internal void SetEditorExportProgressReporter(Action<double, string, string>? reporter)
+        => _editorExportProgressReporter = reporter;
+
+    private void ReportEditorExportProgress(double progress, string stage, string item = "")
+        => _editorExportProgressReporter?.Invoke(progress, stage, item);
 
     private sealed class EditorDifficultyState
     {
@@ -5191,6 +5200,7 @@ public sealed partial class Playfield
         if (!_chartEditorMode || _chart is null)
             throw new InvalidOperationException("No chart is open in Chart Editor.");
 
+        ReportEditorExportProgress(0.04, "PREPARING TSC", Path.GetFileName(path));
         AresLoader.SynchronizePlayTickMarker(_chart);
         var activeDifficultyCode = _editorActiveDifficultyCode ?? GetEditorDifficultyCode(_chart.Difficulty, _sourceName);
         var fullTarget = PrepareEditorDifficultyExportPath(path, activeDifficultyCode);
@@ -5258,12 +5268,14 @@ public sealed partial class Playfield
                 }
             }
         }
+        ReportEditorExportProgress(0.30, "PREPARING MEDIA", Path.GetFileName(path));
         WriteEditorSharedPreviewAsset(targetDirectory);
         WriteImportedArtworkForTemplate(targetDirectory, ChartBundleTemplate.Tsc);
         var originalMediaState = CaptureEditorChartMediaState(_chart);
         try
         {
             ApplyFixedMediaPaths(_chart, ChartBundleTemplate.Tsc);
+            ReportEditorExportProgress(0.52, "WRITING CHART", Path.GetFileName(fullTarget));
             TscLoader.Save(fullTarget, _chart, musicPathOverride ?? "music.opus",
                 includeJudgementWindows: _editorCustomJudgementWindowsEnabled,
                 writeSongJsonSidecar: writeSongJsonSidecar);
@@ -5273,10 +5285,12 @@ public sealed partial class Playfield
             if (!adoptOutputAsSource)
                 RestoreEditorChartMediaState(_chart, originalMediaState);
         }
+        ReportEditorExportProgress(0.72, "WRITING METADATA", Path.GetFileName(fullTarget));
         if (writeSongJsonSidecar)
             UpdateExistingEditorSongJsonLevel(fullTarget, _chart, activeDifficultyCode);
         ApplyDifficultyFilePolicyInDirectory(targetDirectory, useAresFileNames: false);
         UpdateEditorExtraDifficultySongJson(fullTarget, createIfMissing: writeSongJsonSidecar);
+        ReportEditorExportProgress(0.84, "UPDATING DIFFICULTIES", Path.GetFileName(fullTarget));
         var previewRangeSyncFailures = SynchronizePreviewRangeToSiblingChartFiles(fullTarget, activeDifficultyCode);
 
         if (adoptOutputAsSource)
@@ -5303,10 +5317,12 @@ public sealed partial class Playfield
         if (!_chartEditorMode || _chart is null)
             throw new InvalidOperationException("No chart is open in Chart Editor.");
 
+        ReportEditorExportProgress(0.05, "PREPARING JSON", Path.GetFileName(path));
         AresLoader.SynchronizePlayTickMarker(_chart);
         var fullTarget = Path.GetFullPath(path);
         Directory.CreateDirectory(Path.GetDirectoryName(fullTarget) ?? Directory.GetCurrentDirectory());
         var isTsts = _editorBundleTemplate == ChartBundleTemplate.Tsts;
+        ReportEditorExportProgress(0.55, "BUILDING METADATA", Path.GetFileName(fullTarget));
         var bytes = BuildSongJsonBytes(_chart, schema: 3, supportsSeries: !isTsts,
             musicPathOverride: isTsts ? "song.opus" : "music.opus");
         var json = JsonNode.Parse(bytes) as JsonObject
@@ -5323,6 +5339,7 @@ public sealed partial class Playfield
             json.Remove("preview");
             json.Remove("album");
         }
+        ReportEditorExportProgress(0.86, "WRITING JSON", Path.GetFileName(fullTarget));
         File.WriteAllText(fullTarget,
             json.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + Environment.NewLine,
             new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
@@ -5333,6 +5350,7 @@ public sealed partial class Playfield
         if (!_chartEditorMode || _chart is null)
             throw new InvalidOperationException("No chart is open in Chart Editor.");
 
+        ReportEditorExportProgress(0.03, "PREPARING TSC BUNDLE", Path.GetFileName(path));
         var fullTarget = Path.GetFullPath(path);
         var targetDirectory = Path.GetDirectoryName(fullTarget) ?? Directory.GetCurrentDirectory();
         Directory.CreateDirectory(targetDirectory);
@@ -5360,6 +5378,7 @@ public sealed partial class Playfield
             if (includedStates.Count == 0)
                 throw new InvalidOperationException("There are no supplied or authored difficulty charts to export.");
 
+            ReportEditorExportProgress(0.16, "COLLECTING DIFFICULTIES", $"{includedStates.Count} charts");
             var includedCodes = includedStates.Select(pair => pair.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var activeIsIncluded = includedCodes.Contains(difficulty);
             var chartPath = Path.Combine(staging, GetTscDifficultyStem(difficulty) + ".tsc");
@@ -5368,6 +5387,7 @@ public sealed partial class Playfield
             // tab is only an unsupplied blank placeholder, its chart file and its
             // temporary metadata are removed below before the bundle is finalized.
             SaveEditorChartAsTsc(chartPath, adoptOutputAsSource: false, writeSongJsonSidecar: true);
+            ReportEditorExportProgress(0.78, "PACKAGING DIFFICULTIES", $"{includedStates.Count} charts");
             var bundleMusicPath = (_loadedMusicBytes is { Length: > 0 } || _editorMusicVolumePercent < 100)
                 ? "music.opus"
                 : (string.IsNullOrWhiteSpace(_chart.MusicPath) ? "music.opus" : _chart.MusicPath.Replace('\\', '/'));
@@ -5412,6 +5432,7 @@ public sealed partial class Playfield
             // Rebuild song.json from only the chart files that will actually ship.
             // This prevents sidecar updates from leaving difficulty levels for a
             // removed placeholder chart behind.
+            ReportEditorExportProgress(0.89, "BUILDING BUNDLE METADATA", "song.json");
             var songJsonPath = Path.Combine(staging, "song.json");
             if (File.Exists(songJsonPath)) File.Delete(songJsonPath);
             foreach (var pair in includedStates)
@@ -5450,17 +5471,25 @@ public sealed partial class Playfield
                     new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             }
 
+            ReportEditorExportProgress(0.94, "COMPRESSING BUNDLE", Path.GetFileName(fullTarget));
             if (File.Exists(temporaryZip))
                 File.Delete(temporaryZip);
-            using (var archive = ZipFile.Open(temporaryZip, ZipArchiveMode.Create))
-            {
-                foreach (var file in Directory.EnumerateFiles(staging, "*", SearchOption.AllDirectories))
+            var filesToPackage = Directory.EnumerateFiles(staging, "*", SearchOption.AllDirectories)
+                .Where(file =>
                 {
                     var chartCode = GetEditorDifficultyCodeFromChartFileName(file);
-                    if (chartCode is not null && !includedCodes.Contains(chartCode))
-                        continue;
+                    return chartCode is null || includedCodes.Contains(chartCode);
+                })
+                .ToList();
+            using (var archive = ZipFile.Open(temporaryZip, ZipArchiveMode.Create))
+            {
+                for (var fileIndex = 0; fileIndex < filesToPackage.Count; fileIndex++)
+                {
+                    var file = filesToPackage[fileIndex];
                     var relative = Path.GetRelativePath(staging, file).Replace('\\', '/');
                     archive.CreateEntryFromFile(file, relative, CompressionLevel.Optimal);
+                    ReportEditorExportProgress(0.94 + 0.04 * ((fileIndex + 1) / (double)Math.Max(1, filesToPackage.Count)),
+                        "COMPRESSING TSC ZIP", $"{fileIndex + 1:N0}/{filesToPackage.Count:N0}: {relative}");
                 }
             }
             File.Move(temporaryZip, fullTarget, overwrite: true);
@@ -5547,6 +5576,7 @@ public sealed partial class Playfield
         if (!_chartEditorMode || _chart is null)
             throw new InvalidOperationException("No chart is open in Chart Editor.");
 
+        ReportEditorExportProgress(0.04, "PREPARING ARES", Path.GetFileName(path));
         AresLoader.SynchronizePlayTickMarker(_chart);
         var originalMediaState = CaptureEditorChartMediaState(_chart);
         var activeDifficultyCode = _editorActiveDifficultyCode ?? GetEditorDifficultyCode(_chart.Difficulty, _sourceName);
@@ -5645,6 +5675,7 @@ public sealed partial class Playfield
             }
         }
 
+        ReportEditorExportProgress(0.34, "PREPARING MEDIA", Path.GetFileName(path));
         var previewTargetDirectory = targetDirectory;
         if (_editorBundleTemplate == ChartBundleTemplate.Tsts &&
             string.Equals(Path.GetFileName(targetDirectory), "charts", StringComparison.OrdinalIgnoreCase))
@@ -5663,6 +5694,7 @@ public sealed partial class Playfield
         try
         {
             ApplyFixedMediaPaths(_chart, _editorBundleTemplate);
+            ReportEditorExportProgress(0.58, "WRITING ARES CHART", Path.GetFileName(fullTarget));
             AresWriter.Save(fullTarget, _chart, _loadedAresHeaderTemplate);
             if (_editorBundleTemplate == ChartBundleTemplate.Bold)
                 TscLoader.SaveSongJsonSidecar(fullTarget, _chart, "music.opus", supportsSeries: true, schema: 3,
@@ -5683,9 +5715,11 @@ public sealed partial class Playfield
             if (!adoptOutputAsSource)
                 RestoreEditorChartMediaState(_chart, originalMediaState);
         }
+        ReportEditorExportProgress(0.76, "WRITING METADATA", Path.GetFileName(fullTarget));
         UpdateExistingEditorSongJsonLevel(fullTarget, _chart, activeDifficultyCode);
         ApplyDifficultyFilePolicyInDirectory(targetDirectory, useAresFileNames: _editorBundleTemplate != ChartBundleTemplate.Tsc);
         UpdateEditorExtraDifficultySongJson(fullTarget, createIfMissing: _editorBundleTemplate != ChartBundleTemplate.Tsc);
+        ReportEditorExportProgress(0.88, "SYNCHRONIZING DIFFICULTIES", Path.GetFileName(fullTarget));
         var previewRangeSyncFailures = SynchronizePreviewRangeToSiblingChartFiles(fullTarget, activeDifficultyCode);
 
         if (adoptOutputAsSource)
@@ -5712,6 +5746,7 @@ public sealed partial class Playfield
         if (!_chartEditorMode || _chart is null)
             throw new InvalidOperationException("No chart is open in Chart Editor.");
 
+        ReportEditorExportProgress(0.04, "PREPARING FPK PACKAGE", Path.GetFileName(path));
         // FPK is an explicit export target even from a TSTS editing session.
         // Both TSTS and FPK exports preserve all authored ARES SuperFlick attributes,
         // including 80/90 for 2K -> 3K transitions.
@@ -5724,6 +5759,7 @@ public sealed partial class Playfield
             return;
         }
 
+        ReportEditorExportProgress(0.16, "SERIALIZING CHART", Path.GetFileName(fullTarget));
         var chartBytes = AresWriter.BuildBytes(_chart, _loadedAresHeaderTemplate);
         FpkPackage? sourcePackage = null;
         var entries = new List<FpkWriteEntry>();
@@ -5742,8 +5778,14 @@ public sealed partial class Playfield
             var targetChartEntryName = GetFpkExportChartEntryName(activeCode);
 
             var replaced = false;
-            foreach (var entry in sourcePackage.Entries)
+            var sourceEntries = sourcePackage.Entries;
+            var sourceEntryIndex = 0;
+            foreach (var entry in sourceEntries)
             {
+                sourceEntryIndex++;
+                if (sourceEntryIndex == 1 || sourceEntryIndex % 8 == 0 || sourceEntryIndex == sourceEntries.Count)
+                    ReportEditorExportProgress(0.18 + 0.42 * (sourceEntryIndex / (double)Math.Max(1, sourceEntries.Count)),
+                        "COLLECTING FPK ASSETS", $"{sourceEntryIndex:N0}/{sourceEntries.Count:N0} entries");
                 if (string.Equals(entry.Name, sourceChartEntryName, StringComparison.OrdinalIgnoreCase))
                 {
                     replaced = true;
@@ -5840,6 +5882,7 @@ public sealed partial class Playfield
                 entries.RemoveAll(entry => string.Equals(Path.GetFileName(entry.Name), "album_big", StringComparison.OrdinalIgnoreCase));
                 entries.Add(new FpkWriteEntry("album_big", _editorSharedAlbumBigBytes.ToArray()));
             }
+            ReportEditorExportProgress(0.72, "BUILDING PACKAGE METADATA", entries.Count.ToString(CultureInfo.InvariantCulture) + " entries");
             ReplaceEditorSharedPreviewEntry(entries);
             entries.RemoveAll(entry => IsBundleMetadataEntry(entry.Name));
             entries.Add(new FpkWriteEntry("tsc_metadata.ini", Encoding.UTF8.GetBytes(BuildBundleMetadataIni())));
@@ -5848,7 +5891,9 @@ public sealed partial class Playfield
             entries.Add(new FpkWriteEntry("song.json", BuildSongJsonBytes(_chart, schema: 3, supportsSeries: true,
                 musicPathOverride: musicBytesForExport is { Length: > 0 } ? "music.opus" : _chart.MusicPath,
                 hasScChartInBundle: exportedScChartExists)));
-            FpkWriter.Save(fullTarget, entries, sourcePackage);
+            ReportEditorExportProgress(0.86, "COMPRESSING FPK", Path.GetFileName(fullTarget));
+            FpkWriter.Save(fullTarget, entries, sourcePackage, (fraction, stage) =>
+                ReportEditorExportProgress(0.86 + 0.12 * fraction, stage, Path.GetFileName(fullTarget)));
             InvalidateFpkPackageCache(fullTarget);
             if (string.Equals(_loadedSourcePath, fullTarget, StringComparison.OrdinalIgnoreCase))
             {
@@ -5902,8 +5947,14 @@ public sealed partial class Playfield
 
         if (sourcePackage is not null)
         {
-            foreach (var entry in sourcePackage.Entries)
+            var sourceEntries = sourcePackage.Entries;
+            var sourceEntryIndex = 0;
+            foreach (var entry in sourceEntries)
             {
+                sourceEntryIndex++;
+                if (sourceEntryIndex == 1 || sourceEntryIndex % 8 == 0 || sourceEntryIndex == sourceEntries.Count)
+                    ReportEditorExportProgress(0.12 + 0.38 * (sourceEntryIndex / (double)Math.Max(1, sourceEntries.Count)),
+                        "COLLECTING FPK ASSETS", $"{sourceEntryIndex:N0}/{sourceEntries.Count:N0} entries");
                 if (IsBundleMetadataEntry(entry.Name))
                     continue;
                 if (sourceMusic is not null && string.Equals(entry.Name, sourceMusic.Name, StringComparison.OrdinalIgnoreCase) &&
@@ -5938,8 +5989,12 @@ public sealed partial class Playfield
             }
         }
 
+        var stateIndex = 0;
         foreach (var state in states)
         {
+            stateIndex++;
+            ReportEditorExportProgress(0.52 + 0.10 * (stateIndex / (double)Math.Max(1, states.Count)),
+                "SERIALIZING DIFFICULTIES", state.Key);
             if (exportedCodes.Contains(state.Key))
                 continue;
             exportedCodes.Add(state.Key);
@@ -6000,7 +6055,9 @@ public sealed partial class Playfield
                 exportableStates.Where(state => _editorExtraDifficultyEnabled || !string.Equals(state.Key, "xt", StringComparison.OrdinalIgnoreCase))
                     .Select(state => state.Value), exportableStates.First().Value.Chart, schema: 3, supportsSeries: true,
                 musicPathOverride: musicBytes is { Length: > 0 } ? "music.opus" : _chart.MusicPath)));
-            FpkWriter.Save(fullTarget, entries, sourcePackage);
+            ReportEditorExportProgress(0.82, "COMPRESSING FPK", Path.GetFileName(fullTarget));
+            FpkWriter.Save(fullTarget, entries, sourcePackage, (fraction, stage) =>
+                ReportEditorExportProgress(0.82 + 0.16 * fraction, stage, Path.GetFileName(fullTarget)));
             InvalidateFpkPackageCache(fullTarget);
             if (string.Equals(_loadedSourcePath, fullTarget, StringComparison.OrdinalIgnoreCase))
             {
@@ -6187,6 +6244,7 @@ public sealed partial class Playfield
     {
         if (!_chartEditorMode || _chart is null)
             throw new InvalidOperationException("No chart is open in Chart Editor.");
+        ReportEditorExportProgress(0.04, "PREPARING TSTS BUNDLE", Path.GetFileName(path));
         SyncSharedEditorMetadataToDifficultyStates();
         StoreActiveEditorDifficulty();
         var originalMediaStates = _editorDifficultyStates.Values
@@ -6232,6 +6290,7 @@ public sealed partial class Playfield
                 .ToList();
             if (exportableStates.Count == 0)
                 throw new InvalidOperationException("There are no supplied or authored difficulty charts to export.");
+            ReportEditorExportProgress(0.18, "COLLECTING DIFFICULTIES", $"{exportableStates.Count} charts");
             var exportableCodes = exportableStates.Select(pair => pair.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             var musicBytes = GetEditorMusicBytesForExport();
@@ -6257,8 +6316,13 @@ public sealed partial class Playfield
             if (_editorSharedAlbumBytes is { Length: > 0 })
                 WriteImportedTstsCover(_editorSharedAlbumBytes, coverOutput);
 
+            ReportEditorExportProgress(0.44, "PREPARING SONG MEDIA", Path.GetFileName(fullTarget));
+            var chartIndex = 0;
             foreach (var pair in exportableStates)
             {
+                chartIndex++;
+                ReportEditorExportProgress(0.44 + 0.18 * (chartIndex / (double)Math.Max(1, exportableStates.Count)),
+                    "WRITING DIFFICULTY CHARTS", $"{pair.Key} ({chartIndex}/{exportableStates.Count})");
                 var chart = pair.Value.Chart;
                 chart.Series = null;
                 chart.MusicPath = "song.opus";
@@ -6272,8 +6336,12 @@ public sealed partial class Playfield
             // Generate the single root-level song.json by updating it once for
             // each difficulty. Passing chart paths at the root makes the helper
             // keep song.json out of charts/.
+            var metadataIndex = 0;
             foreach (var pair in exportableStates)
             {
+                metadataIndex++;
+                ReportEditorExportProgress(0.64 + 0.09 * (metadataIndex / (double)Math.Max(1, exportableStates.Count)),
+                    "BUILDING DIFFICULTY METADATA", pair.Key);
                 if (!_editorExtraDifficultyEnabled && string.Equals(pair.Key, "xt", StringComparison.OrdinalIgnoreCase))
                     continue;
                 TscLoader.SaveSongJsonSidecar(
@@ -6285,6 +6353,7 @@ public sealed partial class Playfield
                     includeJudgementWindows: IsEditorCustomJudgementWindowsEnabled(pair.Key));
             }
 
+            ReportEditorExportProgress(0.76, "WRITING BUNDLE METADATA", "song.json");
             var songJsonPath = Path.Combine(staging, "song.json");
             var songJson = JsonNode.Parse(File.ReadAllText(songJsonPath)) as JsonObject
                 ?? throw new InvalidDataException("Could not create TSTS song.json metadata.");
@@ -6302,14 +6371,19 @@ public sealed partial class Playfield
             File.WriteAllText(songJsonPath, songJson.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + Environment.NewLine,
                 new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
+            ReportEditorExportProgress(0.90, "COMPRESSING TSTS", Path.GetFileName(fullTarget));
             var temporaryZip = fullTarget + ".tmp";
             if (File.Exists(temporaryZip)) File.Delete(temporaryZip);
+            var filesToPackage = Directory.EnumerateFiles(staging, "*", SearchOption.AllDirectories).ToList();
             using (var archive = ZipFile.Open(temporaryZip, ZipArchiveMode.Create))
             {
-                foreach (var file in Directory.EnumerateFiles(staging, "*", SearchOption.AllDirectories))
+                for (var fileIndex = 0; fileIndex < filesToPackage.Count; fileIndex++)
                 {
+                    var file = filesToPackage[fileIndex];
                     var relative = Path.GetRelativePath(staging, file).Replace('\\', '/');
                     archive.CreateEntryFromFile(file, relative, CompressionLevel.Optimal);
+                    ReportEditorExportProgress(0.90 + 0.08 * ((fileIndex + 1) / (double)Math.Max(1, filesToPackage.Count)),
+                        "COMPRESSING TSTS", $"{fileIndex + 1:N0}/{filesToPackage.Count:N0}: {relative}");
                 }
             }
             File.Move(temporaryZip, fullTarget, overwrite: true);
@@ -6986,6 +7060,7 @@ public sealed partial class Playfield
     public void SaveEditorQuickToFolder(string folder)
     {
         if (!_chartEditorMode || _chart is null) throw new InvalidOperationException("No chart is open in Chart Editor.");
+        ReportEditorExportProgress(0.04, "PREPARING SONG FOLDER", Path.GetFileName(folder));
         var fullFolder = Path.GetFullPath(folder);
         Directory.CreateDirectory(fullFolder);
         if (_editorBundleTemplate == ChartBundleTemplate.Bold)

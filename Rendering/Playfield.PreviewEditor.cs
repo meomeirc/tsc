@@ -1197,8 +1197,15 @@ public sealed partial class Playfield
         return elapsed % _editorPreviewPlaybackDurationSeconds;
     }
 
+    internal string? GetEditorPreviewAssetDirectoryForExport()
+        => GetEditorPreviewAssetDirectory();
+
+    internal byte[] CreateBakedEditorPreviewBytesForExport(double startSeconds, double endSeconds)
+        => CreateBakedEditorPreviewBytes(startSeconds, endSeconds);
+
     private byte[] CreateBakedEditorPreviewBytes(double startSeconds, double endSeconds)
     {
+        ReportEditorExportProgress(0.08, "PREPARING PREVIEW AUDIO", "Reading source music");
         var musicBytes = GetEditorPreviewMusicBytes();
         if (musicBytes is not { Length: > 0 })
             throw new InvalidOperationException("The full song audio could not be found. Re-import the song audio first.");
@@ -1207,6 +1214,7 @@ public sealed partial class Playfield
         if (ffmpeg is null)
             throw ExternalDependencyPrompts.CreateFfmpegNotFoundException("create or play the selected music preview");
 
+        ReportEditorExportProgress(0.12, "PREPARING PREVIEW AUDIO", "Calculating trim and fade");
         var clipDuration = endSeconds - startSeconds;
         var fadeSeconds = GetEditorPreviewFadeDurationSeconds(clipDuration);
         var fadeOutStart = Math.Max(0, clipDuration - fadeSeconds);
@@ -1216,6 +1224,7 @@ public sealed partial class Playfield
         var outputPath = Path.Combine(temporaryDirectory, "preview.opus");
         try
         {
+            ReportEditorExportProgress(0.20, "ENCODING PREVIEW AUDIO", "Applying preview range and fades");
             File.WriteAllBytes(inputPath, musicBytes);
             var arguments = new List<string>
             {
@@ -1230,7 +1239,9 @@ public sealed partial class Playfield
             RunEditorPreviewFfmpeg(ffmpeg, arguments);
             if (!File.Exists(outputPath) || new FileInfo(outputPath).Length == 0)
                 throw new InvalidDataException("FFmpeg did not produce a preview audio file.");
-            return File.ReadAllBytes(outputPath);
+            var result = File.ReadAllBytes(outputPath);
+            ReportEditorExportProgress(0.94, "FINALIZING PREVIEW AUDIO", "preview.opus");
+            return result;
         }
         finally
         {
@@ -1357,6 +1368,7 @@ public sealed partial class Playfield
     /// </summary>
     public void ExportEditorPreviewVideo(string outputPath)
     {
+        ReportEditorExportProgress(0.03, "PREPARING PREVIEW VIDEO", "Validating chart and output");
         if (!_chartEditorMode || _chart is null)
             throw new InvalidOperationException("Open Chart Editor before exporting a preview video.");
         if (string.IsNullOrWhiteSpace(outputPath))
@@ -1370,6 +1382,7 @@ public sealed partial class Playfield
         if (musicBytes is not { Length: > 0 })
             throw new InvalidOperationException("Import the full song audio before exporting a preview video.");
 
+        ReportEditorExportProgress(0.08, "PREPARING PREVIEW VIDEO", "Loading artwork and audio");
         var albumBytes = GetEditorPreviewVideoAlbumBytes();
         if (albumBytes is not { Length: > 0 })
             throw new InvalidOperationException("Set an album cover in MEDIA before exporting a preview video.");
@@ -1377,6 +1390,7 @@ public sealed partial class Playfield
         if (!TryReadSavedEditorPreviewVideoRange(out var startSeconds, out var endSeconds, out var validationMessage))
             throw new InvalidOperationException(validationMessage);
 
+        ReportEditorExportProgress(0.10, "ANALYZING PREVIEW AUDIO", "Preparing visualizer animation");
         var clipDuration = endSeconds - startSeconds;
         var fadeSeconds = GetEditorPreviewFadeDurationSeconds(clipDuration);
         var fadeOutStart = Math.Max(0, clipDuration - fadeSeconds);
@@ -1416,6 +1430,7 @@ public sealed partial class Playfield
             ? BuildEditorPreviewVideoImagePulseZoomExpression(startSeconds, clipDuration, fadeSeconds,
                 volumePercent, imagePulse, visualizerGain, visualizerFftSize, frameRate)
             : null;
+        ReportEditorExportProgress(0.19, "PREPARING VIDEO ENCODER", "Configuring visualizer layers");
         var coverFilter = $"scale={outputSize}:{outputSize}:force_original_aspect_ratio=decrease," +
             $"pad={outputSize}:{outputSize}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1";
         if (!string.IsNullOrWhiteSpace(pulseZoomExpression))
@@ -1459,6 +1474,7 @@ public sealed partial class Playfield
             File.WriteAllBytes(musicPath, musicBytes);
             File.WriteAllText(filterScriptPath, filter, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
+            ReportEditorExportProgress(0.22, "RENDERING VISUALIZER", "Preparing video frames");
             RunEditorPreviewFfmpegWithVisualizerFrames(ffmpeg, new[]
             {
                 "-hide_banner", "-loglevel", "error", "-y",
@@ -1481,6 +1497,7 @@ public sealed partial class Playfield
                 fadeSeconds, volumePercent, visualizerBarCount, visualizerHeight, visualizerGap,
                 visualizerGain, visualizerFftSize, frameRate));
 
+            ReportEditorExportProgress(0.91, "FINALIZING PREVIEW VIDEO", "Checking encoded video");
             if (!File.Exists(renderedPath) || new FileInfo(renderedPath).Length == 0)
                 throw new InvalidDataException("FFmpeg did not produce a preview video.");
 
@@ -1490,6 +1507,7 @@ public sealed partial class Playfield
                 throw new InvalidOperationException("The selected output folder is invalid.");
             Directory.CreateDirectory(outputDirectory);
             File.Copy(renderedPath, fullOutputPath, overwrite: true);
+            ReportEditorExportProgress(0.98, "FINALIZING PREVIEW VIDEO", Path.GetFileName(fullOutputPath));
             _statusMessage = $"Preview video exported ({FormatEditorPreviewTimestamp(clipDuration)}).";
         }
         finally
@@ -1511,6 +1529,12 @@ public sealed partial class Playfield
 
         for (var frameIndex = 0; frameIndex < frameCount; frameIndex++)
         {
+            if (frameIndex == 0 || frameIndex % Math.Max(1, frameRate / 2) == 0 || frameIndex == frameCount - 1)
+            {
+                var fraction = (frameIndex + 1) / (double)frameCount;
+                ReportEditorExportProgress(0.10 + 0.08 * fraction, "ANALYZING PREVIEW AUDIO",
+                    $"Analyzing {frameIndex + 1:N0}/{frameCount:N0} frames");
+            }
             var clipElapsed = Math.Min(frameIndex / (double)frameRate, clipDuration);
             var sourceSeconds = startSeconds + clipElapsed;
             if (!_audio.TryGetSpectrumBands(sourceSeconds, fftSize, gain, spectrum))
@@ -1560,6 +1584,12 @@ public sealed partial class Playfield
 
         for (var frameIndex = 0; frameIndex < frameCount; frameIndex++)
         {
+            if (frameIndex == 0 || frameIndex % Math.Max(1, frameRate / 2) == 0 || frameIndex == frameCount - 1)
+            {
+                var fraction = (frameIndex + 1) / (double)frameCount;
+                ReportEditorExportProgress(0.22 + 0.58 * fraction, "RENDERING VISUALIZER",
+                    $"Frame {frameIndex + 1:N0}/{frameCount:N0}");
+            }
             Array.Clear(frameBytes);
             var clipElapsed = Math.Min(frameIndex / (double)frameRate, clipDuration);
             var sourceSeconds = startSeconds + clipElapsed;
@@ -1675,6 +1705,70 @@ public sealed partial class Playfield
         return null;
     }
 
+    private bool RequestEditorPreviewSave()
+    {
+        if (_chart is null || !_chartEditorMode)
+            return false;
+
+        var duration = EditorPreviewSourceDurationSeconds;
+        if (_audio.IsLoading)
+            throw new InvalidOperationException("Music is still being prepared. Preview controls will be available shortly.");
+        if (duration <= 0)
+            throw new InvalidOperationException("Import the full song audio before creating a preview.");
+        if (!TryReadEditorPreviewRange(out var startSeconds, out var endSeconds, out var validationMessage,
+                extendEndWhenStartPassesIt: _editorPreviewFocusedField == 0))
+            throw new InvalidOperationException(validationMessage);
+
+        StopEditorPreviewSelectionPlayback();
+        StopEditorPreviewPlayback();
+        if (EditorPreviewSaveRequested is null)
+            return SaveEditorPreview();
+
+        _editorPreviewDialogMessage = "Saving music preview…";
+        _statusMessage = "Saving music preview…";
+        EditorPreviewSaveRequested.Invoke(startSeconds, endSeconds);
+        return true;
+    }
+
+    internal void CompleteEditorPreviewSave(double startSeconds, double endSeconds, byte[] bakedBytes,
+        string? targetDirectory, string? assetWriteWarning)
+    {
+        if (_chart is null || !_chartEditorMode)
+            throw new InvalidOperationException("The chart editor closed before the preview could be committed.");
+
+        _editorPreviewStartSeconds = startSeconds;
+        _editorPreviewEndSeconds = endSeconds;
+        CommitEditorPreviewRangeToChart();
+        _editorSharedPreviewBytes = bakedBytes;
+        InvalidateEditorSavedPreviewDuration();
+        _chart.PreviewPath = "preview.opus";
+        SyncSharedEditorMetadataToDifficultyStates();
+        StoreActiveEditorDifficulty();
+        MarkEditorDirty(auxiliaryChange: true);
+
+        _editorPreviewStartSeconds = startSeconds;
+        _editorPreviewEndSeconds = endSeconds;
+        _editorPreviewPlayheadSeconds = startSeconds;
+        SyncEditorPreviewTimeTexts();
+        _editorPreviewPlaybackDurationSeconds = Math.Max(0.0, endSeconds - startSeconds);
+        _editorPreviewDialogMessage = assetWriteWarning is null
+            ? string.IsNullOrWhiteSpace(targetDirectory)
+                ? $"Saved preview in memory ({FormatEditorPreviewTimestamp(startSeconds)}–{FormatEditorPreviewTimestamp(endSeconds)}). It will be included on export."
+                : $"Saved preview.opus ({FormatEditorPreviewTimestamp(startSeconds)}–{FormatEditorPreviewTimestamp(endSeconds)})."
+            : $"Saved preview in memory. It will be included on export; writing beside the source failed: {assetWriteWarning}";
+        _statusMessage = assetWriteWarning is null
+            ? string.IsNullOrWhiteSpace(targetDirectory)
+                ? "Music preview saved in memory and will be included on export."
+                : "Music preview saved."
+            : "Music preview saved in memory; writing beside the source failed. See the preview editor for details.";
+    }
+
+    internal void FailEditorPreviewSave(Exception exception)
+    {
+        _editorPreviewDialogMessage = $"Could not save music preview: {exception.Message}";
+        _statusMessage = "Could not save music preview. See the preview editor for details.";
+    }
+
     private bool SaveEditorPreview()
     {
         if (_chart is null || !_chartEditorMode)
@@ -1692,18 +1786,6 @@ public sealed partial class Playfield
         StopEditorPreviewSelectionPlayback();
         StopEditorPreviewPlayback();
         var bakedBytes = CreateBakedEditorPreviewBytes(startSeconds, endSeconds);
-
-        // SAVE is the only action that commits the selected range to chart metadata.
-        // Do this only after the preview audio was generated successfully.
-        _editorPreviewStartSeconds = startSeconds;
-        _editorPreviewEndSeconds = endSeconds;
-        CommitEditorPreviewRangeToChart();
-
-        // This is the only action that writes the preview beside the source.
-        // Until SAVE is pressed, generated playback remains temporary only.
-        _editorSharedPreviewBytes = bakedBytes;
-        InvalidateEditorSavedPreviewDuration();
-        _chart.PreviewPath = "preview.opus";
         string? assetWriteWarning = null;
         var targetDirectory = GetEditorPreviewAssetDirectory();
         if (!string.IsNullOrWhiteSpace(targetDirectory))
@@ -1719,24 +1801,7 @@ public sealed partial class Playfield
             }
         }
 
-        SyncSharedEditorMetadataToDifficultyStates();
-        StoreActiveEditorDifficulty();
-        MarkEditorDirty(auxiliaryChange: true);
-        _editorPreviewStartSeconds = startSeconds;
-        _editorPreviewEndSeconds = endSeconds;
-        _editorPreviewPlayheadSeconds = startSeconds;
-        SyncEditorPreviewTimeTexts();
-        _editorPreviewPlaybackDurationSeconds = Math.Max(0.0, endSeconds - startSeconds);
-        _editorPreviewDialogMessage = assetWriteWarning is null
-            ? string.IsNullOrWhiteSpace(targetDirectory)
-                ? $"Saved preview in memory ({FormatEditorPreviewTimestamp(startSeconds)}–{FormatEditorPreviewTimestamp(endSeconds)}). It will be included on export."
-                : $"Saved preview.opus ({FormatEditorPreviewTimestamp(startSeconds)}–{FormatEditorPreviewTimestamp(endSeconds)})."
-            : $"Saved preview in memory. It will be included on export; writing beside the source failed: {assetWriteWarning}";
-        _statusMessage = assetWriteWarning is null
-            ? string.IsNullOrWhiteSpace(targetDirectory)
-                ? "Music preview saved in memory and will be included on export."
-                : "Music preview saved."
-            : "Music preview saved in memory; writing beside the source failed. See the preview editor for details.";
+        CompleteEditorPreviewSave(startSeconds, endSeconds, bakedBytes, targetDirectory, assetWriteWarning);
         return true;
     }
 
@@ -2406,7 +2471,7 @@ public sealed partial class Playfield
                     _editorPreviewDialogMessage = "Invalid time was discarded; the previous value was kept.";
                 }
             }
-            try { SaveEditorPreview(); }
+            try { RequestEditorPreviewSave(); }
             catch (Exception ex)
             {
                 _editorPreviewDialogMessage = $"Could not save music preview: {ex.Message}";

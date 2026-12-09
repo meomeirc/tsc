@@ -3,6 +3,8 @@ using System.Text;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
 using System.Globalization;
+using System.Threading;
+using System.Threading.Tasks;
 using TSC.Rendering;
 using TSC.Ares;
 using TSC.Input;
@@ -65,6 +67,22 @@ public sealed class Game1 : Game
     private Playfield? _playfield;
     private SongSelectMenu? _songSelect;
     private SkinRuntime? _transitionRuntime;
+
+    private sealed record EditorExportProgressSnapshot(double Progress, string Stage, string Item);
+    private bool _editorExportActive;
+    private Task<Exception?>? _editorExportTask;
+    private Action<Playfield>? _editorExportPendingAction;
+    private Playfield? _editorExportPendingPlayfield;
+    private EditorExportProgressSnapshot? _editorExportProgress;
+    private string _editorExportTitle = "EXPORTING";
+    private string _editorExportSuccessMessage = "Export completed.";
+    private string _editorExportErrorPrefix = "Export failed";
+    private string _editorExportErrorDialogTitle = "Chart Export";
+    private double _editorExportCompletionRemaining;
+    private bool _editorExportCompletionStarted;
+    private Exception? _editorExportFailure;
+    private Action<Playfield>? _editorExportOnSuccess;
+    private Action<Playfield, Exception>? _editorExportOnFailure;
     private SkinRuntime? _mainMenuRuntime;
     private SkinRuntime? _editorMenuRuntime;
     private SkinRuntime? _settingsMenuRuntime;
@@ -689,10 +707,13 @@ public sealed class Game1 : Game
         // on the game thread. Process it before gameplay/UI can play another sound.
         var recoveryPlayfield = _playfield;
 #if !TSC_ANDROID && !TSC_NATIVE_BACKEND
-        Func<bool>? prepareSongAudio = recoveryPlayfield is null ? null : recoveryPlayfield.PrepareAudioForDeviceReset;
-        Action? suspendSongAudio = recoveryPlayfield is null ? null : recoveryPlayfield.SuspendAudioForDeviceReset;
-        Action? restoreSongAudio = recoveryPlayfield is null ? null : recoveryPlayfield.RestoreAudioAfterDeviceReset;
-        OpenALAudioDeviceRecovery.ProcessPendingRecovery(prepareSongAudio, suspendSongAudio, restoreSongAudio);
+        if (!_editorExportActive)
+        {
+            Func<bool>? prepareSongAudio = recoveryPlayfield is null ? null : recoveryPlayfield.PrepareAudioForDeviceReset;
+            Action? suspendSongAudio = recoveryPlayfield is null ? null : recoveryPlayfield.SuspendAudioForDeviceReset;
+            Action? restoreSongAudio = recoveryPlayfield is null ? null : recoveryPlayfield.RestoreAudioAfterDeviceReset;
+            OpenALAudioDeviceRecovery.ProcessPendingRecovery(prepareSongAudio, suspendSongAudio, restoreSongAudio);
+        }
 #endif
 
         var keyboard = Keyboard.GetState();
@@ -713,6 +734,15 @@ public sealed class Game1 : Game
 #if DEBUG
         FrameLoopDiagnostics.EndUpdateStage(FrameLoopDiagnostics.UpdateStage.InputAndPlatform, inputAndPlatformStart);
 #endif
+
+        if (_editorExportActive)
+        {
+            UpdateEditorExportOverlay(gameTime);
+            _previousKeyboard = inputActive ? keyboard : Keyboard.GetState();
+            base.Update(gameTime);
+            StartPendingEditorExportTask();
+            return;
+        }
 
         if (_transitionPhase != TransitionPhase.None)
         {
@@ -1040,6 +1070,13 @@ public sealed class Game1 : Game
 #if TSC_ANDROID
         ResetDisplayViewport();
 #endif
+        if (_editorExportActive)
+        {
+            DrawEditorExportOverlayFrame();
+            base.Draw(gameTime);
+            return;
+        }
+
         if (_transitionPhase != TransitionPhase.None)
         {
             DrawTransitionFrame(gameTime);
@@ -1155,6 +1192,14 @@ public sealed class Game1 : Game
     {
         if (Interlocked.Exchange(ref _pendingNativeWindowCloseRequest, 0) == 0)
             return;
+
+        // Export workers own the Playfield until they finish. Defer window-close
+        // checkpointing so it cannot serialize or dispose the editor concurrently.
+        if (_editorExportActive)
+        {
+            Interlocked.Exchange(ref _pendingNativeWindowCloseRequest, 1);
+            return;
+        }
 
         if (_playfield is { ChartEditorMode: true })
         {
@@ -1471,6 +1516,242 @@ public sealed class Game1 : Game
         GraphicsDevice.SetRenderTarget(null);
         ResetDisplayViewport();
         GraphicsDevice.Clear(new Color(9, 12, 18));
+    }
+
+    private void StartEditorExport(
+        string title,
+        string? item,
+        string successMessage,
+        string errorPrefix,
+        string errorDialogTitle,
+        Action<Playfield> exportAction,
+        Action<Playfield>? onSuccess = null,
+        Action<Playfield, Exception>? onFailure = null)
+    {
+        if (_editorExportActive)
+            return;
+        var playfield = _playfield;
+        if (playfield?.Chart is null || !_chartEditorMode)
+            return;
+
+        _editorExportTitle = string.IsNullOrWhiteSpace(title) ? "EXPORTING" : title;
+        _editorExportSuccessMessage = successMessage;
+        _editorExportErrorPrefix = errorPrefix;
+        _editorExportErrorDialogTitle = errorDialogTitle;
+        _editorExportOnSuccess = onSuccess;
+        _editorExportOnFailure = onFailure;
+        _editorExportFailure = null;
+        _editorExportCompletionStarted = false;
+        _editorExportCompletionRemaining = 0.0;
+        Volatile.Write(ref _editorExportProgress,
+            new EditorExportProgressSnapshot(0.01, "PREPARING", item ?? string.Empty));
+        playfield.SetEditorExportProgressReporter(ReportEditorExportProgress);
+        _editorExportActive = true;
+
+        // Start the worker on the next game update, after the current Playfield.Update
+        // and its UI callback stack have fully returned. Starting Task.Run directly
+        // from an editor button callback can otherwise race the tail of that update.
+        _editorExportPendingPlayfield = playfield;
+        _editorExportPendingAction = exportAction;
+        _editorExportTask = null;
+    }
+
+    private void ReportEditorExportProgress(double progress, string stage, string item)
+    {
+        var previous = Volatile.Read(ref _editorExportProgress);
+        var bounded = Math.Clamp(double.IsFinite(progress) ? progress : 0.0, 0.0, 1.0);
+        if (previous is not null)
+            bounded = Math.Max(previous.Progress, bounded);
+        Volatile.Write(ref _editorExportProgress, new EditorExportProgressSnapshot(
+            bounded,
+            string.IsNullOrWhiteSpace(stage) ? _editorExportTitle : stage.Trim(),
+            item?.Trim() ?? string.Empty));
+    }
+
+    private void StartPendingEditorExportTask()
+    {
+        if (_editorExportTask is not null || _editorExportPendingAction is not { } pendingAction ||
+            _editorExportPendingPlayfield is not { } pendingPlayfield)
+            return;
+
+        _editorExportPendingAction = null;
+        _editorExportPendingPlayfield = null;
+        var initialItem = Volatile.Read(ref _editorExportProgress)?.Item ?? string.Empty;
+        _editorExportTask = Task.Run(() =>
+        {
+            try
+            {
+                ReportEditorExportProgress(0.02, "PREPARING", initialItem);
+                pendingAction(pendingPlayfield);
+                ReportEditorExportProgress(0.97, "FINALIZING", initialItem);
+                return (Exception?)null;
+            }
+            catch (Exception ex)
+            {
+                return ex;
+            }
+        });
+    }
+
+    private void UpdateEditorExportOverlay(GameTime gameTime)
+    {
+        var dt = Math.Clamp(gameTime.ElapsedGameTime.TotalSeconds, 0.0, 0.1);
+        var task = _editorExportTask;
+        if (!_editorExportCompletionStarted && task is { IsCompleted: true })
+        {
+            _editorExportFailure = task.GetAwaiter().GetResult();
+            _editorExportCompletionStarted = true;
+            _editorExportCompletionRemaining = _editorExportFailure is null ? 0.45 : 1.8;
+            Volatile.Write(ref _editorExportProgress, _editorExportFailure is null
+                ? new EditorExportProgressSnapshot(1.0, "COMPLETE", _editorExportTitle)
+                : new EditorExportProgressSnapshot(
+                    Volatile.Read(ref _editorExportProgress)?.Progress ?? 0.0,
+                    "EXPORT FAILED",
+                    _editorExportFailure.Message));
+        }
+
+        if (_editorExportCompletionStarted)
+        {
+            _editorExportCompletionRemaining -= dt;
+            if (_editorExportCompletionRemaining <= 0.0)
+                CompleteEditorExportOnMainThread();
+        }
+
+        var progress = Volatile.Read(ref _editorExportProgress) ??
+            new EditorExportProgressSnapshot(0.0, _editorExportTitle, string.Empty);
+        if (_transitionRuntime is { IsLoaded: true })
+        {
+            _transitionRuntime.UpdateTransitionState(
+                "hold", 1.0, 0.0, 0.0,
+                ScreenName(_startupScreen), ScreenName(_startupScreen), "editor_export",
+                targetReady: false, targetLoading: true,
+                targetProgress: progress.Progress, targetStage: progress.Stage,
+                targetItem: progress.Item,
+                error: _editorExportFailure?.Message);
+            _transitionRuntime.Update(dt);
+        }
+    }
+
+    private void CompleteEditorExportOnMainThread()
+    {
+        var playfield = _playfield;
+        var failure = _editorExportFailure;
+        var successCallback = _editorExportOnSuccess;
+        var failureCallback = _editorExportOnFailure;
+        var showFailureDialog = failure is not null &&
+            string.Equals(_editorExportErrorDialogTitle, "Preview Video Export", StringComparison.Ordinal);
+
+        // Completion callbacks may commit editor metadata or dirty-state changes.
+        // They must run here, on the game thread, never on the worker.
+        if (playfield is not null)
+        {
+            try
+            {
+                if (failure is null)
+                    successCallback?.Invoke(playfield);
+                else
+                    failureCallback?.Invoke(playfield, failure);
+            }
+            catch (Exception callbackException)
+            {
+                failure = callbackException;
+                _editorExportFailure = callbackException;
+                showFailureDialog = false;
+            }
+        }
+
+        playfield?.SetEditorExportProgressReporter(null);
+        if (failure is null)
+        {
+            playfield?.SetStatusMessage(_editorExportSuccessMessage);
+            _errorMessage = null;
+        }
+        else
+        {
+            var message = $"{_editorExportErrorPrefix}: {failure.Message}";
+            _errorMessage = message;
+            playfield?.SetStatusMessage(message);
+        }
+
+        _editorExportActive = false;
+        _editorExportTask = null;
+        _editorExportPendingAction = null;
+        _editorExportPendingPlayfield = null;
+        _editorExportFailure = null;
+        _editorExportOnSuccess = null;
+        _editorExportOnFailure = null;
+        _editorExportCompletionStarted = false;
+        _editorExportCompletionRemaining = 0.0;
+        Volatile.Write(ref _editorExportProgress, null);
+
+        // Close the loading overlay before showing a native error dialog.
+        if (showFailureDialog && failure is not null)
+        {
+            ShowNativeMessageBox($"{_editorExportErrorPrefix}: {failure.Message}",
+                _editorExportErrorDialogTitle, System.Windows.Forms.MessageBoxButtons.OK,
+                System.Windows.Forms.MessageBoxIcon.Error);
+        }
+    }
+
+    private void DrawEditorExportOverlayFrame()
+    {
+        GraphicsDevice.SetRenderTarget(null);
+        ResetDisplayViewport();
+        GraphicsDevice.Clear(Color.Black);
+
+        var width = GraphicsDevice.Viewport.Width;
+        var height = GraphicsDevice.Viewport.Height;
+        var transitionRendered = false;
+        if (_transitionRuntime is { IsLoaded: true })
+        {
+            var progress = Volatile.Read(ref _editorExportProgress) ??
+                new EditorExportProgressSnapshot(0.0, _editorExportTitle, string.Empty);
+            _transitionRuntime.UpdateTransitionState(
+                "hold", 1.0, 0.0, 0.0,
+                ScreenName(_startupScreen), ScreenName(_startupScreen), "editor_export",
+                targetReady: false, targetLoading: true,
+                targetProgress: progress.Progress, targetStage: progress.Stage,
+                targetItem: progress.Item,
+                error: _editorExportFailure?.Message);
+            _transitionRuntime.UpdateScreen(width, height);
+            transitionRendered = _transitionRuntime.RenderDrawCommands(
+                _startupSpriteBatch!, _startupPixel!, _font!, width, height);
+        }
+
+        if (!transitionRendered)
+            DrawFallbackEditorExportOverlay(width, height);
+    }
+
+    private void DrawFallbackEditorExportOverlay(int width, int height)
+    {
+        if (_font is null || _startupPixel is null || _startupSpriteBatch is null)
+            return;
+        var state = Volatile.Read(ref _editorExportProgress) ??
+            new EditorExportProgressSnapshot(0.0, _editorExportTitle, string.Empty);
+        _startupSpriteBatch.Begin(samplerState: SamplerState.LinearClamp, blendState: BlendState.AlphaBlend);
+        void DrawCentered(string text, float y, Color color)
+        {
+            var size = UnicodeTextRenderer.MeasureString(_font, text);
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, text,
+                new Vector2(Math.Max(0f, (width - size.X) * 0.5f), y), color);
+        }
+        DrawCentered("CHART EDITOR", height * 0.5f - 92f, new Color(138, 138, 138));
+        DrawCentered(state.Stage, height * 0.5f - 55f, Color.White);
+        var barWidth = Math.Max(120, (int)Math.Round(width * 0.42));
+        const int barHeight = 14;
+        var barX = (width - barWidth) / 2;
+        var barY = (int)(height * 0.5f);
+        _startupSpriteBatch.Draw(_startupPixel, new Rectangle(barX, barY, barWidth, barHeight), new Color(38, 38, 38));
+        var fillWidth = (int)Math.Round(barWidth * Math.Clamp(state.Progress, 0.0, 1.0));
+        if (fillWidth > 0)
+            _startupSpriteBatch.Draw(_startupPixel, new Rectangle(barX, barY, Math.Min(barWidth, fillWidth), barHeight), Color.White);
+        DrawCentered($"{Math.Clamp((int)Math.Round(state.Progress * 100.0), 0, 100)}%", barY + 22f, Color.White);
+        if (!string.IsNullOrWhiteSpace(state.Item))
+        {
+            var item = state.Item.Length > 90 ? state.Item[^90..] : state.Item;
+            DrawCentered(item, barY + 54f, new Color(138, 138, 138));
+        }
+        _startupSpriteBatch.End();
     }
 
     private void DrawTransitionFrame(GameTime gameTime)
@@ -5816,6 +6097,7 @@ public sealed class Game1 : Game
                         _chartEditorLoadPlayfield.ImportEditorSongRequested += HandleImportEditorSongRequested;
                         _chartEditorLoadPlayfield.EditorMediaPickRequested += HandleEditorMediaPickRequested;
                         _chartEditorLoadPlayfield.EditorPreviewVideoExportRequested += HandleEditorPreviewVideoExportRequested;
+                        _chartEditorLoadPlayfield.EditorPreviewSaveRequested += HandleEditorPreviewSaveRequested;
                         _chartEditorLoadPlayfield.EditorExitRequested += HandleEditorExitRequested;
                         _chartEditorLoadPlayfield.EditorSettingsRequested += HandleEditorSettingsRequested;
                     }
@@ -6211,9 +6493,13 @@ public sealed class Game1 : Game
                 return;
 
             var outputPath = Path.ChangeExtension(dialog.FileName, ".mp4");
-            _playfield.ExportEditorPreviewVideo(outputPath);
-            _errorMessage = null;
-            _playfield.SetStatusMessage($"Exported preview video: {outputPath}");
+            StartEditorExport(
+                "EXPORTING PREVIEW VIDEO",
+                Path.GetFileName(outputPath),
+                $"Exported preview video: {outputPath}",
+                "Could not export preview video",
+                "Preview Video Export",
+                playfield => playfield.ExportEditorPreviewVideo(outputPath));
         }
         catch (Exception ex)
         {
@@ -6222,6 +6508,46 @@ public sealed class Game1 : Game
             ShowNativeMessageBox(_errorMessage, "Preview Video Export", System.Windows.Forms.MessageBoxButtons.OK,
                 System.Windows.Forms.MessageBoxIcon.Error);
         }
+    }
+
+    private void HandleEditorPreviewSaveRequested(double startSeconds, double endSeconds)
+    {
+        var playfield = _playfield;
+        if (playfield?.Chart is null || !_chartEditorMode)
+            return;
+
+        // Resolve the source directory on the main thread before the worker starts.
+        // The background operation only performs audio conversion and file I/O;
+        // editor metadata is committed by the completion callback on the game thread.
+        var targetDirectory = playfield.GetEditorPreviewAssetDirectoryForExport();
+        byte[]? bakedBytes = null;
+        string? assetWriteWarning = null;
+        StartEditorExport("SAVING MUSIC PREVIEW", "preview.opus",
+            "Music preview saved.", "Could not save music preview", "Preview Audio",
+            exportPlayfield =>
+            {
+                var generatedBytes = exportPlayfield.CreateBakedEditorPreviewBytesForExport(startSeconds, endSeconds);
+                bakedBytes = generatedBytes;
+                if (!string.IsNullOrWhiteSpace(targetDirectory))
+                {
+                    try
+                    {
+                        Directory.CreateDirectory(targetDirectory);
+                        File.WriteAllBytes(Path.Combine(targetDirectory, "preview.opus"), generatedBytes);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+                    {
+                        assetWriteWarning = ex.Message;
+                    }
+                }
+            },
+            onSuccess: exportPlayfield =>
+            {
+                if (bakedBytes is null)
+                    throw new InvalidDataException("Preview audio generation completed without output data.");
+                exportPlayfield.CompleteEditorPreviewSave(startSeconds, endSeconds, bakedBytes, targetDirectory, assetWriteWarning);
+            },
+            onFailure: (exportPlayfield, exception) => exportPlayfield.FailEditorPreviewSave(exception));
     }
 
     private void HandleEditorMediaPickRequested(string field)
@@ -6490,9 +6816,9 @@ public sealed class Game1 : Game
             var outputPath = ResolveDifficultyOutputPath(dialog.FileName, defaultFileName, "TSC chart");
             if (outputPath is null)
                 return;
-            _playfield.SaveEditorChartAsTsc(outputPath, writeSongJsonSidecar: false);
-            _errorMessage = null;
-            _playfield.SetStatusMessage($"Exported TSC only: {outputPath}");
+            StartEditorExport("EXPORTING TSC CHART", Path.GetFileName(outputPath),
+                $"Exported TSC only: {outputPath}", "Could not export TSC only", "Chart Export",
+                playfield => playfield.SaveEditorChartAsTsc(outputPath, writeSongJsonSidecar: false));
         }
         catch (Exception ex)
         {
@@ -6517,9 +6843,9 @@ public sealed class Game1 : Game
             if (ShowNativeDialog(dialog) != System.Windows.Forms.DialogResult.OK || string.IsNullOrWhiteSpace(dialog.FileName))
                 return;
             var output = Path.ChangeExtension(dialog.FileName, ".json");
-            _playfield.SaveEditorSongJson(output);
-            _errorMessage = null;
-            _playfield.SetStatusMessage($"Exported JSON: {output}");
+            StartEditorExport("EXPORTING SONG JSON", Path.GetFileName(output),
+                $"Exported JSON: {output}", "Could not export JSON", "Chart Export",
+                playfield => playfield.SaveEditorSongJson(output));
         }
         catch (Exception ex)
         {
@@ -6544,9 +6870,9 @@ public sealed class Game1 : Game
             if (ShowNativeDialog(dialog) != System.Windows.Forms.DialogResult.OK || string.IsNullOrWhiteSpace(dialog.FileName))
                 return;
             var output = Path.ChangeExtension(dialog.FileName, ".zip");
-            _playfield.SaveEditorChartAsTscZip(output);
-            _errorMessage = null;
-            _playfield.SetStatusMessage($"Exported TSC ZIP: {output}");
+            StartEditorExport("PACKAGING TSC ZIP", Path.GetFileName(output),
+                $"Exported TSC ZIP: {output}", "Could not export TSC ZIP", "Chart Export",
+                playfield => playfield.SaveEditorChartAsTscZip(output));
         }
         catch (Exception ex)
         {
@@ -6580,9 +6906,9 @@ public sealed class Game1 : Game
             var outputPath = ResolveDifficultyOutputPath(dialog.FileName, aresDefaultName, "ARES chart");
             if (outputPath is null)
                 return;
-            _playfield.SaveEditorChartAsAres(outputPath);
-            _errorMessage = null;
-            _playfield.SetStatusMessage($"Exported ARES: {outputPath}");
+            StartEditorExport("EXPORTING ARES CHART", Path.GetFileName(outputPath),
+                $"Exported ARES: {outputPath}", "Could not export ARES", "Chart Export",
+                playfield => playfield.SaveEditorChartAsAres(outputPath));
         }
         catch (Exception ex)
         {
@@ -6605,9 +6931,9 @@ public sealed class Game1 : Game
             };
             if (ShowNativeDialog(dialog) != System.Windows.Forms.DialogResult.OK || string.IsNullOrWhiteSpace(dialog.FileName)) return;
             var output = Path.ChangeExtension(dialog.FileName, ".tsts");
-            _playfield.SaveEditorChartAsTsts(output);
-            _errorMessage = null;
-            _playfield.SetStatusMessage($"Exported TSTS bundle: {output}");
+            StartEditorExport("PACKAGING TSTS BUNDLE", Path.GetFileName(output),
+                $"Exported TSTS bundle: {output}", "Could not export TSTS bundle", "Chart Export",
+                playfield => playfield.SaveEditorChartAsTsts(output));
         }
         catch (Exception ex)
         {
@@ -6635,16 +6961,20 @@ public sealed class Game1 : Game
             if (!string.IsNullOrWhiteSpace(bundlePath))
             {
                 if (string.Equals(Path.GetExtension(bundlePath), ".tsts", StringComparison.OrdinalIgnoreCase))
-                    _playfield.SaveEditorChartAsTsts(bundlePath, adoptOutputAsSource: true);
+                {
+                    StartEditorExport("QUICK SAVING TSTS BUNDLE", Path.GetFileName(bundlePath),
+                        $"Quick-saved bundle: {bundlePath}", "Quick Save failed", "Chart Export",
+                        playfield => playfield.SaveEditorChartAsTsts(bundlePath, adoptOutputAsSource: true));
+                    return;
+                }
 #if TSC_PUBLISH
-                else
-                    throw new InvalidOperationException("Quick Save cannot write an FPK bundle in this publish build. Use Export ARES or TSC ZIP instead.");
+                throw new InvalidOperationException("Quick Save cannot write an FPK bundle in this publish build. Use Export ARES or TSC ZIP instead.");
 #else
-                else
-                    _playfield.SaveEditorChartAsFpk(bundlePath, adoptOutputAsSource: true);
-#endif
-                _playfield.SetStatusMessage($"Quick-saved bundle: {bundlePath}");
+                StartEditorExport("QUICK SAVING FPK BUNDLE", Path.GetFileName(bundlePath),
+                    $"Quick-saved bundle: {bundlePath}", "Quick Save failed", "Chart Export",
+                    playfield => playfield.SaveEditorChartAsFpk(bundlePath, adoptOutputAsSource: true));
                 return;
+#endif
             }
 
             var source = _playfield.CurrentEditorSourcePath;
@@ -6663,11 +6993,21 @@ public sealed class Game1 : Game
             if (canSaveToDifficultyPath && !source!.Contains("TSC-TSTS-", StringComparison.OrdinalIgnoreCase))
             {
                 var ext = sourceExtension;
-                if (ext.Equals(".tsc", StringComparison.OrdinalIgnoreCase)) _playfield.SaveEditorChartAsTsc(source!, adoptOutputAsSource: true);
-                else if (ext.Equals(".ares", StringComparison.OrdinalIgnoreCase)) _playfield.SaveEditorChartAsAres(source!, adoptOutputAsSource: true);
-                else throw new InvalidOperationException("Quick Save does not support this source file type.");
-                _playfield.SetStatusMessage($"Quick-saved: {source}");
-                return;
+                if (ext.Equals(".tsc", StringComparison.OrdinalIgnoreCase))
+                {
+                    StartEditorExport("QUICK SAVING TSC CHART", Path.GetFileName(source),
+                        $"Quick-saved: {source}", "Quick Save failed", "Chart Export",
+                        playfield => playfield.SaveEditorChartAsTsc(source!, adoptOutputAsSource: true));
+                    return;
+                }
+                if (ext.Equals(".ares", StringComparison.OrdinalIgnoreCase))
+                {
+                    StartEditorExport("QUICK SAVING ARES CHART", Path.GetFileName(source),
+                        $"Quick-saved: {source}", "Quick Save failed", "Chart Export",
+                        playfield => playfield.SaveEditorChartAsAres(source!, adoptOutputAsSource: true));
+                    return;
+                }
+                throw new InvalidOperationException("Quick Save does not support this source file type.");
             }
 
             using var dialog = new System.Windows.Forms.FolderBrowserDialog
@@ -6677,10 +7017,15 @@ public sealed class Game1 : Game
                 ShowNewFolderButton = true
             };
             if (ShowNativeDialog(dialog) != System.Windows.Forms.DialogResult.OK || string.IsNullOrWhiteSpace(dialog.SelectedPath)) return;
-            if (FolderContainsSongData(dialog.SelectedPath))
-                throw new InvalidOperationException("That folder already contains song/chart data. Choose a different folder so another song cannot be overwritten.");
-            _playfield.SaveEditorQuickToFolder(dialog.SelectedPath);
-            _playfield.SetStatusMessage($"Quick-saved song to folder: {dialog.SelectedPath}");
+            var destinationFolder = dialog.SelectedPath;
+            StartEditorExport("QUICK SAVING SONG FOLDER", Path.GetFileName(destinationFolder),
+                $"Quick-saved song to folder: {destinationFolder}", "Quick Save failed", "Chart Export",
+                playfield =>
+                {
+                    if (FolderContainsSongData(destinationFolder))
+                        throw new InvalidOperationException("That folder already contains song/chart data. Choose a different folder so another song cannot be overwritten.");
+                    playfield.SaveEditorQuickToFolder(destinationFolder);
+                });
         }
         catch (Exception ex)
         {
@@ -6709,9 +7054,10 @@ public sealed class Game1 : Game
             };
             if (ShowNativeDialog(dialog) != System.Windows.Forms.DialogResult.OK || string.IsNullOrWhiteSpace(dialog.FileName))
                 return;
-            _playfield.SaveEditorChartAsFpk(dialog.FileName);
-            _errorMessage = null;
-            _playfield.SetStatusMessage($"Exported FPK: {dialog.FileName}");
+            var outputPath = dialog.FileName;
+            StartEditorExport("PACKAGING FPK BUNDLE", Path.GetFileName(outputPath),
+                $"Exported FPK: {outputPath}", "Could not export FPK", "Chart Export",
+                playfield => playfield.SaveEditorChartAsFpk(outputPath));
         }
         catch (Exception ex)
         {
@@ -6809,6 +7155,7 @@ public sealed class Game1 : Game
             _playfield.ImportEditorSongRequested += HandleImportEditorSongRequested;
             _playfield.EditorMediaPickRequested += HandleEditorMediaPickRequested;
             _playfield.EditorPreviewVideoExportRequested += HandleEditorPreviewVideoExportRequested;
+            _playfield.EditorPreviewSaveRequested += HandleEditorPreviewSaveRequested;
             _playfield.EditorExitRequested += HandleEditorExitRequested;
             _playfield.EditorSettingsRequested += HandleEditorSettingsRequested;
             if (!string.IsNullOrWhiteSpace(_pendingFpkPath))

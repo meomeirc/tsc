@@ -1549,7 +1549,7 @@ public sealed partial class Playfield
                     CommitEditorPreviewFocusedTime();
                     if (_editorPreviewFocusedField >= 0) DiscardEditorPreviewFocusedTimeInput();
                 }
-                try { SaveEditorPreview(); }
+                try { RequestEditorPreviewSave(); }
                 catch (Exception ex) { _editorPreviewDialogMessage = ex.Message; _statusMessage = $"Could not save music preview: {ex.Message}"; }
                 return true;
             case "editor.preview.close":

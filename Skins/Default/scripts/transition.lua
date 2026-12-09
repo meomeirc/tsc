@@ -177,8 +177,9 @@ function render()
             local stage = tostring(transition.target_stage or "LOADING")
             local item = tostring(transition.target_item or "")
             local editor_chart_loading = transition.reason == "chart_editor_load"
-            if editor_chart_loading then
-                draw.text("CHART EDITOR", {
+            local editor_exporting = transition.reason == "editor_export"
+            if editor_chart_loading or editor_exporting then
+                draw.text(editor_exporting and "CHART EDITOR EXPORT" or "CHART EDITOR", {
                     parent = "transition_viewport",
                     x = width * 0.5,
                     y = height * 0.5 - 82,

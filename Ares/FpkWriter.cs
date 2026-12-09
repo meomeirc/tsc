@@ -19,25 +19,35 @@ public static class FpkWriter
 
     private sealed record EncodedEntry(string Name, byte[] RawData, byte[] StoredData, byte[] EncryptedName, uint DataPosition);
 
-    public static void Save(string path, IReadOnlyList<FpkWriteEntry> entries, FpkPackage? sourcePackage = null)
+    public static void Save(string path, IReadOnlyList<FpkWriteEntry> entries, FpkPackage? sourcePackage = null,
+        Action<double, string>? progress = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        var bytes = BuildBytes(entries, sourcePackage);
+        var bytes = BuildBytes(entries, sourcePackage, progress);
         var fullPath = Path.GetFullPath(path);
         var directory = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrEmpty(directory))
             Directory.CreateDirectory(directory);
+        progress?.Invoke(0.98, "WRITING FPK FILE");
         File.WriteAllBytes(fullPath, bytes);
+        progress?.Invoke(1.0, "FPK COMPLETE");
     }
 
-    public static byte[] BuildBytes(IReadOnlyList<FpkWriteEntry> entries, FpkPackage? sourcePackage = null)
+    public static byte[] BuildBytes(IReadOnlyList<FpkWriteEntry> entries, FpkPackage? sourcePackage = null,
+        Action<double, string>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(entries);
         if (entries.Count == 0)
             throw new InvalidDataException("An FPK must contain at least one file.");
+        progress?.Invoke(0.02, "VALIDATING FPK ENTRIES");
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var validationIndex = 0;
         foreach (var entry in entries)
         {
+            validationIndex++;
+            if (validationIndex == 1 || validationIndex % 8 == 0 || validationIndex == entries.Count)
+                progress?.Invoke(0.02 + 0.06 * (validationIndex / (double)entries.Count),
+                    $"VALIDATING {validationIndex:N0}/{entries.Count:N0} ENTRIES");
             if (entry is null)
                 throw new InvalidDataException("The FPK contains a null entry.");
             ArgumentException.ThrowIfNullOrWhiteSpace(entry.Name);
@@ -55,8 +65,13 @@ public static class FpkWriter
         var encodedEntries = new List<EncodedEntry>(entries.Count);
         long nextDataPosition = HeaderSize;
 
+        var encodeIndex = 0;
         foreach (var entry in entries)
         {
+            encodeIndex++;
+            if (encodeIndex == 1 || encodeIndex % 4 == 0 || encodeIndex == entries.Count)
+                progress?.Invoke(0.08 + 0.46 * (encodeIndex / (double)entries.Count),
+                    $"COMPRESSING {encodeIndex:N0}/{entries.Count:N0}: {entry.Name}");
             var raw = entry.Data;
             var stored = raw.ToArray();
             if ((option & 0x100) != 0 && raw.Length > 0)
@@ -94,26 +109,39 @@ public static class FpkWriter
         for (var i = 0; i < header.Length; i++)
             BinaryPrimitives.WriteUInt32LittleEndian(output.AsSpan(i * 4, 4), header[i] ^ IntMask);
 
+        progress?.Invoke(0.56, "ASSEMBLING FPK DATA");
         var dataPos = HeaderSize;
+        var copyIndex = 0;
         foreach (var entry in encodedEntries)
         {
+            copyIndex++;
             entry.StoredData.AsSpan().CopyTo(output.AsSpan(dataPos));
             dataPos += entry.StoredData.Length;
+            if (copyIndex == 1 || copyIndex % 8 == 0 || copyIndex == encodedEntries.Count)
+                progress?.Invoke(0.56 + 0.12 * (copyIndex / (double)encodedEntries.Count),
+                    $"ASSEMBLING {copyIndex:N0}/{encodedEntries.Count:N0} ENTRIES");
         }
 
+        progress?.Invoke(0.70, "BUILDING FPK INDEX");
         var indexPos = checked((int)indexPosition);
+        var indexEntry = 0;
         foreach (var entry in encodedEntries)
         {
+            indexEntry++;
             WriteMaskedUInt32(output, ref indexPos, entry.DataPosition);
             WriteMaskedUInt32(output, ref indexPos, checked((uint)entry.RawData.Length));
             WriteMaskedUInt32(output, ref indexPos, checked((uint)entry.StoredData.Length));
             WriteMaskedUInt32(output, ref indexPos, checked((uint)entry.EncryptedName.Length));
             entry.EncryptedName.AsSpan().CopyTo(output.AsSpan(indexPos));
             indexPos += entry.EncryptedName.Length;
+            if (indexEntry == 1 || indexEntry % 8 == 0 || indexEntry == encodedEntries.Count)
+                progress?.Invoke(0.70 + 0.08 * (indexEntry / (double)encodedEntries.Count),
+                    $"INDEXING {indexEntry:N0}/{encodedEntries.Count:N0} ENTRIES");
         }
 
         // Round-trip the generated package before writing it to disk. This checks
         // both the index and the payload transforms against the production reader.
+        progress?.Invoke(0.80, "VERIFYING FPK PACKAGE");
         var parsed = FpkPackage.Parse(output);
         if (parsed.Entries.Count != encodedEntries.Count)
             throw new InvalidDataException("Generated FPK index count did not round-trip.");
@@ -122,6 +150,9 @@ public static class FpkWriter
             var decoded = parsed.Extract(parsed.Entries[i]);
             if (!decoded.AsSpan().SequenceEqual(encodedEntries[i].RawData))
                 throw new InvalidDataException($"Generated FPK entry failed validation: {encodedEntries[i].Name}");
+            if (i == 0 || (i + 1) % 8 == 0 || i == encodedEntries.Count - 1)
+                progress?.Invoke(0.80 + 0.18 * ((i + 1) / (double)encodedEntries.Count),
+                    $"VERIFYING {i + 1:N0}/{encodedEntries.Count:N0} ENTRIES");
         }
 
         return output;
