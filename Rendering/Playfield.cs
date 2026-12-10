@@ -1,4 +1,4 @@
-using TSC;
+﻿using TSC;
 using TSC.Ares;
 using TSC.Input;
 using Microsoft.Xna.Framework;
@@ -7657,6 +7657,18 @@ public sealed partial class Playfield
         // Keep the native track-16 Play End marker aligned whenever an edited
         // metadata field recalculates the Play Tick endpoint.
         AresLoader.SynchronizePlayTickMarker(_chart);
+        if (field is "play_time" or "audio_origin_tick")
+        {
+            // Changing the playable range changes which notes contribute to the
+            // score budget. SynchronizePlayTickMarker also rebuilds Chart.Events,
+            // so refresh the Playfield's derived event list and score lookup now;
+            // otherwise later notes can render but have no score entry/hit effect
+            // until an unrelated edit happens to trigger a full chart refresh.
+            RebuildRenderEventCache();
+            BuildScoreModel();
+            _lastPlayableTick = CalculateLastPlayableTick();
+            _lastPlayableTickReached = false;
+        }
         SyncSharedEditorMetadataToDifficultyStates();
         StoreActiveEditorDifficulty();
         MarkEditorDirty();
@@ -12116,6 +12128,22 @@ public sealed partial class Playfield
         _editorDiagnosticsDirty = true;
         RebuildChartTempoEventsFromTracks();
 
+        // Auto Adjust remaps the track-16 Play End marker along with the later
+        // chart events. Adopt its moved tick before synchronizing the marker from
+        // the chart header; otherwise SynchronizePlayTickMarker would write the
+        // old header tick back over the correctly remapped marker.
+        var playEndMarker = _chartEditorMode
+            ? _chart.FindTrack(16)?.Events
+                .Where(AresLoader.IsPlayTickMarker)
+                .OrderByDescending(ev => ev.Tick)
+                .ThenByDescending(ev => ev.EventIndex)
+                .FirstOrDefault()
+            : null;
+        var playTickAdjustedFromTimeline = playEndMarker is not null &&
+            playEndMarker.Tick != _chart.PlayTick;
+        if (playTickAdjustedFromTimeline && playEndMarker is not null)
+            _chart.PlayTick = playEndMarker.Tick;
+
         // Rebuild links and twin-note metadata from the changed native events.
         // Do not rerun callback reconstruction: reconstructed events already in
         // this in-memory chart must not be duplicated by another reconstruction pass.
@@ -12126,6 +12154,11 @@ public sealed partial class Playfield
         var playRangeAdjusted = _chartEditorMode && ReconcilePlayTickAndPlayTime();
         if (_chartEditorMode)
             AresLoader.SynchronizePlayTickMarker(_chart);
+        if (playTickAdjustedFromTimeline)
+        {
+            MarkEditorDirty(recomputeSavedBaseline: false);
+            StoreActiveEditorDifficulty();
+        }
         if (playRangeAdjusted)
         {
             MarkEditorDirty();
@@ -12146,6 +12179,7 @@ public sealed partial class Playfield
         _projection.SetTempo(_tempo);
         _projection.RebuildPrecomputedNoteMotionPaths();
         _lastPlayableTick = CalculateLastPlayableTick();
+        _lastPlayableTickReached = false;
     }
 
     public void ToggleGameplayPause()
