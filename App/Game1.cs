@@ -1,4 +1,4 @@
-using System.Text.RegularExpressions;
+﻿using System.Text.RegularExpressions;
 using System.Text;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
@@ -70,6 +70,9 @@ public sealed class Game1 : Game
 
     private sealed record EditorExportProgressSnapshot(double Progress, string Stage, string Item);
     private bool _editorExportActive;
+    private bool _editorExportShowTransition = true;
+    private RenderTarget2D? _quickSaveFrozenFrame;
+    private bool _quickSaveFrameCaptureAttempted;
     private Task<Exception?>? _editorExportTask;
     private Action<Playfield>? _editorExportPendingAction;
     private Playfield? _editorExportPendingPlayfield;
@@ -737,10 +740,14 @@ public sealed class Game1 : Game
 
         if (_editorExportActive)
         {
-            UpdateEditorExportOverlay(gameTime);
+            if (_editorExportShowTransition)
+                UpdateEditorExportOverlay(gameTime);
+            else
+                UpdateBackgroundQuickSave();
             _previousKeyboard = inputActive ? keyboard : Keyboard.GetState();
             base.Update(gameTime);
-            StartPendingEditorExportTask();
+            if (_editorExportShowTransition)
+                StartPendingEditorExportTask();
             return;
         }
 
@@ -1072,8 +1079,20 @@ public sealed class Game1 : Game
 #endif
         if (_editorExportActive)
         {
-            DrawEditorExportOverlayFrame();
-            base.Draw(gameTime);
+            if (_editorExportShowTransition)
+            {
+                DrawEditorExportOverlayFrame();
+                base.Draw(gameTime);
+            }
+            else
+            {
+                DrawBackgroundQuickSaveFrame();
+                base.Draw(gameTime);
+                // Capture and display the editor frame before the worker starts.
+                // Quick Save serializes live Playfield state, so the editor's
+                // update/draw path stays paused while the background write runs.
+                StartPendingEditorExportTask();
+            }
             return;
         }
 
@@ -1526,7 +1545,8 @@ public sealed class Game1 : Game
         string errorDialogTitle,
         Action<Playfield> exportAction,
         Action<Playfield>? onSuccess = null,
-        Action<Playfield, Exception>? onFailure = null)
+        Action<Playfield, Exception>? onFailure = null,
+        bool showTransition = true)
     {
         if (_editorExportActive)
             return;
@@ -1540,6 +1560,10 @@ public sealed class Game1 : Game
         _editorExportErrorDialogTitle = errorDialogTitle;
         _editorExportOnSuccess = onSuccess;
         _editorExportOnFailure = onFailure;
+        _editorExportShowTransition = showTransition;
+        _quickSaveFrozenFrame?.Dispose();
+        _quickSaveFrozenFrame = null;
+        _quickSaveFrameCaptureAttempted = false;
         _editorExportFailure = null;
         _editorExportCompletionStarted = false;
         _editorExportCompletionRemaining = 0.0;
@@ -1632,6 +1656,110 @@ public sealed class Game1 : Game
         }
     }
 
+    private void UpdateBackgroundQuickSave()
+    {
+        var task = _editorExportTask;
+        if (task is not { IsCompleted: true })
+            return;
+
+        // Quick Save deliberately has no transition or completion hold. Collect
+        // the worker result and commit its editor-side state immediately on the
+        // game thread once the file operation has finished.
+        _editorExportFailure = task.GetAwaiter().GetResult();
+        _editorExportCompletionStarted = true;
+        Volatile.Write(ref _editorExportProgress, _editorExportFailure is null
+            ? new EditorExportProgressSnapshot(1.0, "COMPLETE", _editorExportTitle)
+            : new EditorExportProgressSnapshot(
+                Volatile.Read(ref _editorExportProgress)?.Progress ?? 0.0,
+                "QUICK SAVE FAILED",
+                _editorExportFailure.Message));
+        CompleteEditorExportOnMainThread();
+    }
+
+    private void DrawBackgroundQuickSaveFrame()
+    {
+        var backBufferWidth = Math.Max(1, GraphicsDevice.PresentationParameters.BackBufferWidth);
+        var backBufferHeight = Math.Max(1, GraphicsDevice.PresentationParameters.BackBufferHeight);
+
+        if (!_quickSaveFrameCaptureAttempted)
+        {
+            _quickSaveFrameCaptureAttempted = true;
+            RenderTarget2D? snapshot = null;
+            try
+            {
+                snapshot = new RenderTarget2D(
+                    GraphicsDevice,
+                    backBufferWidth,
+                    backBufferHeight,
+                    false,
+                    SurfaceFormat.Color,
+                    DepthFormat.None,
+                    0,
+                    RenderTargetUsage.PreserveContents);
+
+                if (_playfield is not null)
+                    _playfield.Draw(snapshot);
+                else
+                {
+                    GraphicsDevice.SetRenderTarget(snapshot);
+                    GraphicsDevice.Viewport = new Viewport(0, 0, backBufferWidth, backBufferHeight);
+                    GraphicsDevice.Clear(Color.Black);
+                }
+
+                _quickSaveFrozenFrame = snapshot;
+                snapshot = null;
+            }
+            catch (Exception ex)
+            {
+                Program.LogFatal("QUICK_SAVE_FRAME_CAPTURE", ex);
+                _quickSaveFrozenFrame = null;
+            }
+            finally
+            {
+                try
+                {
+                    GraphicsDevice.SetRenderTarget(null);
+                    ResetDisplayViewport();
+                }
+                finally
+                {
+                    // The failed snapshot may still be the active render target;
+                    // release it only after returning to the back buffer.
+                    snapshot?.Dispose();
+                }
+            }
+        }
+
+        GraphicsDevice.SetRenderTarget(null);
+        ResetDisplayViewport();
+        GraphicsDevice.Clear(Color.Black);
+        if (_quickSaveFrozenFrame is not null && _startupSpriteBatch is not null)
+        {
+            _startupSpriteBatch.Begin(
+                samplerState: SamplerState.LinearClamp,
+                blendState: BlendState.Opaque);
+            _startupSpriteBatch.Draw(
+                _quickSaveFrozenFrame,
+                new Rectangle(0, 0, backBufferWidth, backBufferHeight),
+                Color.White);
+            _startupSpriteBatch.End();
+        }
+        else if (_startupSpriteBatch is not null && _startupPixel is not null && _font is not null)
+        {
+            // A capture failure must not prevent Quick Save itself. Show a small
+            // non-transition fallback while keeping the save task independent.
+            _startupSpriteBatch.Begin(
+                samplerState: SamplerState.LinearClamp,
+                blendState: BlendState.AlphaBlend);
+            const string message = "QUICK SAVE RUNNING";
+            var size = UnicodeTextRenderer.MeasureString(_font, message);
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, message,
+                new Vector2(Math.Max(0f, (backBufferWidth - size.X) * 0.5f), backBufferHeight * 0.5f),
+                Color.White);
+            _startupSpriteBatch.End();
+        }
+    }
+
     private void CompleteEditorExportOnMainThread()
     {
         var playfield = _playfield;
@@ -1674,6 +1802,10 @@ public sealed class Game1 : Game
         }
 
         _editorExportActive = false;
+        _editorExportShowTransition = true;
+        _quickSaveFrozenFrame?.Dispose();
+        _quickSaveFrozenFrame = null;
+        _quickSaveFrameCaptureAttempted = false;
         _editorExportTask = null;
         _editorExportPendingAction = null;
         _editorExportPendingPlayfield = null;
@@ -2271,6 +2403,9 @@ public sealed class Game1 : Game
 #if !TSC_ANDROID && !TSC_NATIVE_BACKEND
             OpenALAudioDeviceRecovery.Stop();
 #endif
+            _quickSaveFrozenFrame?.Dispose();
+            _quickSaveFrozenFrame = null;
+            _quickSaveFrameCaptureAttempted = false;
             _playfield?.Dispose();
             _chartEditorLoadPlayfield?.Dispose();
             _songSelect?.Dispose();
@@ -6964,7 +7099,8 @@ public sealed class Game1 : Game
                 {
                     StartEditorExport("QUICK SAVING TSTS BUNDLE", Path.GetFileName(bundlePath),
                         $"Quick-saved bundle: {bundlePath}", "Quick Save failed", "Chart Export",
-                        playfield => playfield.SaveEditorChartAsTsts(bundlePath, adoptOutputAsSource: true));
+                        playfield => playfield.SaveEditorChartAsTsts(bundlePath, adoptOutputAsSource: true),
+                        showTransition: false);
                     return;
                 }
 #if TSC_PUBLISH
@@ -6972,7 +7108,8 @@ public sealed class Game1 : Game
 #else
                 StartEditorExport("QUICK SAVING FPK BUNDLE", Path.GetFileName(bundlePath),
                     $"Quick-saved bundle: {bundlePath}", "Quick Save failed", "Chart Export",
-                    playfield => playfield.SaveEditorChartAsFpk(bundlePath, adoptOutputAsSource: true));
+                    playfield => playfield.SaveEditorChartAsFpk(bundlePath, adoptOutputAsSource: true),
+                    showTransition: false);
                 return;
 #endif
             }
@@ -6997,14 +7134,16 @@ public sealed class Game1 : Game
                 {
                     StartEditorExport("QUICK SAVING TSC CHART", Path.GetFileName(source),
                         $"Quick-saved: {source}", "Quick Save failed", "Chart Export",
-                        playfield => playfield.SaveEditorChartAsTsc(source!, adoptOutputAsSource: true));
+                        playfield => playfield.SaveEditorChartAsTsc(source!, adoptOutputAsSource: true),
+                        showTransition: false);
                     return;
                 }
                 if (ext.Equals(".ares", StringComparison.OrdinalIgnoreCase))
                 {
                     StartEditorExport("QUICK SAVING ARES CHART", Path.GetFileName(source),
                         $"Quick-saved: {source}", "Quick Save failed", "Chart Export",
-                        playfield => playfield.SaveEditorChartAsAres(source!, adoptOutputAsSource: true));
+                        playfield => playfield.SaveEditorChartAsAres(source!, adoptOutputAsSource: true),
+                        showTransition: false);
                     return;
                 }
                 throw new InvalidOperationException("Quick Save does not support this source file type.");
@@ -7025,7 +7164,8 @@ public sealed class Game1 : Game
                     if (FolderContainsSongData(destinationFolder))
                         throw new InvalidOperationException("That folder already contains song/chart data. Choose a different folder so another song cannot be overwritten.");
                     playfield.SaveEditorQuickToFolder(destinationFolder);
-                });
+                },
+                showTransition: false);
         }
         catch (Exception ex)
         {

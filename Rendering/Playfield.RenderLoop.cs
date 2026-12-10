@@ -65,7 +65,11 @@ public sealed partial class Playfield
     private double ActivePlaybackDuration()
         => (_gameplayMode || _lockMenuPlayMode) ? GameplayDuration() : ChartDuration();
 
-    public void Draw()
+    public void Draw() => DrawToTarget(null);
+
+    internal void Draw(RenderTarget2D outputTarget) => DrawToTarget(outputTarget);
+
+    private void DrawToTarget(RenderTarget2D? outputTarget)
     {
 #if DEBUG
         var frameStartTimestamp = Stopwatch.GetTimestamp();
@@ -136,7 +140,9 @@ public sealed partial class Playfield
         _projection.PerformanceDebugEnabled = _performanceDebugInstrumentFrame;
 #endif
 
-        var outputViewport = _graphics.Viewport;
+        var outputViewport = outputTarget is null
+            ? _graphics.Viewport
+            : new Viewport(0, 0, outputTarget.Width, outputTarget.Height);
         var (virtualWidth, virtualHeight) = GetVirtualResolution(outputViewport.Width, outputViewport.Height);
         EnsureGameplayRenderTarget(virtualWidth, virtualHeight);
         if (_gameplayRenderTarget is null)
@@ -520,9 +526,9 @@ public sealed partial class Playfield
             DrawPerformanceDebugOverlay();
 #endif
 
-        _graphics.SetRenderTarget(null);
-        var backBufferWidth = Math.Max(1, _graphics.PresentationParameters.BackBufferWidth);
-        var backBufferHeight = Math.Max(1, _graphics.PresentationParameters.BackBufferHeight);
+        _graphics.SetRenderTarget(outputTarget);
+        var backBufferWidth = outputTarget?.Width ?? Math.Max(1, _graphics.PresentationParameters.BackBufferWidth);
+        var backBufferHeight = outputTarget?.Height ?? Math.Max(1, _graphics.PresentationParameters.BackBufferHeight);
         var fullBackBufferViewport = new Viewport(0, 0, backBufferWidth, backBufferHeight);
         _graphics.Viewport = fullBackBufferViewport;
         _graphics.RasterizerState = RasterizerState.CullNone;

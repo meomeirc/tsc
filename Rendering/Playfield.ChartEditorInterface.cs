@@ -557,8 +557,15 @@ public sealed partial class Playfield
         var metaScrollMaximum = metaPanelOpen && !luaOwnsMetaLayout
             ? GetEditorMetaMaxScrollOffset(metaRowLayouts, width, height)
             : 0.0;
+        // The MEDIA tab's PREVIEW row contains a live playback timecode. Rebuild
+        // its small row objects while playback is active instead of returning the
+        // cached UI dictionaries, which would freeze the displayed value.
+        var liveMediaPreviewPlaying =
+            string.Equals(_editorMetaCategory, "MEDIA", StringComparison.OrdinalIgnoreCase) &&
+            _editorPreviewPlayer?.IsPlaying == true;
         var canCacheMetaUiRows = metaPanelOpen &&
-            _editorMetaEditingField is null && !_editorMetaBbCodeStripOpen && _chart is not null;
+            _editorMetaEditingField is null && !_editorMetaBbCodeStripOpen && _chart is not null &&
+            !liveMediaPreviewPlaying;
         var metaUiRowsCacheKey = canCacheMetaUiRows
             ? new EditorMetaUiRowsCacheKey(
                 _chart!, _editorRecoveryRevision, _editorMetaCategory, rows,

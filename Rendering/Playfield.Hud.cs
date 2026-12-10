@@ -2326,6 +2326,12 @@ public sealed partial class Playfield
             return new List<(string Label, string Value)> { ("CHART", "No chart loaded") };
 
         var category = _editorMetaCategory ?? "SONG";
+        // The MEDIA preview position is driven by a live stopwatch. Do not reuse
+        // the metadata-row snapshot while that preview is playing, or the PREVIEW
+        // value remains frozen at the timestamp captured when playback began.
+        var liveMediaPreviewPlaying =
+            string.Equals(category, "MEDIA", StringComparison.OrdinalIgnoreCase) &&
+            _editorPreviewPlayer?.IsPlaying == true;
         var difficultyCode = _editorActiveDifficultyCode ?? GetEditorDifficultyCode(chart.Difficulty, _sourceName);
         var difficultyHasChart = activeDifficultyHasChart ?? HasEditorDifficultyChartKnown(difficultyCode);
         var effectiveStatsData = string.Equals(category, "STATS", StringComparison.OrdinalIgnoreCase)
@@ -2360,7 +2366,8 @@ public sealed partial class Playfield
             _loadedMusicBytes?.Length ?? 0,
             _editorSharedAlbumBytes?.Length ?? 0,
             _editorSharedAlbumBigBytes?.Length ?? 0);
-        if (_editorMetaRowsCacheKey == cacheKey && _editorMetaRowsCache is not null)
+        if (!liveMediaPreviewPlaying &&
+            _editorMetaRowsCacheKey == cacheKey && _editorMetaRowsCache is not null)
             return _editorMetaRowsCache;
 
         string Show(string? value) => string.IsNullOrWhiteSpace(value) ? "Not set" : value;
@@ -2432,8 +2439,18 @@ public sealed partial class Playfield
                 ? "Delete this difficulty chart" : "No chart file supplied"));
         }
         var result = rows.Where(row => !row.Value.StartsWith("Unsupported by ", StringComparison.OrdinalIgnoreCase)).ToList();
-        _editorMetaRowsCacheKey = cacheKey;
-        _editorMetaRowsCache = result;
+        if (liveMediaPreviewPlaying)
+        {
+            // Let the preview timecode be rebuilt on each UI-state pass while
+            // playback is active. Other MEDIA rows are small and inexpensive.
+            _editorMetaRowsCacheKey = null;
+            _editorMetaRowsCache = null;
+        }
+        else
+        {
+            _editorMetaRowsCacheKey = cacheKey;
+            _editorMetaRowsCache = result;
+        }
         return result;
     }
 

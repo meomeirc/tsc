@@ -1741,7 +1741,7 @@ public sealed partial class Playfield
     // Path validation is automatic and appears in the chart-problems panel.
     // Repair also lives there so diagnostics and cleanup stay together.
     private static readonly string[] EditorEditToolLabels =
-        { "LINK Y", "LINK X", "DURATION", "UNLINK (PRESERVE)", "UNLINK (TAPS)", "UNLINK (ALL TAPS)", "MIRROR BANK", "MIRROR X", "AUTO-MERGE" };
+        { "LINK Y", "LINK X", "DURATION", "UNLINK (PRESERVE)", "UNLINK (TAPS)", "UNLINK (ALL TAPS)", "MIRROR BANK", "MIRROR X", "AUTO-MERGE", "SNAP NOTES" };
 
     private string GetEditorEditToolLabel(int toolIndex)
         => toolIndex == 8 ? $"AUTO-MERGE: {(_editorAutoMergeLinks ? "ON" : "OFF")}" :
@@ -5924,7 +5924,80 @@ public sealed partial class Playfield
             case 5: UnlinkSelectedEditorNotes(EditorUnlinkMode.AllTaps); break;
             case 6: MirrorSelectedEditorNotesBank(); break;
             case 7: MirrorSelectedEditorNotesX(); break;
+            case 9: SnapSelectedEditorNotesToBeatGrid(); break;
         }
+    }
+
+    private void SnapSelectedEditorNotesToBeatGrid()
+    {
+        if (!_chartEditorMode || _chart is null || _tempo is null)
+        {
+            _statusMessage = "Open a chart in the editor before snapping notes.";
+            return;
+        }
+
+        // Match the normal selection semantics used by the edit tools: selecting
+        // one member of a link chain or reusable note-group instance applies the
+        // operation to the complete logical selection. In Panels view, include
+        // the four animation tracks as well as ordinary gameplay note tracks.
+        var selected = GetSelectedEditorNotes(expandLinkFamilies: true)
+            .Where(ev => ev.Kind == "Note" && ev.RawType == 1 && ev.NoteType != NoteType.End &&
+                         (IsPlayableEditorTrack(ev.Track) ||
+                          (_editorPanelsViewEnabled && ev.Track is >= 17 and <= 20)))
+            .Distinct()
+            .ToList();
+        if (selected.Count == 0)
+        {
+            _statusMessage = "Select one or more notes to snap to the beat grid.";
+            return;
+        }
+
+        var snapTicks = Math.Max(1, (int)Math.Round(GetEditorSnapTicks(), MidpointRounding.AwayFromZero));
+        var changes = new List<(ChartEvent Event, int Tick)>();
+        foreach (var ev in selected)
+        {
+            var snappedTick = (long)Math.Round(ev.Tick / (double)snapTicks,
+                MidpointRounding.AwayFromZero) * snapTicks;
+            var targetTick = (int)Math.Clamp(snappedTick, 0L, int.MaxValue);
+            if (targetTick != ev.Tick)
+                changes.Add((ev, targetTick));
+        }
+
+        if (changes.Count == 0)
+        {
+            _statusMessage = $"All {selected.Count} selected note(s) are already on the 1/{_editorSnapDivisor} beat grid.";
+            return;
+        }
+
+        var selectedAnchor = _selectedEventKey.HasValue
+            ? selected.FirstOrDefault(ev => KeyOf(ev) == _selectedEventKey.Value)
+            : null;
+        selectedAnchor ??= selected[0];
+
+        // Capture the affected events before changing their ticks. The snapshot
+        // automatically expands to a full chart snapshot for note-group edits;
+        // otherwise it remains a compact event delta. Link/twin dependencies are
+        // rebuilt by the normal editor refresh after the batch mutation.
+        var changedEvents = changes.Select(change => change.Event).ToArray();
+        var undoSnapshot = CaptureEditorNoteEditSnapshot(
+            changedEvents,
+            changedEvents.Select(ev => ev.Track),
+            rebuildTwinPairing: true,
+            rebuildLinkGraph: true);
+
+        foreach (var change in changes)
+            change.Event.Tick = change.Tick;
+        MarkEditorMultiSelectionChanged();
+
+        CommitEditorUndoSnapshot(undoSnapshot);
+        RefreshAfterEditorNoteSnapshot(undoSnapshot, rebuildTwinPairing: true, rebuildLinkGraph: true);
+
+        // The event objects survive this in-place edit, but the selected-event key
+        // contains the old tick. Rebuild it after the chart indices have refreshed.
+        _selectedEventKey = KeyOf(selectedAnchor);
+        _editorSelectedLinkRoot = GetEditorLinkRoot(selectedAnchor);
+        _editorHoverCacheValid = false;
+        _statusMessage = $"Snapped {changes.Count} of {selected.Count} selected note(s) to the 1/{_editorSnapDivisor} beat grid.";
     }
 
     private static bool IsPlayableEditorTrack(int track) => track is >= 0 and <= 15;

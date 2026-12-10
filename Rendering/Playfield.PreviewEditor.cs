@@ -1435,28 +1435,51 @@ public sealed partial class Playfield
             $"pad={outputSize}:{outputSize}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1";
         if (!string.IsNullOrWhiteSpace(pulseZoomExpression))
             coverFilter += $",zoompan=z='{pulseZoomExpression}':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={outputSize}x{outputSize}:fps={frameRate}";
-        // The input is a grayscale bar mask (white bars, black elsewhere). Keep
-        // composition in full-range GBR so Normal, Additive and Multiply all use
-        // the same channel math as the live editor preview. In GBRP, c0=G, c1=B,
-        // and c2=R.
-        var blendOpacity = visualizerOpacity / 100.0;
-        var greenBlendExpression = BuildEditorPreviewVideoVisualizerBlendExpression(
-            visualizerBlendMode, visualizerColor.G, blendOpacity);
-        var blueBlendExpression = BuildEditorPreviewVideoVisualizerBlendExpression(
-            visualizerBlendMode, visualizerColor.B, blendOpacity);
-        var redBlendExpression = BuildEditorPreviewVideoVisualizerBlendExpression(
-            visualizerBlendMode, visualizerColor.R, blendOpacity);
-        var filter =
+        var audioFilter =
             $"[1:a:0]asetpts=PTS-STARTPTS," +
             $"afade=t=in:st=0:d={fade}:curve=tri," +
             $"afade=t=out:st={fadeOut}:d={fade}:curve=tri," +
-            $"volume={volume}[previewAudio];" +
-            $"[0:v:0]{coverFilter},format=gbrp[cover];" +
-            $"[2:v:0]format=gray,pad={outputSize}:{outputSize}:0:{visualizerTop}:color=black,format=gbrp[barMask];" +
-            $"[cover][barMask]blend=shortest=1:" +
-            $"c0_expr='{greenBlendExpression}':" +
-            $"c1_expr='{blueBlendExpression}':" +
-            $"c2_expr='{redBlendExpression}',format=yuv420p[video]";
+            $"volume={volume}[previewAudio];";
+
+        string filter;
+        if (visualizerBlendMode == "normal")
+        {
+            // Keep the original 1.0.0 composition path for Normal. The later
+            // full-frame gbrp + expression-based blend graph made even Normal
+            // exports roughly six times slower, despite not using a special
+            // blend mode. RGBA + geq + overlay is substantially faster here.
+            var visualizerAlpha = (visualizerOpacity / 100.0)
+                .ToString("0.###", CultureInfo.InvariantCulture);
+            filter = audioFilter +
+                $"[2:v:0]format=rgba,geq=r='{visualizerColor.R}':g='{visualizerColor.G}':b='{visualizerColor.B}':a='r(X,Y)*{visualizerAlpha}'[bars];" +
+                $"[0:v:0]{coverFilter}[cover];" +
+                $"[cover][bars]overlay=x=0:y={visualizerTop}:format=auto:shortest=1,format=yuv420p[video]";
+        }
+        else
+        {
+            // Additive and Multiply use per-channel expressions, but only over
+            // the bar strip. Do not pad the grayscale mask to the full 720x720
+            // frame or convert the entire artwork to gbrp just to blend a short
+            // strip at the bottom. Crop the cover first, blend 720xbarHeight,
+            // then overlay that opaque strip back onto the original cover.
+            // In GBRP, c0=G, c1=B, and c2=R.
+            var blendOpacity = visualizerOpacity / 100.0;
+            var greenBlendExpression = BuildEditorPreviewVideoVisualizerBlendExpression(
+                visualizerBlendMode, visualizerColor.G, blendOpacity);
+            var blueBlendExpression = BuildEditorPreviewVideoVisualizerBlendExpression(
+                visualizerBlendMode, visualizerColor.B, blendOpacity);
+            var redBlendExpression = BuildEditorPreviewVideoVisualizerBlendExpression(
+                visualizerBlendMode, visualizerColor.R, blendOpacity);
+            filter = audioFilter +
+                $"[0:v:0]{coverFilter},split[cover][coverForBlend];" +
+                $"[coverForBlend]crop={outputSize}:{visualizerHeight}:0:{visualizerTop},format=gbrp[coverStrip];" +
+                $"[2:v:0]format=gray,format=gbrp[barMask];" +
+                $"[coverStrip][barMask]blend=shortest=1:" +
+                $"c0_expr='{greenBlendExpression}':" +
+                $"c1_expr='{blueBlendExpression}':" +
+                $"c2_expr='{redBlendExpression}'[barStrip];" +
+                $"[cover][barStrip]overlay=x=0:y={visualizerTop}:format=auto:shortest=1,format=yuv420p[video]";
+        }
 
         var temporaryDirectory = Path.Combine(Path.GetTempPath(), "TSC-preview-video-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(temporaryDirectory);
