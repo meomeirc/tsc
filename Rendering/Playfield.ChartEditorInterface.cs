@@ -223,10 +223,13 @@ public sealed partial class Playfield
     private (double CaretOffset, double SelectionOffset, double SelectionWidth, double TextWidth) GetEditorTextFieldMetrics(
         string text, int caret, int anchor, string fontPath = "Roboto-Regular.ttf")
     {
-        // The active Lua editor measures with its own uiStyle font. This is only
-        // used to align its caret/selection metrics; the C# fallback renderer uses
-        // the same DefaultFont instance as the stable C# menus.
-        var textSize = 24f * _projection.ScalePixels(1f);
+        // Compatibility metrics for skins that consume host-provided offsets.
+        // The Default skin also receives UTF-8 caret/anchor indices and measures
+        // them in Lua with the exact font and text size used for its draw call.
+        // Default chart-editor editable text is rendered at UI.sizes.small (16 px).
+        // Keep compatibility offsets at that same display size; the old 24 px
+        // measurement made carets and selections about 50% wider than the text.
+        var textSize = 16f * _projection.ScalePixels(1f);
         if (_chartEditorInterfaceRuntime.IsLoaded && _chartEditorInterfaceRuntime.LastError is null)
         {
             caret = Math.Clamp(caret, 0, text.Length);
@@ -530,6 +533,38 @@ public sealed partial class Playfield
         var durationInputMetrics = GetEditorTextFieldMetrics(durationInputText, _editorDurationInputCaretIndex, _editorDurationSelectionAnchor);
         var stutterInputMetrics = GetEditorTextFieldMetrics(_editorStutterInputText,
             _editorStutterInputCaretIndex, _editorStutterSelectionAnchor);
+        // The Default skin measures single-line editor fields in Lua using the
+        // exact font and size it draws. Supply UTF-8 byte offsets for the active
+        // caret/selection so the skin can do the same for BPM, duration and
+        // stutter fields instead of reusing host metrics measured at another size.
+        var bpmInputCaretByteIndex = System.Text.Encoding.UTF8.GetByteCount(
+            _editorBpmInputText[..Math.Clamp(_editorBpmInputCaretIndex, 0, _editorBpmInputText.Length)]);
+        var bpmInputAnchorByteIndex = System.Text.Encoding.UTF8.GetByteCount(
+            _editorBpmInputText[..Math.Clamp(_editorBpmSelectionAnchor, 0, _editorBpmInputText.Length)]);
+        var durationInputCaretByteIndex = System.Text.Encoding.UTF8.GetByteCount(
+            durationInputText[..Math.Clamp(_editorDurationInputCaretIndex, 0, durationInputText.Length)]);
+        var durationInputAnchorByteIndex = System.Text.Encoding.UTF8.GetByteCount(
+            durationInputText[..Math.Clamp(_editorDurationSelectionAnchor, 0, durationInputText.Length)]);
+        var stutterInputCaretByteIndex = System.Text.Encoding.UTF8.GetByteCount(
+            _editorStutterInputText[..Math.Clamp(_editorStutterInputCaretIndex, 0, _editorStutterInputText.Length)]);
+        var stutterInputAnchorByteIndex = System.Text.Encoding.UTF8.GetByteCount(
+            _editorStutterInputText[..Math.Clamp(_editorStutterSelectionAnchor, 0, _editorStutterInputText.Length)]);
+        var previewStartCaretByteIndex = System.Text.Encoding.UTF8.GetByteCount(
+            _editorPreviewStartText[..Math.Clamp(_editorPreviewStartCaret, 0, _editorPreviewStartText.Length)]);
+        var previewStartAnchorByteIndex = System.Text.Encoding.UTF8.GetByteCount(
+            _editorPreviewStartText[..Math.Clamp(_editorPreviewStartSelectionAnchor, 0, _editorPreviewStartText.Length)]);
+        var previewEndCaretByteIndex = System.Text.Encoding.UTF8.GetByteCount(
+            _editorPreviewEndText[..Math.Clamp(_editorPreviewEndCaret, 0, _editorPreviewEndText.Length)]);
+        var previewEndAnchorByteIndex = System.Text.Encoding.UTF8.GetByteCount(
+            _editorPreviewEndText[..Math.Clamp(_editorPreviewEndSelectionAnchor, 0, _editorPreviewEndText.Length)]);
+        var visualizerCaretByteIndex = System.Text.Encoding.UTF8.GetByteCount(
+            _editorVisualizerEditingText[..Math.Clamp(_editorVisualizerEditingCaret, 0, _editorVisualizerEditingText.Length)]);
+        var visualizerSelectionStartByteIndex = System.Text.Encoding.UTF8.GetByteCount(
+            _editorVisualizerEditingText[..Math.Clamp(Math.Min(_editorVisualizerEditingCaret,
+                _editorVisualizerEditingSelectionAnchor), 0, _editorVisualizerEditingText.Length)]);
+        var visualizerSelectionEndByteIndex = System.Text.Encoding.UTF8.GetByteCount(
+            _editorVisualizerEditingText[..Math.Clamp(Math.Max(_editorVisualizerEditingCaret,
+                _editorVisualizerEditingSelectionAnchor), 0, _editorVisualizerEditingText.Length)]);
         var stutterInputChild = _editorStutterInputField switch
         {
             EditorStutterInputField.RampStartBpm or EditorStutterInputField.SlowBpm => 3,
@@ -932,10 +967,14 @@ public sealed partial class Playfield
             ["bpm_input_selection_offset"] = bpmInputMetrics.SelectionOffset,
             ["bpm_input_selection_width"] = bpmInputMetrics.SelectionWidth,
             ["bpm_input_text_width"] = bpmInputMetrics.TextWidth,
+            ["bpm_input_caret_byte_index"] = bpmInputCaretByteIndex,
+            ["bpm_input_anchor_byte_index"] = bpmInputAnchorByteIndex,
             ["duration_input_caret_offset"] = durationInputMetrics.CaretOffset,
             ["duration_input_selection_offset"] = durationInputMetrics.SelectionOffset,
             ["duration_input_selection_width"] = durationInputMetrics.SelectionWidth,
             ["duration_input_text_width"] = durationInputMetrics.TextWidth,
+            ["duration_input_caret_byte_index"] = durationInputCaretByteIndex,
+            ["duration_input_anchor_byte_index"] = durationInputAnchorByteIndex,
             ["stutter_ramp"] = _editorStutterRamp,
             ["stutter_input_focused"] = _editorStutterInputField != EditorStutterInputField.None,
             ["stutter_input_child"] = stutterInputChild,
@@ -943,6 +982,8 @@ public sealed partial class Playfield
             ["stutter_input_selection_offset"] = stutterInputMetrics.SelectionOffset,
             ["stutter_input_selection_width"] = stutterInputMetrics.SelectionWidth,
             ["stutter_input_text_width"] = stutterInputMetrics.TextWidth,
+            ["stutter_input_caret_byte_index"] = stutterInputCaretByteIndex,
+            ["stutter_input_anchor_byte_index"] = stutterInputAnchorByteIndex,
             ["hud_visible"] = !_hideDebugHud,
             ["hud_line"] = $"{FormatEditorProgressTimestamp(_playSeconds)} / {FormatEditorProgressTimestamp(ChartDuration())}   tick {hudTick:0}   BPM {hudBpm:0.##}",
             ["selection_line"] = hudSelection,
@@ -978,6 +1019,9 @@ public sealed partial class Playfield
             ["visualizer_editing_caret"] = _editorVisualizerEditingCaret,
             ["visualizer_editing_selection_start"] = Math.Min(_editorVisualizerEditingCaret, _editorVisualizerEditingSelectionAnchor),
             ["visualizer_editing_selection_end"] = Math.Max(_editorVisualizerEditingCaret, _editorVisualizerEditingSelectionAnchor),
+            ["visualizer_editing_caret_byte_index"] = visualizerCaretByteIndex,
+            ["visualizer_editing_selection_start_byte_index"] = visualizerSelectionStartByteIndex,
+            ["visualizer_editing_selection_end_byte_index"] = visualizerSelectionEndByteIndex,
             ["visualizer_editing_caret_offset"] = visualizerInputMetrics.CaretOffset,
             ["visualizer_editing_selection_offset"] = visualizerInputMetrics.SelectionOffset,
             ["visualizer_editing_selection_width"] = visualizerInputMetrics.SelectionWidth,
@@ -1050,10 +1094,14 @@ public sealed partial class Playfield
             ["preview_start_selection_offset"] = previewStartMetrics.SelectionOffset,
             ["preview_start_selection_width"] = previewStartMetrics.SelectionWidth,
             ["preview_start_text_width"] = previewStartMetrics.TextWidth,
+            ["preview_start_caret_byte_index"] = previewStartCaretByteIndex,
+            ["preview_start_anchor_byte_index"] = previewStartAnchorByteIndex,
             ["preview_end_caret_offset"] = previewEndMetrics.CaretOffset,
             ["preview_end_selection_offset"] = previewEndMetrics.SelectionOffset,
             ["preview_end_selection_width"] = previewEndMetrics.SelectionWidth,
             ["preview_end_text_width"] = previewEndMetrics.TextWidth,
+            ["preview_end_caret_byte_index"] = previewEndCaretByteIndex,
+            ["preview_end_anchor_byte_index"] = previewEndAnchorByteIndex,
             ["preview_message"] = _editorPreviewDialogMessage ?? (_audio.IsLoading
                 ? "Music is still being prepared. Preview controls will be available shortly."
                 : string.Empty),

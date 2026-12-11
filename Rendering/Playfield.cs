@@ -2668,7 +2668,10 @@ public sealed partial class Playfield
         // SkinContext.RenderConfig starts with an in-memory emergency configuration.
         // Apply the selected skin's gameplay/editor configuration before rendering begins.
     }
-    public void CreateEmptyEditorChart(string difficulty = "Expert", ChartBundleTemplate template = ChartBundleTemplate.Tsc)
+    public void CreateEmptyEditorChart(
+        string difficulty = "Expert",
+        ChartBundleTemplate template = ChartBundleTemplate.Tsc,
+        string songName = "Untitled Song")
     {
         if (!_chartEditorMode)
             throw new InvalidOperationException("Enable Chart Editor mode before creating an empty chart.");
@@ -2688,6 +2691,7 @@ public sealed partial class Playfield
         _editorMetaScroll.Reset();
         _editorMetaScrollOffset = 0;
         var difficultyCode = GetEditorDifficultyCode(difficulty);
+        var normalizedSongName = string.IsNullOrWhiteSpace(songName) ? "Untitled Song" : songName.Trim();
         _loadedSourcePath = null;
         _loadedTstsBundlePath = null;
         ReleaseTstsWorkingDirectory();
@@ -2711,7 +2715,7 @@ public sealed partial class Playfield
         _editorDifficultyDiscoverySourcePath = null;
         var chart = new AresChart
         {
-            Name = "Untitled Song",
+            Name = normalizedSongName,
             Element = "DANCER",
             Difficulty = GetEditorDifficultyName(difficultyCode),
             Level = 1,

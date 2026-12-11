@@ -18,6 +18,7 @@ function UI.draw_row(options)
         x = x, y = y, width = width, height = height,
         action = options.action or "choose_item",
         value = options.value,
+        clip = options.clip,
     })
 
     local state = ui.state(id)
@@ -26,12 +27,14 @@ function UI.draw_row(options)
         parent = parent,
         x = x, y = y, width = width, height = height,
         color = UI.button_color(state, options.selected == true),
+        clip = options.clip,
         layer = layer,
     })
     draw.rect({
         parent = frame_id,
         x = 0, y = 0, width = options.accent_width or 4, height = height,
         color = options.selected == true and UI.colors.accent or UI.colors.accent_dim,
+        clip = options.clip,
         layer = layer + 1,
     })
 
@@ -48,6 +51,7 @@ function UI.draw_row(options)
             color = UI.colors.text,
             font = label_font,
             anchor = "top-left",
+            clip = options.clip,
             layer = layer + 2,
         })
         local description_size = options.description_size or UI.sizes.description
@@ -68,6 +72,7 @@ function UI.draw_row(options)
                     color = UI.colors.muted,
                     font = UI.fonts.regular,
                     anchor = "top-left",
+                    clip = options.clip,
                     layer = layer + 2,
                 })
             end
@@ -89,6 +94,7 @@ function UI.draw_row(options)
             color = UI.colors.text,
             font = label_font,
             anchor = "left",
+            clip = options.clip,
             layer = layer + 2,
         })
     end

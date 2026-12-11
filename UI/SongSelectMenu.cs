@@ -860,7 +860,7 @@ public sealed class SongSelectMenu : IDisposable
 
         if (_searchActive)
         {
-            if (KeybindSettings.IsPressed("menu_search") || Pressed(keyboard, previousKeyboard, XnaKeys.Enter))
+            if (KeybindSettings.IsTextFieldCommitPressed() || Pressed(keyboard, previousKeyboard, XnaKeys.Enter))
             {
                 _searchEditor.Commit();
                 _searchQuery = _searchEditor.Text;
@@ -1285,6 +1285,7 @@ public sealed class SongSelectMenu : IDisposable
             _searchEditor.Begin(_searchQuery);
             _searchVisibleStart = 0;
         }
+        _searchEditor.Focus();
         _searchActive = true;
         _searchMouseSelecting = false;
         _packExpanded = false;
@@ -1740,6 +1741,7 @@ public sealed class SongSelectMenu : IDisposable
         _searchActive = false;
         _searchQuery = string.Empty;
         _searchEditor.Begin(string.Empty);
+        _searchEditor.Blur();
         _searchMouseSelecting = false;
         _artworkLoadQueue.Clear();
         _artworkQueued.Clear();

@@ -567,7 +567,9 @@ local function drawToolbar(state, screenWidth, x, stripY, width, layer)
                     focused and state.stutter_input_caret_offset or 0,
                     focused and state.stutter_input_selection_offset or 0,
                     focused and state.stutter_input_selection_width or 0,
-                    state.stutter_input_text_width, false)
+                    state.stutter_input_text_width, false, false,
+                    focused and state.stutter_input_caret_byte_index or nil,
+                    focused and state.stutter_input_anchor_byte_index or nil)
             else
                 button(item, x, y + rowInset + rowLabelH + rowLabelGap,
                     w, childH, { layer = (layer or 4) + 3, text_size = fontSize("body"), variant = variant })
@@ -761,7 +763,9 @@ local function drawToolbar(state, screenWidth, x, stripY, width, layer)
                 isBpm and state.bpm_input_selection_offset or state.duration_input_selection_offset,
                 isBpm and state.bpm_input_selection_width or state.duration_input_selection_width,
                 isBpm and state.bpm_input_text_width or state.duration_input_text_width,
-                false)
+                false, false,
+                isBpm and state.bpm_input_caret_byte_index or state.duration_input_caret_byte_index,
+                isBpm and state.bpm_input_anchor_byte_index or state.duration_input_anchor_byte_index)
         else
             button(item, bx, fieldY, childW, childH,
                 { layer = (layer or 4) + 3, text_size = fontSize("body") })
@@ -1267,9 +1271,29 @@ drawTextField = function(id, value, action, actionValue, x, y, width, height, la
         return
     end
 
-    measuredTextWidth = num(measuredTextWidth, 0)
-    if measuredTextWidth <= 0 then
-        measuredTextWidth = draw.measure_text(display, { font = F.regular, size = textSize })
+    -- When the host supplies caret/anchor byte indices, measure the complete
+    -- value and its prefixes with the exact font and size used by draw.text()
+    -- below. Host pixel offsets may have been measured at a different logical
+    -- size; reusing them here makes the caret drift away from the visible glyphs.
+    if caretByteIndex ~= nil then
+        local measureOptions = { font = F.regular, size = textSize }
+        local function measurePrefix(byteIndex)
+            byteIndex = clamp(num(byteIndex, 0), 0, #display)
+            return draw.measure_text(string.sub(display, 1, byteIndex), measureOptions)
+        end
+        local caretByte = clamp(num(caretByteIndex, 0), 0, #display)
+        local anchorByte = clamp(num(anchorByteIndex, caretByte), 0, #display)
+        local selectionStart = math.min(caretByte, anchorByte)
+        local selectionEnd = math.max(caretByte, anchorByte)
+        measuredTextWidth = draw.measure_text(display, measureOptions)
+        caretOffset = measurePrefix(caretByte)
+        selectionOffset = measurePrefix(selectionStart)
+        selectionWidth = math.max(0, measurePrefix(selectionEnd) - selectionOffset)
+    else
+        measuredTextWidth = num(measuredTextWidth, 0)
+        if measuredTextWidth <= 0 then
+            measuredTextWidth = draw.measure_text(display, { font = F.regular, size = textSize })
+        end
     end
     measuredTextWidth = math.min(textLimit, math.max(0, measuredTextWidth))
     if centered then textLeft = x + (width - measuredTextWidth) * 0.5 end
@@ -2045,69 +2069,43 @@ end
 
 local function drawDeleteDifficultyPopup(state, w, h, layer)
     if state.meta_delete_confirm_open ~= true then return end
-    local scale = ACTIVE_SCALE
-    local panelW = math.min(520 * scale, w - 48 * scale)
-    local panelH = 220 * scale
-    local x, y = (w - panelW) * 0.5, (h - panelH) * 0.5
-    local base = layer or 170
-    ui.button({ id = "editor_delete_difficulty_backdrop", x = 0, y = 0, width = w, height = h,
-        action = "editor.meta.delete_cancel", hit_test_priority = 180 })
-    draw.rect({ x = 0, y = 0, width = w, height = h,
-        color = { r = 0, g = 0, b = 0, a = 190 }, layer = base })
-    UI.draw_panel({ id = "editor_delete_difficulty_panel", x = x, y = y, width = panelW, height = panelH,
-        color = C.panel, alpha = 0.99, layer = base + 1 })
-    draw.text("DELETE DIFFICULTY?", { parent = "editor_delete_difficulty_panel", x = panelW * 0.5,
-        y = 28 * scale, size = fontSize("heading"), color = C.text, font = F.medium,
-        anchor = "center", layer = base + 3 })
-    local bodyLines = wrapMeasuredText("This marks the chart for deletion. Its file will be removed when you save.",
-        panelW - 36 * scale, fontSize("description"), F.regular)
-    for index, line in ipairs(bodyLines) do
-        draw.text(line, { parent = "editor_delete_difficulty_panel", x = panelW * 0.5,
-            y = (69 + (index - 1) * 21) * scale, size = fontSize("description"), color = C.muted,
-            font = F.regular, anchor = "center", layer = base + 3 })
-    end
-    local gap = 12 * scale
-    local bw = (panelW - 56 * scale - gap) / 2
-    local buttonH = 42 * scale
-    local by = y + panelH - 62 * scale
-    button({ id = "editor_delete_difficulty_cancel", label = "CANCEL", action = "editor.meta.delete_cancel" },
-        x + 22 * scale, by, bw, buttonH, { layer = base + 4, hit_test_priority = 190 })
-    button({ id = "editor_delete_difficulty_yes", label = "DELETE", action = "editor.meta.delete_yes", variant = "danger" },
-        x + 22 * scale + bw + gap, by, bw, buttonH, { layer = base + 4, hit_test_priority = 190 })
+    UI.draw_confirmation({
+        id = "editor_delete_difficulty",
+        width = w, height = h,
+        scale = ACTIVE_SCALE,
+        layer = layer or 170,
+        style = "song_select_confirm",
+        title = "DELETE DIFFICULTY?",
+        message = "This marks the chart for deletion. Its file will be removed when you save.",
+        cancel_label = "CANCEL",
+        confirm_label = "DELETE",
+        cancel_action = "editor.meta.delete_cancel",
+        dismiss_action = "editor.meta.delete_cancel",
+        confirm_action = "editor.meta.delete_yes",
+        cancel_variant = "secondary",
+        confirm_variant = "danger",
+    })
 end
 
 local function drawCreateDifficultyPopup(state, w, h, layer)
     if state.meta_create_confirm_open ~= true then return end
-    local scale = ACTIVE_SCALE
-    local panelW = math.min(520 * scale, w - 48 * scale)
-    local panelH = 220 * scale
-    local x, y = (w - panelW) * 0.5, (h - panelH) * 0.5
-    local base = layer or 180
     local difficulty = tostring(state.meta_create_difficulty_label or "difficulty")
-    ui.button({ id = "editor_create_difficulty_backdrop", x = 0, y = 0, width = w, height = h,
-        action = "editor.meta.create_cancel", hit_test_priority = 180 })
-    draw.rect({ x = 0, y = 0, width = w, height = h,
-        color = { r = 0, g = 0, b = 0, a = 190 }, layer = base })
-    UI.draw_panel({ id = "editor_create_difficulty_panel", x = x, y = y, width = panelW, height = panelH,
-        color = C.panel, alpha = 0.99, layer = base + 1 })
-    draw.text("CREATE DIFFICULTY?", { parent = "editor_create_difficulty_panel", x = panelW * 0.5,
-        y = 28 * scale, size = fontSize("heading"), color = C.text, font = F.medium,
-        anchor = "center", layer = base + 3 })
-    local bodyLines = wrapMeasuredText("Create an empty " .. difficulty .. " chart file now? You can add notes afterward.",
-        panelW - 36 * scale, fontSize("description"), F.regular)
-    for index, line in ipairs(bodyLines) do
-        draw.text(line, { parent = "editor_create_difficulty_panel", x = panelW * 0.5,
-            y = (69 + (index - 1) * 21) * scale, size = fontSize("description"), color = C.muted,
-            font = F.regular, anchor = "center", layer = base + 3 })
-    end
-    local gap = 12 * scale
-    local bw = (panelW - 56 * scale - gap) / 2
-    local buttonH = 42 * scale
-    local by = y + panelH - 62 * scale
-    button({ id = "editor_create_difficulty_cancel", label = "CANCEL", action = "editor.meta.create_cancel" },
-        x + 22 * scale, by, bw, buttonH, { layer = base + 4, hit_test_priority = 190 })
-    button({ id = "editor_create_difficulty_yes", label = "CREATE", action = "editor.meta.create_yes", variant = "success" },
-        x + 22 * scale + bw + gap, by, bw, buttonH, { layer = base + 4, hit_test_priority = 190 })
+    UI.draw_confirmation({
+        id = "editor_create_difficulty",
+        width = w, height = h,
+        scale = ACTIVE_SCALE,
+        layer = layer or 180,
+        style = "song_select_confirm",
+        title = "CREATE DIFFICULTY?",
+        message = "Create an empty " .. difficulty .. " chart file now? You can add notes afterward.",
+        cancel_label = "CANCEL",
+        confirm_label = "CREATE",
+        cancel_action = "editor.meta.create_cancel",
+        dismiss_action = "editor.meta.create_cancel",
+        confirm_action = "editor.meta.create_yes",
+        cancel_variant = "secondary",
+        confirm_variant = "success",
+    })
 end
 
 local function drawPreviewWrappedText(text, x, y, width, height, size, color, layer, font)
@@ -2471,13 +2469,15 @@ function drawPreviewEditor(state, w, h, layer)
         baseLayer + 5, state.preview_start_focused == true, sourceReady,
         state.preview_start_caret_offset, state.preview_start_selection_offset,
         state.preview_start_selection_width, state.preview_start_text_width,
-        nil, nil, nil, nil, nil, nil, nil, nil, nil, labelSize)
+        nil, nil, state.preview_start_caret_byte_index, state.preview_start_anchor_byte_index,
+        nil, nil, nil, nil, nil, labelSize)
     drawTextField("editor_preview_end_input", state.preview_end_text or "0.000",
         "editor.preview.focus_end", nil, endX, inputY, timeInputW, inputH,
         baseLayer + 5, state.preview_end_focused == true, sourceReady,
         state.preview_end_caret_offset, state.preview_end_selection_offset,
         state.preview_end_selection_width, state.preview_end_text_width,
-        nil, nil, nil, nil, nil, nil, nil, nil, nil, labelSize)
+        nil, nil, state.preview_end_caret_byte_index, state.preview_end_anchor_byte_index,
+        nil, nil, nil, nil, nil, labelSize)
     drawTextField("editor_preview_duration_input", state.preview_selected_duration_text or "0.000",
         nil, nil, durationX, inputY, inputW, inputH,
         baseLayer + 5, false, false,
@@ -2868,20 +2868,22 @@ local function drawVisualizerSettings(state, w, h, layer)
         })
 
         local textSize = fontSize("small")
-        local charWidth = textSize * 0.55
         local selectionStart = clamp(num(state.visualizer_editing_selection_start, 0), 0, #fieldText)
         local selectionEnd = clamp(num(state.visualizer_editing_selection_end, selectionStart), selectionStart, #fieldText)
         local caret = clamp(num(state.visualizer_editing_caret, #fieldText), 0, #fieldText)
-        local textWidth = num(state.visualizer_editing_text_width, 0)
-        local caretOffset = num(state.visualizer_editing_caret_offset, 0)
-        local selectionOffset = num(state.visualizer_editing_selection_offset, 0)
-        local selectionWidth = num(state.visualizer_editing_selection_width, 0)
-        if textWidth <= 0 then
-            textWidth = #fieldText * charWidth
-            caretOffset = caret * charWidth
-            selectionOffset = selectionStart * charWidth
-            selectionWidth = (selectionEnd - selectionStart) * charWidth
+        local textMeasureOptions = { font = F.medium, size = textSize }
+        local function measureVisualizerPrefix(byteIndex)
+            byteIndex = clamp(num(byteIndex, 0), 0, #fieldText)
+            return draw.measure_text(string.sub(fieldText, 1, byteIndex), textMeasureOptions)
         end
+        local caretByteIndex = clamp(num(state.visualizer_editing_caret_byte_index, caret), 0, #fieldText)
+        local selectionStartByteIndex = clamp(num(state.visualizer_editing_selection_start_byte_index, selectionStart), 0, #fieldText)
+        local selectionEndByteIndex = clamp(num(state.visualizer_editing_selection_end_byte_index, selectionEnd), 0, #fieldText)
+        local textWidth = draw.measure_text(fieldText, textMeasureOptions)
+        local caretOffset = measureVisualizerPrefix(caretByteIndex)
+        local selectionOffset = measureVisualizerPrefix(selectionStartByteIndex)
+        local selectionWidth = math.max(0,
+            measureVisualizerPrefix(selectionEndByteIndex) - selectionOffset)
         textWidth = math.min(math.max(1, fieldW - 14 * scale), textWidth)
         caretOffset = clamp(caretOffset, 0, textWidth)
         selectionOffset = clamp(selectionOffset, 0, textWidth)

@@ -2,6 +2,10 @@
 local UI = ui_style
 if type(UI) ~= "table" then error("ui_style is not available") end
 
+local function wrap_message_lines(message, max_width, font, size)
+    return UI.wrap_message_lines(message, max_width, font, size)
+end
+
 function UI.draw_confirmation(options)
     local id = assert(options.id, "UI.draw_confirmation requires id")
     local parent = options.parent
@@ -31,28 +35,63 @@ function UI.draw_confirmation(options)
     local function modal_number(key, fallback)
         return tonumber(modal_value(key, fallback)) or fallback
     end
-    local message = tostring(options.message or "Are you sure?"):gsub("\r\n", "\n"):gsub("\r", "\n")
+    local message = tostring(options.message or "Are you sure?")
+    local max_panel_height = math.max(1, height - 32 * scale)
+    local base_panel_height = math.min(modal_number("panel_height", 232) * scale, max_panel_height)
+    local panel_w = math.min(modal_number("panel_width", 560) * scale, math.max(1, width - 32 * scale))
+    local pad = modal_number("padding", 22) * scale
+    local requested_message_size = math.max(1, modal_number("message_size", 13) * scale)
+    local message_size = requested_message_size
+    local message_font = modal_value("message_font", UI.fonts.regular)
+    local requested_line_spacing = math.max(1,
+        modal_number("message_line_spacing", modal_number("message_size", 13) * 1.35) * scale)
+    local message_line_spacing = requested_line_spacing
     local message_lines = {}
-    for line in (message .. "\n"):gmatch("(.-)\n") do
-        message_lines[#message_lines + 1] = line
+    local message_extra_height = 0
+    local max_message_extra_height = math.max(0, max_panel_height - base_panel_height)
+
+    -- Long warnings can include full destination paths. Shrink the description
+    -- slightly when the screen cannot accommodate all wrapped lines, rather
+    -- than letting the body run below the panel or into the buttons.
+    for _ = 1, 16 do
+        message_lines = wrap_message_lines(message, math.max(1, panel_w - pad * 2),
+            message_font, message_size)
+        message_line_spacing = math.min(requested_line_spacing, message_size * 1.35)
+        message_line_spacing = math.max(message_size * 1.15, message_line_spacing)
+        message_extra_height = math.max(0, #message_lines - 1) * message_line_spacing
+        if message_extra_height <= max_message_extra_height + 0.5 then
+            break
+        end
+
+        local lineCount = math.max(1, #message_lines - 1)
+        local allowedPitch = max_message_extra_height / lineCount
+        local nextSize = math.min(message_size * 0.9, allowedPitch / 1.2)
+        if nextSize >= message_size - 0.05 then
+            nextSize = message_size * 0.85
+        end
+        message_size = math.max(6 * scale, nextSize)
+        if message_size <= 6 * scale + 0.01 then
+            message_lines = wrap_message_lines(message, math.max(1, panel_w - pad * 2),
+                message_font, message_size)
+            message_line_spacing = math.max(1, math.min(requested_line_spacing, message_size * 1.25))
+            message_extra_height = math.max(0, #message_lines - 1) * message_line_spacing
+            break
+        end
     end
 
-    -- draw.text sizes legacy UI text against the full measured text block. A
-    -- multi-line message therefore gets smaller as more lines are added. Draw
-    -- each line separately so its font size stays the same as every other
-    -- confirmation, and grow the panel to make room for the extra lines.
-    local message_size = modal_number("message_size", 13) * scale
-    local message_line_spacing = modal_number(
-        "message_line_spacing", modal_number("message_size", 13) * 1.35) * scale
-    local message_extra_height = math.max(0, #message_lines - 1) * message_line_spacing
-    local max_panel_height = math.max(1, height - 32 * scale)
-    local base_panel_height = modal_number("panel_height", 232) * scale
-    local panel_w = math.min(modal_number("panel_width", 560) * scale, math.max(1, width - 32 * scale))
+    -- If the text is still extremely long on a very short display, keep its
+    -- baselines inside the available panel height. The text remains wrapped and
+    -- readable; the reduced pitch is only used as a last-resort safeguard.
+    if message_extra_height > max_message_extra_height and #message_lines > 1 then
+        message_line_spacing = max_message_extra_height / (#message_lines - 1)
+        message_line_spacing = math.max(1, message_line_spacing)
+        message_extra_height = max_message_extra_height
+        message_size = math.min(message_size, message_line_spacing / 1.05)
+    end
     local panel_h = math.min(base_panel_height + message_extra_height, max_panel_height)
     local panel_x = (width - panel_w) * 0.5
     local panel_y = (height - panel_h) * 0.5
     local panel_id = id .. "_modal_panel"
-    local pad = modal_number("padding", 22) * scale
     local button_gap = modal_number("button_gap", 14) * scale
     local button_h = math.min(modal_number("button_height", 48) * scale, math.max(1, panel_h * 0.28))
     local available_button_w = math.max(1, (panel_w - pad * 2 - button_gap) * 0.5)
@@ -62,17 +101,15 @@ function UI.draw_confirmation(options)
     local button_y = panel_h - button_h - modal_number("button_bottom", 20) * scale
     local overlay_color = modal_value("overlay_color", { r = 0, g = 0, b = 0, a = 190 })
 
-    ui.button({
+    UI.draw_modal_backdrop({
         id = id .. "_modal_backdrop",
-        parent = backdrop_parent,
-        x = 0, y = 0, width = backdrop_width, height = backdrop_height,
-        action = options.dismiss_action or options.cancel_action,
-    })
-    draw.rect({
-        parent = backdrop_parent,
-        x = 0, y = 0, width = backdrop_width, height = backdrop_height,
+        parent = parent,
+        backdrop_parent = backdrop_parent,
+        width = backdrop_width,
+        height = backdrop_height,
         color = overlay_color,
         layer = layer,
+        action = options.dismiss_action or options.cancel_action,
     })
     UI.draw_panel({
         id = panel_id, parent = parent,
@@ -97,16 +134,15 @@ function UI.draw_confirmation(options)
         anchor = "center",
         layer = layer + 3,
     })
-    local message_center_y = modal_number("message_y", 82) * scale + message_extra_height * 0.5
+    local message_top_y = modal_number("message_y", 82) * scale
     for index, line in ipairs(message_lines) do
         if line ~= "" then
-            local line_offset = (index - (#message_lines + 1) * 0.5) * message_line_spacing
             draw.text(line, {
                 parent = panel_id,
-                x = panel_w * 0.5, y = message_center_y + line_offset,
+                x = panel_w * 0.5, y = message_top_y + (index - 1) * message_line_spacing,
                 size = message_size,
                 color = modal_value("message_color", UI.colors.muted),
-                font = modal_value("message_font", UI.fonts.regular),
+                font = message_font,
                 anchor = "center",
                 layer = layer + 3,
             })

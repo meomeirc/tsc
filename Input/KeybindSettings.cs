@@ -25,6 +25,7 @@ internal static class KeybindSettings
     private static readonly HashSet<string> TouchGameplayCurrent = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> TouchGameplayPrevious = new(StringComparer.OrdinalIgnoreCase);
     private static bool SuppressNextTouchGameplayPressEdges;
+    private static bool SuppressKeybindsUntilPhysicalKeysReleased;
     private const double RepeatDelaySeconds = 0.32;
     private const double RepeatIntervalSeconds = 0.095;
     private static string _path = UserDataPaths.KeybindsPath;
@@ -194,6 +195,8 @@ internal static class KeybindSettings
 
     public static void Initialize(string? path = null)
     {
+        TextInputController.ClearKeyboardFocus();
+        SuppressKeybindsUntilPhysicalKeysReleased = false;
         if (!string.IsNullOrWhiteSpace(path)) _path = path;
         Bindings.Clear();
         RepeatRemaining.Clear();
@@ -474,6 +477,38 @@ internal static class KeybindSettings
     }
 
     /// <summary>
+    /// Text fields own normal keyboard input. Only the explicit text-field
+    /// navigation/commit/cancel actions remain available while one is focused;
+    /// every other binding is ignored so Backspace, arrows, Ctrl shortcuts, etc.
+    /// cannot also trigger menu or gameplay commands.
+    /// </summary>
+    private static bool IsBlockedByTextInput(string action)
+    {
+        if (SuppressKeybindsUntilPhysicalKeysReleased)
+            return true;
+        if (!TextInputController.HasKeyboardFocus)
+            return false;
+
+        return !action.Equals("editor_field_commit", StringComparison.OrdinalIgnoreCase) &&
+               !action.Equals("editor_field_next", StringComparison.OrdinalIgnoreCase) &&
+               !action.Equals("editor_field_previous", StringComparison.OrdinalIgnoreCase) &&
+               !action.Equals("editor_cancel", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static void NotifyTextInputFocusChanged(bool hasFocus)
+    {
+        // Discard navigation repeat state on both focus transitions. Otherwise a
+        // key held before a field receives focus could fire as soon as it blurs.
+        RepeatRemaining.Clear();
+        RepeatHeld.Clear();
+        RepeatPulses.Clear();
+        // After blur, keep shortcuts suppressed until the key that committed or
+        // cancelled the field (or any other held key) is released. This prevents
+        // Enter/Backspace/arrows from leaking into the newly exposed menu.
+        SuppressKeybindsUntilPhysicalKeysReleased = !hasFocus && PhysicalKeyboard.DownScancodes().Length > 0;
+    }
+
+    /// <summary>
     /// Replaces the gameplay actions currently held by Android touch lanes. Called
     /// once per gameplay frame; preserving the previous set gives touch the same
     /// press/release edges as physical keys.
@@ -505,16 +540,17 @@ internal static class KeybindSettings
     }
 
     public static bool IsTouchDown(string action)
-        => !IsTemporarilyDisabled(action) && Bindings.ContainsKey(action) &&
+        => !IsTemporarilyDisabled(action) && !IsBlockedByTextInput(action) && Bindings.ContainsKey(action) &&
            TouchGameplayCurrent.Contains(action);
 
     public static bool IsTouchPressed(string action)
-        => !IsTemporarilyDisabled(action) && Bindings.ContainsKey(action) &&
+        => !IsTemporarilyDisabled(action) && !IsBlockedByTextInput(action) && Bindings.ContainsKey(action) &&
            TouchGameplayCurrent.Contains(action) && !TouchGameplayPrevious.Contains(action);
 
     public static bool IsDown(string action, bool previous = false)
     {
-        if (IsTemporarilyDisabled(action) || !Bindings.TryGetValue(action, out var binding)) return false;
+        if (IsTemporarilyDisabled(action) || IsBlockedByTextInput(action) ||
+            !Bindings.TryGetValue(action, out var binding)) return false;
         var touchDown = previous
             ? TouchGameplayPrevious.Contains(action)
             : TouchGameplayCurrent.Contains(action);
@@ -531,7 +567,8 @@ internal static class KeybindSettings
     /// </summary>
     public static bool IsModifierBindingDown(string action, bool previous = false)
     {
-        if (IsTemporarilyDisabled(action) || !Bindings.TryGetValue(action, out var binding)) return false;
+        if (IsTemporarilyDisabled(action) || IsBlockedByTextInput(action) ||
+            !Bindings.TryGetValue(action, out var binding)) return false;
 
         static bool SlotDown(KeybindSlot slot, bool previous)
         {
@@ -552,7 +589,8 @@ internal static class KeybindSettings
     /// </summary>
     public static bool IsModifierBindingHeld(string action)
     {
-        if (IsTemporarilyDisabled(action) || !Bindings.TryGetValue(action, out var binding)) return false;
+        if (IsTemporarilyDisabled(action) || IsBlockedByTextInput(action) ||
+            !Bindings.TryGetValue(action, out var binding)) return false;
 
         static bool ModifierBindingHeld(IReadOnlyList<int>? scancodes)
         {
@@ -571,7 +609,8 @@ internal static class KeybindSettings
 
     public static bool IsModifierPartHeld(string action)
     {
-        if (IsTemporarilyDisabled(action) || !Bindings.TryGetValue(action, out var binding)) return false;
+        if (IsTemporarilyDisabled(action) || IsBlockedByTextInput(action) ||
+            !Bindings.TryGetValue(action, out var binding)) return false;
 
         static bool ModifierPartHeld(IReadOnlyList<int>? scancodes)
         {
@@ -610,6 +649,17 @@ internal static class KeybindSettings
     public static void UpdateRepeat(double deltaSeconds)
     {
         RepeatPulses.Clear();
+        if (SuppressKeybindsUntilPhysicalKeysReleased)
+        {
+            if (PhysicalKeyboard.DownScancodes().Length == 0)
+                SuppressKeybindsUntilPhysicalKeysReleased = false;
+            else
+            {
+                RepeatRemaining.Clear();
+                RepeatHeld.Clear();
+                return;
+            }
+        }
         deltaSeconds = Math.Clamp(deltaSeconds, 0.0, 0.25);
         foreach (var item in Defaults)
         {
@@ -646,7 +696,7 @@ internal static class KeybindSettings
     }
 
     public static bool IsReleased(string action)
-        => !IsTemporarilyDisabled(action) &&
+        => !IsTemporarilyDisabled(action) && !IsBlockedByTextInput(action) &&
            Bindings.ContainsKey(action) &&
            IsDown(action, previous: true) &&
            !IsDown(action);
@@ -656,11 +706,13 @@ internal static class KeybindSettings
     /// without making it a global alias for menu confirmation or other actions.
     /// </summary>
     public static bool IsTextFieldCommitPressed()
-        => IsPressed("editor_field_commit") || PhysicalKeyboard.IsPressed(PhysicalKeyboard.NumpadEnterScancode);
+        => !SuppressKeybindsUntilPhysicalKeysReleased &&
+           (IsPressed("editor_field_commit") || PhysicalKeyboard.IsPressed(PhysicalKeyboard.NumpadEnterScancode));
 
     public static bool IsPhysicalPressed(string action)
     {
-        if (IsTemporarilyDisabled(action) || !Bindings.TryGetValue(action, out var binding) ||
+        if (IsTemporarilyDisabled(action) || IsBlockedByTextInput(action) ||
+            !Bindings.TryGetValue(action, out var binding) ||
             IsRepeatableMenuAction(action))
             return false;
 
@@ -693,7 +745,8 @@ internal static class KeybindSettings
     /// </summary>
     public static bool IsPressedWithAdditionalModifiers(string action)
     {
-        if (IsTemporarilyDisabled(action) || !Bindings.TryGetValue(action, out var binding) ||
+        if (IsTemporarilyDisabled(action) || IsBlockedByTextInput(action) ||
+            !Bindings.TryGetValue(action, out var binding) ||
             IsRepeatableMenuAction(action))
             return false;
 
@@ -729,7 +782,8 @@ internal static class KeybindSettings
 
     public static bool IsPressed(string action)
     {
-        if (IsTemporarilyDisabled(action) || !Bindings.TryGetValue(action, out var binding)) return false;
+        if (IsTemporarilyDisabled(action) || IsBlockedByTextInput(action) ||
+            !Bindings.TryGetValue(action, out var binding)) return false;
         if (IsRepeatableMenuAction(action))
             return RepeatPulses.Contains(action);
 

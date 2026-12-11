@@ -70,6 +70,159 @@ local UI = theme_overrides == imported_theme_defaults
 -- selected-skin override first and the Default counterpart when an override
 -- cannot be loaded. pcall then keeps a failed optional component local.
 ui_style = UI
+
+-- Every modal uses the same translucent backdrop and input shield. Keeping this
+-- in the shared UI layer prevents confirmation and text-entry dialogs from
+-- drifting into different background treatments.
+function UI.draw_modal_backdrop(options)
+    options = options or {}
+    local id = assert(options.id, "UI.draw_modal_backdrop requires id")
+    local parent = options.parent
+    local backdrop_parent = options.backdrop_parent
+    if backdrop_parent == false then
+        backdrop_parent = nil
+    elseif backdrop_parent == nil then
+        backdrop_parent = parent
+    end
+    local width = math.max(1, tonumber(options.width or screen.width) or 1)
+    local height = math.max(1, tonumber(options.height or screen.height) or 1)
+    local layer = tonumber(options.layer) or 150
+    local default_modal = (UI.modals or {}).default or {}
+    local color = options.color or default_modal.overlay_color or { r = 0, g = 0, b = 0, a = 190 }
+
+    ui.button({
+        id = id,
+        parent = backdrop_parent,
+        x = 0, y = 0, width = width, height = height,
+        action = options.action,
+    })
+    draw.rect({
+        parent = backdrop_parent,
+        x = 0, y = 0, width = width, height = height,
+        color = color,
+        layer = layer,
+    })
+end
+
+-- Shared, MoonSharp-safe text wrapping for popup descriptions. Do not use Lua
+-- patterns here: MoonSharp can reject non-greedy gmatch patterns on long paths
+-- with "pattern too complex" and disable the entire popup component.
+local function popup_measured_text_width(value, font, size)
+    if type(draw.measure_text) == "function" then
+        local ok, measured = pcall(draw.measure_text, value, { font = font, size = size })
+        if ok and type(measured) == "number" and measured >= 0 then
+            return measured
+        end
+    end
+
+    local glyphs = 0
+    local index = 1
+    while index <= #value do
+        local first = string.byte(value, index)
+        index = index + (first < 128 and 1 or first < 224 and 2 or first < 240 and 3 or 4)
+        glyphs = glyphs + 1
+    end
+    return glyphs * size * 0.55
+end
+
+function UI.normalize_popup_newlines(value)
+    local source = tostring(value or "")
+    local result = {}
+    local index = 1
+    while index <= #source do
+        local byte = string.byte(source, index)
+        if byte == 13 then
+            if string.byte(source, index + 1) == 10 then
+                index = index + 1
+            end
+            result[#result + 1] = "\n"
+        elseif byte == 10 then
+            result[#result + 1] = "\n"
+        else
+            result[#result + 1] = string.sub(source, index, index)
+        end
+        index = index + 1
+    end
+    return table.concat(result)
+end
+
+local function popup_for_each_literal_line(source, callback)
+    local start_index = 1
+    while true do
+        local newline = string.find(source, "\n", start_index, true)
+        if newline == nil then
+            callback(string.sub(source, start_index))
+            break
+        end
+        callback(string.sub(source, start_index, newline - 1))
+        start_index = newline + 1
+    end
+end
+
+local function popup_for_each_word(source_line, callback)
+    local index = 1
+    while index <= #source_line do
+        local byte = string.byte(source_line, index)
+        if byte <= 32 then
+            index = index + 1
+        else
+            local start_index = index
+            while index <= #source_line and string.byte(source_line, index) > 32 do
+                index = index + 1
+            end
+            callback(string.sub(source_line, start_index, index - 1))
+        end
+    end
+end
+
+function UI.wrap_message_lines(message, max_width, font, size)
+    local result = {}
+    max_width = math.max(1, tonumber(max_width) or 1)
+    size = math.max(1, tonumber(size) or 1)
+
+    local function measured(value)
+        return popup_measured_text_width(value, font, size)
+    end
+
+    local function append_long_word(word)
+        local chunk = ""
+        local index = 1
+        while index <= #word do
+            local first = string.byte(word, index)
+            local length = first < 128 and 1 or first < 224 and 2 or first < 240 and 3 or 4
+            local glyph = string.sub(word, index, math.min(#word, index + length - 1))
+            if chunk ~= "" and measured(chunk .. glyph) > max_width then
+                result[#result + 1] = chunk
+                chunk = glyph
+            else
+                chunk = chunk .. glyph
+            end
+            index = index + length
+        end
+        return chunk
+    end
+
+    popup_for_each_literal_line(UI.normalize_popup_newlines(message), function(paragraph)
+        local line = ""
+        popup_for_each_word(paragraph, function(word)
+            local candidate = line == "" and word or (line .. " " .. word)
+            if measured(candidate) <= max_width then
+                line = candidate
+            else
+                if line ~= "" then
+                    result[#result + 1] = line
+                    line = ""
+                end
+                line = append_long_word(word)
+            end
+        end)
+        result[#result + 1] = line
+    end)
+
+    if #result == 0 then result[1] = "" end
+    return result
+end
+
 local function load_component(path)
     local ok, result = pcall(import, path)
     if not ok then
@@ -202,6 +355,93 @@ if type(UI.draw_input) ~= "function" then
             anchor = "center", clip = options.clip, layer = (options.layer or 1) + 2 })
     end
 end
+-- Complete editable text-field rendering shared by Settings and editor menus.
+-- The host owns the TextInputController; this helper draws the same value,
+-- selection, and caret presentation for every semantic ui.input surface.
+if type(UI.draw_text_input) ~= "function" then
+    function UI.draw_text_input(options)
+        options = options or {}
+        local id = assert(options.id, "UI.draw_text_input requires id")
+        local text = tostring(options.text or "")
+        local editing = options.editing == true
+        local width = math.max(1, tonumber(options.width or 1) or 1)
+        local height = math.max(1, tonumber(options.height or 1) or 1)
+        local text_size = tonumber(options.text_size or UI.sizes.body) or UI.sizes.body
+
+        UI.draw_input({
+            id = id, parent = options.parent,
+            x = options.x or 0, y = options.y or 0,
+            width = width, height = height,
+            label = editing and "" or tostring(options.label or text),
+            text_size = text_size, text_color = options.text_color or UI.colors.text,
+            font = options.font or UI.fonts.medium,
+            background_color = options.background_color,
+            accent = editing, selected = editing,
+            action = options.action, value = options.value,
+            hit_test_priority = options.hit_test_priority,
+            clip = options.clip, layer = options.layer or 1,
+        })
+
+        if not editing then return end
+
+        local caret = math.max(0, math.min(#text, tonumber(options.caret or #text) or #text))
+        local selection_start = math.max(0, math.min(#text, tonumber(options.selection_start or 0) or 0))
+        local selection_end = math.max(selection_start,
+            math.min(#text, tonumber(options.selection_end or selection_start) or selection_start))
+        local text_width = math.max(0, tonumber(options.text_width or 0) or 0)
+        local caret_offset = math.max(0, tonumber(options.caret_offset or 0) or 0)
+        local selection_offset = math.max(0, tonumber(options.selection_offset or 0) or 0)
+        local selection_width = math.max(0, tonumber(options.selection_width or 0) or 0)
+        local fallback_char_width = text_size * 0.55
+        if text_width <= 0 then
+            text_width = math.max(1, #text * fallback_char_width)
+            caret_offset = caret * fallback_char_width
+            selection_offset = selection_start * fallback_char_width
+            selection_width = (selection_end - selection_start) * fallback_char_width
+        end
+
+        text_width = math.min(math.max(1, width - 12), text_width)
+        local text_left = (options.x or 0) + (width - text_width) * 0.5
+        caret_offset = math.min(text_width, caret_offset)
+        selection_offset = math.min(text_width, selection_offset)
+        selection_width = math.min(math.max(0, text_width - selection_offset), selection_width)
+        local layer = (options.layer or 1) + 3
+        if selection_end > selection_start and selection_width > 0 then
+            draw.rect({
+                parent = options.parent,
+                x = text_left + selection_offset,
+                y = (options.y or 0) + 4,
+                width = math.max(1, selection_width),
+                height = math.max(1, height - 8),
+                color = UI.colors.accent_dim,
+                clip = options.clip,
+                layer = layer,
+            })
+        end
+        draw.text(text, {
+            parent = options.parent,
+            x = (options.x or 0) + width * 0.5,
+            y = (options.y or 0) + height * 0.5,
+            size = text_size,
+            color = options.text_color or UI.colors.text,
+            font = options.font or UI.fonts.medium,
+            anchor = "center",
+            clip = options.clip,
+            layer = layer + 1,
+        })
+        draw.rect({
+            parent = options.parent,
+            x = text_left + caret_offset,
+            y = (options.y or 0) + 7,
+            width = 2,
+            height = math.max(1, height - 14),
+            color = options.text_color or UI.colors.text,
+            clip = options.clip,
+            layer = layer + 2,
+        })
+    end
+end
+
 if type(UI.draw_row) ~= "function" then
     function UI.draw_row(options)
         options = options or {}
@@ -212,50 +452,101 @@ if type(UI.draw_row) ~= "function" then
     end
 end
 
+local function fallback_wrap_message(message, max_width, font, size)
+    return UI.wrap_message_lines(message, max_width, font, size)
+end
+
 local function fallback_confirmation(options)
     options = options or {}
     local id = assert(options.id, "UI.draw_confirmation requires id")
     local width = math.max(1, tonumber(options.width or screen.width) or 1)
     local height = math.max(1, tonumber(options.height or screen.height) or 1)
-    local panel_w = math.min(560, width - 32)
-    local panel_h = math.min(220, height - 32)
-    local panel_x, panel_y = (width - panel_w) * 0.5, (height - panel_h) * 0.5
+    local scale = math.max(0.01, tonumber(options.scale or 1) or 1)
+    local max_panel_height = math.max(1, height - 32 * scale)
+    local panel_w = math.min(600 * scale, math.max(1, width - 32 * scale))
+    local panel_h = math.min(252 * scale, max_panel_height)
+    local panel_x = (width - panel_w) * 0.5
     local layer = tonumber(options.layer) or 150
     local parent = options.parent
     local backdrop_parent = options.backdrop_parent
     if backdrop_parent == false then backdrop_parent = nil
     elseif backdrop_parent == nil then backdrop_parent = parent end
-    ui.button({ id = id .. "_modal_backdrop", parent = backdrop_parent,
-        x = 0, y = 0, width = options.backdrop_width or width, height = options.backdrop_height or height,
-        action = options.dismiss_action or options.cancel_action })
-    draw.rect({ parent = backdrop_parent,
-        x = 0, y = 0, width = options.backdrop_width or width, height = options.backdrop_height or height,
-        color = { r = 0, g = 0, b = 0, a = 190 }, layer = layer })
+
+    local padding = 24 * scale
+    local message = tostring(options.message or "Are you sure?")
+    local message_font = UI.fonts.regular
+    local message_size = 16 * scale
+    local message_lines = {}
+    local line_spacing = message_size * 1.35
+    local max_extra = math.max(0, max_panel_height - panel_h)
+    for _ = 1, 16 do
+        message_lines = fallback_wrap_message(message, panel_w - padding * 2, message_font, message_size)
+        line_spacing = math.max(message_size * 1.15, math.min(message_size * 1.35, line_spacing))
+        local extra = math.max(0, #message_lines - 1) * line_spacing
+        if extra <= max_extra + 0.5 then
+            panel_h = math.min(max_panel_height, panel_h + extra)
+            break
+        end
+        local allowed_pitch = max_extra / math.max(1, #message_lines - 1)
+        local next_size = math.min(message_size * 0.9, allowed_pitch / 1.2)
+        if next_size >= message_size - 0.05 then next_size = message_size * 0.85 end
+        message_size = math.max(6 * scale, next_size)
+        line_spacing = message_size * 1.25
+        if message_size <= 6 * scale + 0.01 then
+            message_lines = fallback_wrap_message(message, panel_w - padding * 2, message_font, message_size)
+            line_spacing = math.max(1, math.min(line_spacing, max_extra / math.max(1, #message_lines - 1)))
+            if #message_lines > 1 then
+                message_size = math.min(message_size, line_spacing / 1.05)
+            end
+            panel_h = math.min(max_panel_height, panel_h + math.max(0, #message_lines - 1) * line_spacing)
+            break
+        end
+    end
+    local panel_y = (height - panel_h) * 0.5
+
+    UI.draw_modal_backdrop({
+        id = id .. "_modal_backdrop", parent = parent, backdrop_parent = backdrop_parent,
+        width = options.backdrop_width or width, height = options.backdrop_height or height,
+        color = { r = 0, g = 0, b = 0, a = 190 },
+        layer = layer, action = options.dismiss_action or options.cancel_action,
+    })
     draw.rect({ id = id .. "_modal_panel", parent = parent, x = panel_x, y = panel_y,
         width = panel_w, height = panel_h, color = UI.colors.panel, layer = layer + 1 })
-    draw.text(options.title or "CONFIRM", { parent = id .. "_modal_panel", x = panel_w * 0.5, y = 42,
-        size = 20, color = UI.colors.text, font = UI.fonts.bold, anchor = "center", layer = layer + 2 })
-    draw.text(options.message or "Are you sure?", { parent = id .. "_modal_panel", x = panel_w * 0.5, y = 82,
-        size = 13, color = UI.colors.muted, font = UI.fonts.regular, anchor = "center", layer = layer + 2 })
-    local button_w, button_h, gap = math.max(1, (panel_w - 52) * 0.5), 46, 12
-    local button_x, button_y = (panel_w - button_w * 2 - gap) * 0.5, panel_h - button_h - 16
+    draw.rect({ parent = id .. "_modal_panel", x = 0, y = 0, width = panel_w, height = 6 * scale,
+        color = UI.colors.accent, layer = layer + 2 })
+    draw.text(options.title or "CONFIRM", { parent = id .. "_modal_panel", x = panel_w * 0.5, y = 42 * scale,
+        size = 24 * scale, color = UI.colors.text, font = UI.fonts.bold, anchor = "center", layer = layer + 2 })
+    for index, line in ipairs(message_lines) do
+        if line ~= "" then
+            draw.text(line, { parent = id .. "_modal_panel", x = panel_w * 0.5,
+                y = 98 * scale + (index - 1) * line_spacing,
+                size = message_size, color = UI.colors.muted, font = message_font,
+                anchor = "center", layer = layer + 2 })
+        end
+    end
+
+    local button_gap, button_h, button_bottom = 16 * scale, 54 * scale, 20 * scale
+    local available_button_w = math.max(1, (panel_w - padding * 2 - button_gap) * 0.5)
+    local button_w = available_button_w
+    local button_x = padding
+    local button_y = panel_h - button_h - button_bottom
     local function fallback_button(button_id, label, x, action, primary)
         ui.button({ id = button_id, parent = id .. "_modal_panel", x = x, y = button_y,
             width = button_w, height = button_h, action = action })
         local state = ui.state(button_id)
         local color = UI.colors.button
-        if state == "pressed" then color = UI.colors.pressed
+        if state == "pressed" then color = primary and UI.colors.primary_pressed or UI.colors.pressed
         elseif state == "hovered" then color = primary and UI.colors.primary_hover or UI.colors.hover end
         if primary and state == "normal" then color = UI.colors.primary end
-        if primary and state == "pressed" then color = UI.colors.primary_pressed end
         draw.rect({ id = button_id .. "_frame", parent = id .. "_modal_panel", x = x, y = button_y,
             width = button_w, height = button_h, color = color, layer = layer + 4 })
         draw.text(label, { parent = button_id .. "_frame", x = button_w * 0.5, y = button_h * 0.5,
-            size = UI.sizes.button, color = primary and UI.colors.primary_text or UI.colors.text,
+            size = 16 * scale, color = primary and UI.colors.primary_text or UI.colors.text,
             font = UI.fonts.bold, anchor = "center", layer = layer + 6 })
     end
     fallback_button(id .. "_modal_cancel", options.cancel_label or "CANCEL", button_x, options.cancel_action, false)
-    fallback_button(id .. "_modal_confirm", options.confirm_label or "CONFIRM", button_x + button_w + gap, options.confirm_action, true)
+    fallback_button(id .. "_modal_confirm", options.confirm_label or "CONFIRM",
+        button_x + button_w + button_gap, options.confirm_action, true)
 end
 
 local modal_renderer = type(UI.draw_confirmation) == "function" and UI.draw_confirmation or fallback_confirmation

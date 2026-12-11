@@ -1,4 +1,4 @@
-﻿using System.Text.RegularExpressions;
+using System.Text.RegularExpressions;
 using System.Text;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
@@ -42,6 +42,7 @@ public sealed class Game1 : Game
         Info,
         SettingsMenu,
         ChartEditorSource,
+        ChartEditorNewChart,
         ChartEditorBundleTemplate,
         ChartEditorDifficulty,
         SongSelect,
@@ -123,8 +124,6 @@ public sealed class Game1 : Game
     private string? _settingsEditingKey;
     private string _settingsEditingText = string.Empty;
     private readonly TextInputController _settingsTextEditor = new();
-    private bool _settingsMouseSelecting;
-    private int _settingsMouseAnchor;
     private bool _settingsKeybindsOpen;
     private string _settingsTab = "general";
     private string? _keybindCaptureAction;
@@ -232,6 +231,7 @@ public sealed class Game1 : Game
     private string _chartEditorLoadItem = string.Empty;
     private string? _chartEditorLoadError;
     private string? _pendingEditorEmptyDifficulty;
+    private string? _pendingEditorEmptyDestinationFolder;
     private string? _chartEditorLoadSourcePath;
     private EditorRecoveryManifest? _pendingEditorRecoveryManifest;
     private string? _pendingFpkPath;
@@ -262,6 +262,27 @@ public sealed class Game1 : Game
     private int _chartEditorBundleTemplateIndex;
     private int _chartEditorDifficultyIndex;
     private ChartBundleTemplate _chartEditorBundleTemplate = ChartBundleTemplate.Tsc;
+    private string? _chartEditorSongsRoot;
+    private string? _chartEditorSelectedPackPath;
+    private string? _chartEditorCustomDestinationFolder;
+    private readonly TextInputController _chartEditorSongFolderNameEditor = new();
+    private string _chartEditorSongFolderName = string.Empty;
+    private bool _chartEditorSongFolderNameEditing;
+    private bool _chartEditorSongFolderNameDialogOpen;
+    private readonly TextInputController _chartEditorNewPackNameEditor = new();
+    private string _chartEditorNewPackName = string.Empty;
+    private bool _chartEditorNewPackNameEditing;
+    private bool _chartEditorNewPackDialogOpen;
+    private TextInputController? _mouseSelectingTextInput;
+    private Rectangle _mouseSelectingTextBounds;
+    private Func<string, float>? _mouseSelectingTextMeasure;
+    private Action<string>? _mouseSelectingTextChanged;
+    private Func<bool>? _mouseSelectingTextIsActive;
+    private int _chartEditorSelectedPackIndex = -1;
+    private bool _chartEditorUnsortedConfirmOpen;
+    private bool _chartEditorWarningIncludesUnsorted;
+    private bool _chartEditorWarningIncludesUnnamed;
+    private readonly List<(string Name, string Path, int SongCount)> _chartEditorPacks = new();
     private string? _errorMessage;
     private StartupScreen _startupScreen = StartupScreen.Menu;
     private KeyboardState _previousKeyboard;
@@ -816,16 +837,19 @@ public sealed class Game1 : Game
         var settingsTyping = _startupScreen == StartupScreen.SettingsMenu &&
             (_settingsEditingKey is not null || _keybindCaptureAction is not null);
         var searchTyping = _startupScreen == StartupScreen.SongSelect && _songSelect?.IsSearchActive == true;
+        var newChartNameTyping = _startupScreen == StartupScreen.ChartEditorNewChart &&
+            (_chartEditorSongFolderNameEditing || _chartEditorNewPackNameEditing);
         var playfieldTextTyping = _startupScreen == StartupScreen.Gameplay && _playfield?.EditorTextInputActive == true;
-        var textTyping = settingsTyping || searchTyping || playfieldTextTyping;
+        var textTyping = TextInputController.HasKeyboardFocus || settingsTyping || searchTyping ||
+            newChartNameTyping || playfieldTextTyping;
         var isStartupMenuScreen = _startupScreen is StartupScreen.Menu or StartupScreen.SettingsMenu or
-            StartupScreen.ChartEditorSource or StartupScreen.ChartEditorBundleTemplate or
+            StartupScreen.ChartEditorSource or StartupScreen.ChartEditorNewChart or StartupScreen.ChartEditorBundleTemplate or
             StartupScreen.ChartEditorDifficulty or StartupScreen.ChartPicker or StartupScreen.SongSelect or
             StartupScreen.Gameplay or StartupScreen.GameplayResult;
         // Escape remains a text-edit cancel key, but ordinary menu/gameplay Back
         // navigation is controlled by the configurable scancode binding.
         var physicalEscapeForExternalTextField = physicalEscapePressed &&
-            (_settingsEditingKey is not null || searchTyping ||
+            (_settingsEditingKey is not null || searchTyping || newChartNameTyping ||
              (_startupScreen == StartupScreen.SettingsMenu && _graphicsApiRelaunchConfirmOpen));
         var chartEditorOwnsBack = _startupScreen == StartupScreen.Gameplay &&
             _playfield?.ChartEditorMode == true;
@@ -854,7 +878,7 @@ public sealed class Game1 : Game
                     _settingsTextEditor.Cancel();
                     _settingsEditingKey = null;
                     _settingsEditingText = string.Empty;
-                    _settingsMouseSelecting = false;
+                    ClearTextInputMouseSelection(_settingsTextEditor);
                 }
                 else if (_settingsKeybindsOpen)
                 {
@@ -884,21 +908,39 @@ public sealed class Game1 : Game
             }
             else if (_startupScreen == StartupScreen.ChartEditorSource)
             {
-                _errorMessage = null;
                 if (_returnToSongSelectAfterEditor)
                 {
+                    _errorMessage = null;
                     _returnToSongSelectAfterEditor = false;
                     _chartEditorMode = false;
                     BeginReturnToSongSelectTransition();
                 }
                 else
                 {
+                    _errorMessage = null;
+                    _chartEditorMode = false;
                     _startupScreen = StartupScreen.Menu;
+                }
+            }
+            else if (_startupScreen == StartupScreen.ChartEditorNewChart)
+            {
+                if (_chartEditorNewPackDialogOpen)
+                    CancelNewPackDialog();
+                else if (_chartEditorUnsortedConfirmOpen)
+                    CancelUnsortedChartConfirmation();
+                else if (_chartEditorSongFolderNameDialogOpen)
+                    CancelNewChartSongFolderNameDialog();
+                else if (_chartEditorSongFolderNameEditing)
+                    CancelNewChartFolderNameEdit();
+                else
+                {
+                    _errorMessage = null;
+                    _startupScreen = StartupScreen.ChartEditorSource;
                 }
             }
             else if (_startupScreen == StartupScreen.ChartEditorBundleTemplate)
             {
-                _startupScreen = StartupScreen.ChartEditorSource;
+                _startupScreen = StartupScreen.ChartEditorNewChart;
                 _errorMessage = null;
             }
             else if (_startupScreen == StartupScreen.ChartEditorDifficulty)
@@ -1409,13 +1451,23 @@ public sealed class Game1 : Game
         {
             case StartupScreen.ChartEditorSource:
                 page = "source";
-                title = "Choose Chart Source";
+                title = "Chart Editor";
                 hint = "Choose what to open or create  |  Up/Down + Enter  |  Esc to go back";
                 selected = _chartEditorSourceIndex;
-                rowHeight = 66;
-                rowGap = 10;
+                rowHeight = 0;
+                rowGap = 14;
                 items = ChartEditorSourceLabels.Select((label, i) =>
                     (Label: label, Description: ChartEditorSourceDescriptions[i])).ToList();
+                break;
+            case StartupScreen.ChartEditorNewChart:
+                page = "new_chart";
+                title = "Create New Chart";
+                hint = "Select a pack, or click it again to clear the selection and use the root songs folder.";
+                selected = _chartEditorSelectedPackIndex;
+                rowHeight = 64;
+                rowGap = 8;
+                items = _chartEditorPacks.Select(pack =>
+                    (Label: pack.Name, Description: $"{pack.SongCount} {(pack.SongCount == 1 ? "song" : "songs")}" )).ToList();
                 break;
             case StartupScreen.ChartEditorBundleTemplate:
                 page = "template";
@@ -1452,6 +1504,8 @@ public sealed class Game1 : Game
 
         _editorMenuRuntime.UpdateStartupMenuState(
             page, title, hint, selected, items, _errorMessage, rowHeight, rowGap);
+        if (screen == StartupScreen.ChartEditorNewChart)
+            UpdateEditorNewChartMenuRuntimeState();
     }
 
     private void DrawStartupScreen(StartupScreen screen)
@@ -1495,7 +1549,7 @@ public sealed class Game1 : Game
             return;
         }
 
-        var isEditorMenuPage = (screen is StartupScreen.ChartEditorSource or
+        var isEditorMenuPage = (screen is StartupScreen.ChartEditorSource or StartupScreen.ChartEditorNewChart or
             StartupScreen.ChartEditorBundleTemplate or StartupScreen.ChartEditorDifficulty) ||
             (screen == StartupScreen.ChartPicker && _chartEditorMode);
         if (isEditorMenuPage && EnsureEditorMenuRuntime() && _editorMenuRuntime is not null)
@@ -1515,7 +1569,10 @@ public sealed class Game1 : Game
                 DrawChartPicker();
                 break;
             case StartupScreen.ChartEditorSource:
-                DrawChartEditorSourcePicker();
+                DrawChartEditorSourceChooser();
+                break;
+            case StartupScreen.ChartEditorNewChart:
+                DrawChartEditorNewChartPicker();
                 break;
             case StartupScreen.ChartEditorBundleTemplate:
                 DrawChartEditorBundleTemplatePicker();
@@ -2446,7 +2503,10 @@ public sealed class Game1 : Game
                 UpdateChartPicker(keyboard);
                 break;
             case StartupScreen.ChartEditorSource:
-                UpdateChartEditorSourcePicker(keyboard);
+                UpdateChartEditorSourceChooser(keyboard);
+                break;
+            case StartupScreen.ChartEditorNewChart:
+                UpdateChartEditorNewChartPicker(keyboard, gameTime);
                 break;
             case StartupScreen.ChartEditorBundleTemplate:
                 UpdateChartEditorBundleTemplatePicker(keyboard);
@@ -3290,7 +3350,7 @@ public sealed class Game1 : Game
 
         if (!handlingKeybindCapture && _keybindCaptureAction is null && _settingsEditingKey is not null)
         {
-            if (Pressed(keyboard, Keys.Enter))
+            if (KeybindSettings.IsTextFieldCommitPressed() || Pressed(keyboard, Keys.Enter))
             {
                 CommitSettingsValueEdit();
                 return;
@@ -3389,15 +3449,17 @@ public sealed class Game1 : Game
             return;
         }
 
-        if (_settingsMouseSelecting && mouseDown)
+        if (ReferenceEquals(_mouseSelectingTextInput, _settingsTextEditor))
         {
-            SetSettingsCaretFromMouse(mouse.Position.X, mouse.Position.Y, extendSelection: true);
-            return;
+            if (mouseDown)
+            {
+                UpdateTextInputMouseSelection(mouse.Position.X);
+                return;
+            }
+            ClearTextInputMouseSelection(_settingsTextEditor);
         }
-        if (_settingsMouseSelecting && !mouseDown)
-            _settingsMouseSelecting = false;
 
-        if (!_settingsMouseSelecting && mouseDown && previousMouse.LeftButton == Microsoft.Xna.Framework.Input.ButtonState.Pressed &&
+        if (_mouseSelectingTextInput is null && mouseDown && previousMouse.LeftButton == Microsoft.Xna.Framework.Input.ButtonState.Pressed &&
             _settingsMenuRuntime.HandleUiPointerDrag(mouse.Position.X, mouse.Position.Y))
         {
             HandleSettingsMenuAction(_settingsMenuRuntime.ConsumeUiAction(), mouse.Position.X, mouse.Position.Y);
@@ -3795,16 +3857,8 @@ public sealed class Game1 : Game
         _ => string.Empty
     };
 
-    private float MeasureSettingsEditorText(string text)
-    {
-        var measured = _settingsMenuRuntime?.MeasureTextWidthForUi(text, "Roboto-Medium.ttf", 24f) ?? 0f;
-        if (measured > 0f || string.IsNullOrEmpty(text))
-            return measured;
-
-        // Fallback for a missing custom UI font.
-        return _font is null ? text.Length * 9f : UnicodeTextRenderer.MeasureString(_font, text).X *
-            (24f / Math.Max(1f, UnicodeTextRenderer.MeasureString(_font, "Ag").Y));
-    }
+    private float MeasureSettingsEditorText(string text) =>
+        MeasureTextInputText(text, _settingsMenuRuntime);
 
     private (float TextWidth, float CaretOffset, float SelectionOffset, float SelectionWidth) GetSettingsEditorTextMetrics()
     {
@@ -3819,42 +3873,88 @@ public sealed class Game1 : Game
             MeasureSettingsEditorText(text[selectionStart..selectionEnd]));
     }
 
-    private int SettingsCaretFromMouse(string settingKey, int mouseX)
+    private static int TextInputCaretFromMouse(
+        TextInputController editor,
+        Rectangle bounds,
+        int mouseX,
+        Func<string, float> measureText)
     {
-        var text = _settingsTextEditor.Text;
-        var id = SettingsValueInputId(settingKey);
-        if (_settingsMenuRuntime is null || string.IsNullOrEmpty(id))
-            return text.Length;
-        if (!_settingsMenuRuntime.TryGetUiInputBounds(id, out var bounds) &&
-            !_settingsMenuRuntime.TryGetUiButtonBounds(id, out bounds))
-            return text.Length;
+        var text = editor.Text;
+        if (text.Length == 0)
+            return 0;
 
-        var textWidth = MeasureSettingsEditorText(text);
-        var left = bounds.X + (bounds.Width - textWidth) * 0.5f;
-        var clickX = Math.Max(0f, mouseX - left);
+        var textWidth = measureText(text);
+        var textLeft = bounds.X + (bounds.Width - textWidth) * 0.5f;
+        var clickOffset = Math.Max(0f, mouseX - textLeft);
         var previousWidth = 0f;
         for (var index = 1; index <= text.Length; index++)
         {
-            var nextWidth = MeasureSettingsEditorText(text[..index]);
-            if (clickX < (previousWidth + nextWidth) * 0.5f)
+            var nextWidth = measureText(text[..index]);
+            if (clickOffset < (previousWidth + nextWidth) * 0.5f)
                 return index - 1;
             previousWidth = nextWidth;
         }
         return text.Length;
     }
 
-    private void SetSettingsCaretFromMouse(int mouseX, int mouseY, bool extendSelection)
+    private float MeasureTextInputText(string text, SkinRuntime? runtime)
     {
-        if (_settingsEditingKey is null || _settingsMenuRuntime is null)
+        const float textSize = 16f;
+        var measured = runtime?.MeasureTextWidthForUi(text, "Roboto-Medium.ttf", textSize) ?? 0f;
+        if (measured > 0f || string.IsNullOrEmpty(text))
+            return measured;
+        if (_font is null)
+            return text.Length * textSize * 0.55f;
+
+        var referenceHeight = UnicodeTextRenderer.MeasureString(_font, "Ag").Y;
+        var fallbackWidth = UnicodeTextRenderer.MeasureString(_font, text).X;
+        return fallbackWidth * (textSize / Math.Max(1f, referenceHeight));
+    }
+
+    private void BeginTextInputMouseSelection(
+        TextInputController editor,
+        Rectangle bounds,
+        int mouseX,
+        Func<string, float> measureText,
+        Action<string> onTextChanged,
+        Func<bool> isActive)
+    {
+        editor.SetCaret(TextInputCaretFromMouse(editor, bounds, mouseX, measureText), extendSelection: false);
+        _mouseSelectingTextInput = editor;
+        _mouseSelectingTextBounds = bounds;
+        _mouseSelectingTextMeasure = measureText;
+        _mouseSelectingTextChanged = onTextChanged;
+        _mouseSelectingTextIsActive = isActive;
+    }
+
+    private void UpdateTextInputMouseSelection(int mouseX)
+    {
+        var editor = _mouseSelectingTextInput;
+        var measureText = _mouseSelectingTextMeasure;
+        if (editor is null || measureText is null)
             return;
-        var id = SettingsValueInputId(_settingsEditingKey);
-        if (string.IsNullOrEmpty(id) ||
-            (!_settingsMenuRuntime.TryGetUiInputBounds(id, out var bounds) &&
-             !_settingsMenuRuntime.TryGetUiButtonBounds(id, out bounds)))
+
+        if (GlobalInput.Mouse.LeftButton != Microsoft.Xna.Framework.Input.ButtonState.Pressed ||
+            _mouseSelectingTextIsActive?.Invoke() == false)
+        {
+            ClearTextInputMouseSelection(editor);
             return;
-        var caret = SettingsCaretFromMouse(_settingsEditingKey, mouseX);
-        _settingsTextEditor.SetCaret(caret, extendSelection);
-        _settingsEditingText = _settingsTextEditor.Text;
+        }
+
+        editor.SetCaret(TextInputCaretFromMouse(editor, _mouseSelectingTextBounds, mouseX, measureText),
+            extendSelection: true);
+        _mouseSelectingTextChanged?.Invoke(editor.Text);
+    }
+
+    private void ClearTextInputMouseSelection(TextInputController? editor = null)
+    {
+        if (editor is not null && !ReferenceEquals(_mouseSelectingTextInput, editor))
+            return;
+        _mouseSelectingTextInput = null;
+        _mouseSelectingTextBounds = Rectangle.Empty;
+        _mouseSelectingTextMeasure = null;
+        _mouseSelectingTextChanged = null;
+        _mouseSelectingTextIsActive = null;
     }
 
     private void HandleSettingsMenuAction(SkinUiAction? action, int mouseX = 0, int mouseY = 0)
@@ -3862,7 +3962,7 @@ public sealed class Game1 : Game
         if (action is null || _settingsMenuRuntime is null)
         {
             CommitSettingsValueEdit();
-            _settingsMouseSelecting = false;
+            ClearTextInputMouseSelection(_settingsTextEditor);
             return;
         }
 
@@ -3888,12 +3988,26 @@ public sealed class Game1 : Game
                 CommitSettingsValueEdit();
                 _settingsEditingKey = settingKey;
                 _settingsTextEditor.Begin(GetSettingsValueForEditing(settingKey));
+                _settingsTextEditor.Focus();
                 _settingsEditingText = _settingsTextEditor.Text;
             }
-            var caret = SettingsCaretFromMouse(settingKey, mouseX);
-            _settingsTextEditor.SetCaret(caret, extendSelection: false);
-            _settingsMouseAnchor = caret;
-            _settingsMouseSelecting = true;
+            var inputId = SettingsValueInputId(settingKey);
+            if (_settingsMenuRuntime.TryGetUiInputBounds(inputId, out var bounds) ||
+                _settingsMenuRuntime.TryGetUiButtonBounds(inputId, out bounds))
+            {
+                BeginTextInputMouseSelection(
+                    _settingsTextEditor,
+                    bounds,
+                    mouseX,
+                    MeasureSettingsEditorText,
+                    text => _settingsEditingText = text,
+                    () => _settingsEditingKey is not null);
+            }
+            else
+            {
+                _settingsTextEditor.SetCaret(_settingsTextEditor.Text.Length, extendSelection: false);
+                ClearTextInputMouseSelection();
+            }
             return;
         }
 
@@ -3916,7 +4030,7 @@ public sealed class Game1 : Game
 #endif
 
         CommitSettingsValueEdit();
-        _settingsMouseSelecting = false;
+        ClearTextInputMouseSelection(_settingsTextEditor);
 
         if (name == "back_main_menu")
         {
@@ -4349,7 +4463,7 @@ public sealed class Game1 : Game
         _settingsTextEditor.Commit();
         _settingsEditingKey = null;
         _settingsEditingText = string.Empty;
-        _settingsMouseSelecting = false;
+        ClearTextInputMouseSelection(_settingsTextEditor);
 
         text = text.Replace(',', '.');
         if (string.IsNullOrWhiteSpace(settingKey) || _settingsMenuRuntime is null ||
@@ -4418,7 +4532,8 @@ public sealed class Game1 : Game
         _settingsEditingKey = null;
         _settingsEditingText = string.Empty;
         _settingsTextEditor.Begin(string.Empty);
-        _settingsMouseSelecting = false;
+        _settingsTextEditor.Blur();
+        ClearTextInputMouseSelection(_settingsTextEditor);
         ResetKeybindCapture();
         _settingsKeybindsOpen = false;
         _settingsSkinDropdownOpen = false;
@@ -4514,6 +4629,8 @@ public sealed class Game1 : Game
 
         _editorMenuRuntime.UpdateStartupMenuState(
             page, title, hint, selectedIndex, items, _errorMessage, rowHeight, rowGap);
+        if (string.Equals(page, "new_chart", StringComparison.Ordinal))
+            UpdateEditorNewChartMenuRuntimeState();
         _editorMenuRuntime.UpdateScreen(width, height);
         var mouse = GlobalInput.Mouse;
         _editorMenuRuntime.UpdateUiPointer(
@@ -5409,6 +5526,7 @@ public sealed class Game1 : Game
             StartupScreen.SongSelect => "song_select",
             StartupScreen.ChartPicker => "chart_picker",
             StartupScreen.ChartEditorSource => "chart_editor_source",
+            StartupScreen.ChartEditorNewChart => "chart_editor_new_chart",
             StartupScreen.ChartEditorBundleTemplate => "chart_editor_bundle_template",
             StartupScreen.ChartEditorDifficulty => "chart_editor_difficulty",
             StartupScreen.Gameplay => "gameplay",
@@ -5428,6 +5546,24 @@ public sealed class Game1 : Game
             return;
         }
 
+        if (_startupScreen == StartupScreen.ChartEditorNewChart &&
+            _chartEditorNewPackDialogOpen && _chartEditorNewPackNameEditing)
+        {
+            var previousName = _chartEditorNewPackNameEditor.Text;
+            _chartEditorNewPackNameEditor.HandleCharacter(e.Character, AllowNewChartFolderNameCharacter);
+            _chartEditorNewPackName = _chartEditorNewPackNameEditor.Text;
+            if (!string.Equals(previousName, _chartEditorNewPackName, StringComparison.Ordinal))
+                _errorMessage = null;
+            return;
+        }
+
+        if (_startupScreen == StartupScreen.ChartEditorNewChart && _chartEditorSongFolderNameEditing)
+        {
+            _chartEditorSongFolderNameEditor.HandleCharacter(e.Character, AllowNewChartFolderNameCharacter);
+            _chartEditorSongFolderName = _chartEditorSongFolderNameEditor.Text;
+            return;
+        }
+
         if (_startupScreen == StartupScreen.SongSelect)
             _songSelect?.HandleTextInput(e);
     }
@@ -5440,12 +5576,13 @@ public sealed class Game1 : Game
 
     private static readonly string[] ChartEditorSourceDescriptions =
     {
-        "Create a blank chart and choose its bundle type and starting difficulty.",
-        "Open a .tsc, .ares, .tsts, or .zip file, the bundle type is detected automatically."
+        "Create a blank chart inside a pack, or save it unsorted in the songs folder.",
+        "Open a .tsc, .ares, .tsts, or .zip file; the bundle type is detected automatically."
     };
 
     private void OpenChartEditorSourcePicker()
     {
+        ClearChartEditorTextInputMouseSelection();
         _chartEditorMode = true;
         _returnToSongSelectAfterEditor = false;
         _pendingPlayMode = false;
@@ -5456,11 +5593,469 @@ public sealed class Game1 : Game
         _pendingAresPath = null;
         _pendingChartName = null;
         _chartEditorSourceIndex = 0;
+        _chartEditorBundleTemplateIndex = 0;
+        _chartEditorBundleTemplate = ChartEditorBundleTemplates[0];
+        _chartEditorDifficultyIndex = Array.IndexOf(ChartEditorDifficultyNames, "Expert");
+        if (_chartEditorDifficultyIndex < 0)
+            _chartEditorDifficultyIndex = 0;
+        _chartEditorSelectedPackIndex = -1;
+        _chartEditorSelectedPackPath = null;
+        _chartEditorCustomDestinationFolder = null;
+        _chartEditorSongFolderName = string.Empty;
+        _chartEditorSongFolderNameEditor.Begin(string.Empty);
+        _chartEditorSongFolderNameEditor.Blur();
+        _chartEditorSongFolderNameEditing = false;
+        _chartEditorSongFolderNameDialogOpen = false;
+        _chartEditorNewPackName = string.Empty;
+        _chartEditorNewPackNameEditor.Begin(string.Empty);
+        _chartEditorNewPackNameEditor.Blur();
+        _chartEditorNewPackNameEditing = false;
+        _chartEditorNewPackDialogOpen = false;
+        _chartEditorWarningIncludesUnsorted = false;
+        _chartEditorWarningIncludesUnnamed = false;
+        _chartEditorUnsortedConfirmOpen = false;
         _errorMessage = null;
         _startupScreen = StartupScreen.ChartEditorSource;
     }
 
-    private void UpdateChartEditorSourcePicker(KeyboardState keyboard)
+    private void RefreshChartEditorPackList()
+    {
+        _chartEditorSongsRoot = FindSongsRootForChartZipCache();
+        Directory.CreateDirectory(_chartEditorSongsRoot);
+        var previouslySelectedPath = _chartEditorSelectedPackPath;
+        _chartEditorPacks.Clear();
+
+        foreach (var directory in Directory.EnumerateDirectories(_chartEditorSongsRoot)
+                     .OrderBy(path => Path.GetFileName(path), StringComparer.OrdinalIgnoreCase))
+        {
+            var name = Path.GetFileName(directory);
+            if (string.IsNullOrWhiteSpace(name) || name.StartsWith(".", StringComparison.Ordinal) ||
+                string.Equals(name, "_cache", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var songCount = CountSongsInEditorPack(directory);
+            // A folder directly under songs that already contains chart data or
+            // song.json is a loose song folder, not a pack. Packs contain song
+            // folders one level below them.
+            if (songCount < 0)
+                continue;
+
+            _chartEditorPacks.Add((name, Path.GetFullPath(directory), songCount));
+        }
+
+        _chartEditorSelectedPackIndex = -1;
+        _chartEditorSelectedPackPath = null;
+        if (!string.IsNullOrWhiteSpace(previouslySelectedPath))
+        {
+            var previousIndex = _chartEditorPacks.FindIndex(pack =>
+                string.Equals(pack.Path, previouslySelectedPath, StringComparison.OrdinalIgnoreCase));
+            if (previousIndex >= 0)
+            {
+                _chartEditorSelectedPackIndex = previousIndex;
+                _chartEditorSelectedPackPath = _chartEditorPacks[previousIndex].Path;
+            }
+        }
+    }
+
+    private static int CountSongsInEditorPack(string packPath)
+    {
+        var songs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var chartExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { ".tsc", ".ares", ".fpk", ".tsts", ".zip" };
+
+        try
+        {
+            // A song can store TSC/ARES/FPK charts directly in its own folder,
+            // or use the TSTS song.json + charts/ layout. Neither is a pack.
+            var topLevelFiles = Directory.EnumerateFiles(packPath, "*", SearchOption.TopDirectoryOnly).ToArray();
+            if (File.Exists(Path.Combine(packPath, "song.json")) ||
+                File.Exists(Path.Combine(packPath, "music.opus")) ||
+                topLevelFiles.Any(file => chartExtensions.Contains(Path.GetExtension(file)) &&
+                    !string.Equals(Path.GetExtension(file), ".zip", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(Path.GetExtension(file), ".tsts", StringComparison.OrdinalIgnoreCase)))
+                return -1;
+
+            // Standalone song bundles stored directly in a pack remain countable.
+            foreach (var file in Directory.EnumerateFiles(packPath, "*", SearchOption.TopDirectoryOnly))
+            {
+                var extension = Path.GetExtension(file);
+                if (extension.Equals(".tsts", StringComparison.OrdinalIgnoreCase) ||
+                    extension.Equals(".zip", StringComparison.OrdinalIgnoreCase))
+                    songs.Add("file:" + Path.GetFullPath(file));
+            }
+
+            foreach (var songDirectory in Directory.EnumerateDirectories(packPath))
+            {
+                try
+                {
+                    if (Directory.EnumerateFiles(songDirectory, "*", SearchOption.AllDirectories)
+                        .Any(file => chartExtensions.Contains(Path.GetExtension(file))))
+                        songs.Add(Path.GetFullPath(songDirectory));
+                }
+                catch
+                {
+                    // One unreadable song folder should not hide the rest of the pack list.
+                }
+            }
+
+        }
+        catch
+        {
+            return songs.Count;
+        }
+
+        return songs.Count;
+    }
+
+    private void UpdateEditorNewChartMenuRuntimeState()
+    {
+        if (_editorMenuRuntime is null)
+            return;
+
+        var formatOptions = ChartEditorBundleTemplateLabels
+            .Select((label, index) => (Label: label, Value: index)).ToList();
+        var difficultyOptions = ChartEditorDifficultyNames
+            .Select((label, index) => (Label: label, Value: index)).ToList();
+
+        _editorMenuRuntime.UpdateNewChartMenuState(
+            selectedPackIndex: _chartEditorSelectedPackIndex,
+            destinationPath: GetNewChartDestinationDisplayPath(),
+            formatIndex: _chartEditorBundleTemplateIndex,
+            formatLabel: ChartEditorBundleTemplateLabels[_chartEditorBundleTemplateIndex],
+            formatOptions: formatOptions,
+            difficultyIndex: _chartEditorDifficultyIndex,
+            difficultyLabel: ChartEditorDifficultyNames[_chartEditorDifficultyIndex],
+            difficultyOptions: difficultyOptions,
+            unsortedConfirmationOpen: _chartEditorUnsortedConfirmOpen,
+            songFolderNameDialogOpen: _chartEditorSongFolderNameDialogOpen,
+            songFolderNameInput: CreateChartEditorTextInputState(
+                _chartEditorSongFolderNameEditor, _chartEditorSongFolderNameEditing, _chartEditorSongFolderName),
+            warningTitle: _chartEditorWarningIncludesUnnamed ? "CONFIRM SONG FOLDER NAME?" : "SAVE UNSORTED CHART?",
+            warningMessage: GetNewChartWarningMessage(),
+            warningConfirmLabel: "CREATE CHART",
+            createPackDialogOpen: _chartEditorNewPackDialogOpen,
+            createPackNameInput: CreateChartEditorTextInputState(
+                _chartEditorNewPackNameEditor, _chartEditorNewPackNameEditing, _chartEditorNewPackName));
+    }
+
+    private string GetNewChartWarningMessage()
+    {
+        var warningParts = new List<string>();
+        if (_chartEditorWarningIncludesUnsorted)
+            warningParts.Add("No pack is selected, so the chart will be saved in the root songs folder (unsorted).");
+        if (_chartEditorWarningIncludesUnnamed)
+            warningParts.Add("No folder name was entered, so the song folder will be named \"Untitled Song\".");
+        return warningParts.Count == 0
+            ? "Continue?"
+            : string.Join(" ", warningParts) + " Destination: " + GetNewChartDestinationDisplayPath() + " Continue?";
+    }
+
+    private SkinTextInputState CreateChartEditorTextInputState(
+        TextInputController editor,
+        bool editing,
+        string committedText)
+    {
+        var text = editing ? editor.Text : committedText ?? string.Empty;
+        var caret = editing ? Math.Clamp(editor.Caret, 0, text.Length) : text.Length;
+        var selectionStart = editing ? Math.Clamp(editor.SelectionStart, 0, text.Length) : caret;
+        var selectionEnd = editing ? Math.Clamp(editor.SelectionEnd, selectionStart, text.Length) : caret;
+        return new SkinTextInputState(
+            text,
+            editing,
+            caret,
+            selectionStart,
+            selectionEnd,
+            MeasureChartEditorInputText(text),
+            MeasureChartEditorInputText(text[..caret]),
+            MeasureChartEditorInputText(text[..selectionStart]),
+            MeasureChartEditorInputText(text[selectionStart..selectionEnd]));
+    }
+
+    private float MeasureChartEditorInputText(string text) =>
+        MeasureTextInputText(text, _editorMenuRuntime);
+
+    private bool TryGetChartEditorTextInputBounds(string inputId, Rectangle? fallbackBounds, out Rectangle bounds)
+    {
+        if (_editorMenuRuntime is not null && _editorMenuRuntime.TryGetUiInputBounds(inputId, out bounds))
+            return true;
+        if (fallbackBounds is { } fallback && !fallback.IsEmpty)
+        {
+            bounds = fallback;
+            return true;
+        }
+        bounds = Rectangle.Empty;
+        return false;
+    }
+
+    private void BeginNewPackNameEdit(int mouseX, Rectangle? fallbackBounds = null)
+    {
+        if (!_chartEditorNewPackNameEditing)
+        {
+            _chartEditorNewPackNameEditor.Begin(_chartEditorNewPackName);
+            _chartEditorNewPackNameEditing = true;
+        }
+        _chartEditorNewPackNameEditor.Focus();
+
+        const string inputId = "new_chart_create_pack_modal_name_input";
+        if (TryGetChartEditorTextInputBounds(inputId, fallbackBounds, out var bounds))
+        {
+            BeginTextInputMouseSelection(
+                _chartEditorNewPackNameEditor,
+                bounds,
+                mouseX,
+                MeasureChartEditorInputText,
+                text => _chartEditorNewPackName = text,
+                () => _chartEditorNewPackNameEditing);
+        }
+        else
+        {
+            _chartEditorNewPackNameEditor.SetCaret(_chartEditorNewPackNameEditor.Text.Length, extendSelection: false);
+            ClearTextInputMouseSelection();
+        }
+        UpdateEditorNewChartMenuRuntimeState();
+    }
+
+    private void OpenNewPackDialog()
+    {
+        ClearChartEditorTextInputMouseSelection();
+        _chartEditorNewPackName = string.Empty;
+        _chartEditorNewPackNameEditor.Begin(string.Empty);
+        _chartEditorNewPackNameEditing = true;
+        _chartEditorNewPackNameEditor.Focus();
+        _chartEditorNewPackDialogOpen = true;
+        _errorMessage = null;
+        UpdateEditorNewChartMenuRuntimeState();
+    }
+
+    private void CommitNewPackNameEdit()
+    {
+        if (!_chartEditorNewPackNameEditing)
+            return;
+        _chartEditorNewPackNameEditor.Commit();
+        _chartEditorNewPackName = _chartEditorNewPackNameEditor.Text.Trim();
+        _chartEditorNewPackNameEditing = false;
+        ClearChartEditorTextInputMouseSelection();
+    }
+
+    private void CancelNewPackDialog()
+    {
+        _chartEditorNewPackNameEditor.Cancel();
+        _chartEditorNewPackName = string.Empty;
+        _chartEditorNewPackNameEditing = false;
+        ClearChartEditorTextInputMouseSelection();
+        _chartEditorNewPackDialogOpen = false;
+        _errorMessage = null;
+        UpdateEditorNewChartMenuRuntimeState();
+    }
+
+    private void ConfirmCreateEditorPack()
+    {
+        try
+        {
+            CommitNewPackNameEdit();
+            var name = (_chartEditorNewPackName ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(name))
+                throw new IOException("Enter a name for the new pack.");
+            if (!IsValidNewChartFolderName(name) || name.StartsWith(".", StringComparison.Ordinal) ||
+                string.Equals(name, "_cache", StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Enter a valid pack name. Names starting with a dot and the name _cache are reserved.");
+
+            var songsRoot = Path.GetFullPath(_chartEditorSongsRoot ?? FindSongsRootForChartZipCache());
+            Directory.CreateDirectory(songsRoot);
+            var existingDirectory = Directory.EnumerateDirectories(songsRoot).FirstOrDefault(path =>
+                string.Equals(Path.GetFileName(path), name, StringComparison.OrdinalIgnoreCase));
+            var packPath = Path.GetFullPath(Path.Combine(songsRoot, name));
+            if (existingDirectory is not null || Directory.Exists(packPath) || File.Exists(packPath))
+                throw new IOException($"A folder named \"{name}\" already exists inside the songs folder.");
+
+            Directory.CreateDirectory(packPath);
+            _chartEditorSelectedPackPath = packPath;
+            _chartEditorCustomDestinationFolder = null;
+            RefreshChartEditorPackList();
+            _chartEditorSelectedPackIndex = _chartEditorPacks.FindIndex(pack =>
+                string.Equals(pack.Path, packPath, StringComparison.OrdinalIgnoreCase));
+            _chartEditorSelectedPackPath = _chartEditorSelectedPackIndex >= 0 ? packPath : null;
+            _chartEditorNewPackDialogOpen = false;
+            _chartEditorNewPackNameEditing = false;
+            ClearChartEditorTextInputMouseSelection();
+            _chartEditorNewPackName = string.Empty;
+            _errorMessage = null;
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = $"Could not create pack: {ex.Message}";
+            if (_chartEditorNewPackDialogOpen)
+            {
+                _chartEditorNewPackNameEditor.Begin(_chartEditorNewPackName);
+                _chartEditorNewPackNameEditing = true;
+                _chartEditorNewPackNameEditor.Focus();
+            }
+        }
+        UpdateEditorNewChartMenuRuntimeState();
+    }
+
+    private (Rectangle Panel, Rectangle NameInput, Rectangle Cancel, Rectangle Confirm) GetNewPackDialogLayout(int width, int height)
+    {
+        var panelWidth = Math.Min(560, Math.Max(1, width - 32));
+        var panelHeight = Math.Min(280, Math.Max(1, height - 32));
+        var panel = new Rectangle((width - panelWidth) / 2, (height - panelHeight) / 2, panelWidth, panelHeight);
+        var input = new Rectangle(panel.X + 24, panel.Y + 132, panel.Width - 48, 42);
+        var buttonGap = 12;
+        var buttonWidth = (panel.Width - 48 - buttonGap) / 2;
+        var buttonY = panel.Bottom - 62;
+        var cancel = new Rectangle(panel.X + 24, buttonY, buttonWidth, 42);
+        var confirm = new Rectangle(panel.X + 24 + buttonWidth + buttonGap, buttonY, buttonWidth, 42);
+        return (panel, input, cancel, confirm);
+    }
+
+    private void OpenNewChartSongFolderNameDialog()
+    {
+        ClearChartEditorTextInputMouseSelection();
+        _chartEditorSongFolderNameEditor.Begin(_chartEditorSongFolderName ?? string.Empty);
+        _chartEditorSongFolderNameEditing = true;
+        _chartEditorSongFolderNameEditor.Focus();
+        _chartEditorSongFolderNameDialogOpen = true;
+        _errorMessage = null;
+        UpdateEditorNewChartMenuRuntimeState();
+    }
+
+    private void CancelNewChartSongFolderNameDialog()
+    {
+        if (_chartEditorSongFolderNameEditing)
+        {
+            _chartEditorSongFolderNameEditor.Cancel();
+            _chartEditorSongFolderName = _chartEditorSongFolderNameEditor.Text;
+        }
+        else
+        {
+            _chartEditorSongFolderNameEditor.Blur();
+        }
+        _chartEditorSongFolderNameEditing = false;
+        _chartEditorSongFolderNameDialogOpen = false;
+        ClearChartEditorTextInputMouseSelection();
+        _errorMessage = null;
+        UpdateEditorNewChartMenuRuntimeState();
+    }
+
+    private void BeginNewChartFolderNameEdit(int mouseX, Rectangle? fallbackBounds = null)
+    {
+        if (!_chartEditorSongFolderNameEditing)
+        {
+            _chartEditorSongFolderNameEditor.Begin(_chartEditorSongFolderName);
+            _chartEditorSongFolderNameEditing = true;
+        }
+        _chartEditorSongFolderNameEditor.Focus();
+
+        const string inputId = "new_chart_song_folder_name_modal_name_input";
+        if (TryGetChartEditorTextInputBounds(inputId, fallbackBounds, out var bounds))
+        {
+            BeginTextInputMouseSelection(
+                _chartEditorSongFolderNameEditor,
+                bounds,
+                mouseX,
+                MeasureChartEditorInputText,
+                text => _chartEditorSongFolderName = text,
+                () => _chartEditorSongFolderNameEditing);
+        }
+        else
+        {
+            _chartEditorSongFolderNameEditor.SetCaret(_chartEditorSongFolderNameEditor.Text.Length, extendSelection: false);
+            ClearTextInputMouseSelection();
+        }
+    }
+
+    private void UpdateChartEditorTextInputMouseSelection()
+    {
+        if (ReferenceEquals(_mouseSelectingTextInput, _chartEditorNewPackNameEditor) ||
+            ReferenceEquals(_mouseSelectingTextInput, _chartEditorSongFolderNameEditor))
+            UpdateTextInputMouseSelection(GlobalInput.Mouse.Position.X);
+    }
+
+    private void ClearChartEditorTextInputMouseSelection()
+    {
+        ClearTextInputMouseSelection(_chartEditorNewPackNameEditor);
+        ClearTextInputMouseSelection(_chartEditorSongFolderNameEditor);
+    }
+
+    private static bool AllowNewChartFolderNameCharacter(string text, char character)
+    {
+        if (text.Length >= 64 || char.IsControl(character))
+            return false;
+        return character is not ('/' or '\\' or ':' or '*' or '?' or '"' or '<' or '>' or '|');
+    }
+
+    private void CommitNewChartFolderNameEdit()
+    {
+        if (!_chartEditorSongFolderNameEditing)
+            return;
+        _chartEditorSongFolderNameEditor.Commit();
+        _chartEditorSongFolderName = _chartEditorSongFolderNameEditor.Text.Trim();
+        _chartEditorSongFolderNameEditing = false;
+        ClearChartEditorTextInputMouseSelection();
+    }
+
+    private void CancelNewChartFolderNameEdit()
+    {
+        if (!_chartEditorSongFolderNameEditing)
+            return;
+        _chartEditorSongFolderNameEditor.Cancel();
+        _chartEditorSongFolderName = _chartEditorSongFolderNameEditor.Text;
+        _chartEditorSongFolderNameEditing = false;
+        ClearChartEditorTextInputMouseSelection();
+    }
+
+    private string GetNewChartDestinationFolder()
+    {
+        var root = _chartEditorSongsRoot ?? FindSongsRootForChartZipCache();
+        var parent = !string.IsNullOrWhiteSpace(_chartEditorCustomDestinationFolder)
+            ? Path.GetDirectoryName(Path.GetFullPath(_chartEditorCustomDestinationFolder)) ?? root
+            : _chartEditorSelectedPackIndex >= 0 && _chartEditorSelectedPackIndex < _chartEditorPacks.Count
+                ? _chartEditorPacks[_chartEditorSelectedPackIndex].Path
+                : root;
+        var folderName = GetProposedNewChartFolderName();
+        return Path.GetFullPath(Path.Combine(parent, folderName));
+    }
+
+    private string GetProposedNewChartFolderName()
+    {
+        var name = (_chartEditorSongFolderName ?? string.Empty).Trim();
+        return string.IsNullOrWhiteSpace(name) || !IsValidNewChartFolderName(name)
+            ? "Untitled Song"
+            : name;
+    }
+
+    private static bool IsValidNewChartFolderName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || name.Length > 64 ||
+            name.EndsWith(".", StringComparison.Ordinal) || name.EndsWith(" ", StringComparison.Ordinal))
+            return false;
+
+        // Apply Windows' invalid filename rules on every platform so projects
+        // created on Linux/Android remain portable to Windows installations.
+        return !name.Any(character => char.IsControl(character) || character is '/' or '\\' or ':' or '*' or '?' or '"' or '<' or '>' or '|');
+    }
+
+    private string GetNewChartDestinationDisplayPath()
+    {
+        var destination = GetNewChartDestinationFolder();
+        var songsRoot = Path.GetFullPath(_chartEditorSongsRoot ?? FindSongsRootForChartZipCache());
+        var relative = Path.GetRelativePath(songsRoot, destination);
+        var isInsideSongs = relative != ".." &&
+            !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) &&
+            !Path.IsPathRooted(relative);
+
+        if (isInsideSongs)
+        {
+            var suffix = relative == "." ? string.Empty : relative;
+            suffix = suffix.Replace(Path.DirectorySeparatorChar, '\\').Replace(Path.AltDirectorySeparatorChar, '\\');
+            return suffix.Length == 0 ? @".\songs\" : @".\songs\" + suffix.TrimEnd('\\') + @"\";
+        }
+
+        return Path.GetFullPath(destination).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+    }
+
+    private void UpdateChartEditorSourceChooser(KeyboardState keyboard)
     {
         if (!IsWindowInputActive())
             return;
@@ -5476,6 +6071,7 @@ public sealed class Game1 : Game
             }
             else
             {
+                _chartEditorMode = false;
                 _startupScreen = StartupScreen.Menu;
             }
             return;
@@ -5487,76 +6083,540 @@ public sealed class Game1 : Game
             _chartEditorSourceIndex = (_chartEditorSourceIndex + 1) % ChartEditorSourceLabels.Length;
         else if (KeybindSettings.IsPressed("menu_confirm"))
         {
-            ChooseChartEditorSource(_chartEditorSourceIndex);
+            SelectChartEditorSource(_chartEditorSourceIndex);
             return;
         }
 
         var items = ChartEditorSourceLabels.Select((label, i) =>
             (Label: label, Description: ChartEditorSourceDescriptions[i])).ToList();
         if (TryUpdateEditorMenuUi(
-                "source", "Choose Chart Source",
+                "source", "Chart Editor",
                 "Choose what to open or create  |  Up/Down + Enter  |  Esc to go back",
-                _chartEditorSourceIndex, items, 0, 0, keyboard, out var action))
+                _chartEditorSourceIndex, items, 0, ChartEditorSourceRowGap, keyboard, out var action))
         {
             if (TryGetMenuItemIndex(action, out var selected) && selected < ChartEditorSourceLabels.Length)
-            {
-                _chartEditorSourceIndex = selected;
-                ChooseChartEditorSource(selected);
-            }
+                SelectChartEditorSource(selected);
             return;
         }
 
         var mouse = GlobalInput.Mouse;
-        var leftPressed = mouse.LeftButton == Microsoft.Xna.Framework.Input.ButtonState.Pressed &&
-                          GlobalInput.PreviousMouse.LeftButton != Microsoft.Xna.Framework.Input.ButtonState.Pressed;
-        if (!leftPressed)
+        var clicked = mouse.LeftButton == Microsoft.Xna.Framework.Input.ButtonState.Pressed &&
+                      GlobalInput.PreviousMouse.LeftButton != Microsoft.Xna.Framework.Input.ButtonState.Pressed;
+        if (!clicked)
             return;
 
-        var row = ChartEditorSourceRowAt(mouse.Position);
-        if (row < 0)
-            return;
-        _chartEditorSourceIndex = row;
-        ChooseChartEditorSource(row);
-    }
-
-    private int ChartEditorSourceRowAt(Microsoft.Xna.Framework.Point point)
-    {
         var viewport = GraphicsDevice.Viewport;
-        const int rowHeight = 76;
-        var totalHeight = ChartEditorSourceLabels.Length * rowHeight - 10;
-        var top = Math.Max(0, (viewport.Height - totalHeight) / 2);
-        var row = (point.Y - top) / rowHeight;
-        if (point.Y < top || row < 0 || row >= ChartEditorSourceLabels.Length)
-            return -1;
-        var left = Math.Max(80, (viewport.Width - 900) / 2);
-        var right = Math.Min(viewport.Width - 80, left + 900);
-        return point.X >= left && point.X <= right ? row : -1;
+        var contentWidth = Math.Min(1120, viewport.Width - 96);
+        var left = (viewport.Width - contentWidth) / 2;
+        var rowY = (int)(viewport.Height * 0.31f);
+        if (mouse.Position.X < left || mouse.Position.X > left + contentWidth)
+            return;
+
+        for (var i = 0; i < ChartEditorSourceLabels.Length; i++)
+        {
+            var rowHeight = GetChartEditorSourceFallbackRowHeight(i);
+            if (mouse.Position.Y >= rowY && mouse.Position.Y < rowY + rowHeight)
+            {
+                SelectChartEditorSource(i);
+                return;
+            }
+            rowY += rowHeight + ChartEditorSourceRowGap;
+        }
     }
 
-    private void ChooseChartEditorSource(int sourceIndex)
+    private void SelectChartEditorSource(int index)
+    {
+        if (index < 0 || index >= ChartEditorSourceLabels.Length)
+            return;
+
+        _chartEditorSourceIndex = index;
+        _errorMessage = null;
+        if (index == 0)
+        {
+            RefreshChartEditorPackList();
+            _startupScreen = StartupScreen.ChartEditorNewChart;
+            return;
+        }
+
+        OpenChartFilePicker();
+    }
+
+    private void UpdateChartEditorNewChartPicker(KeyboardState keyboard, GameTime gameTime)
+    {
+        if (!IsWindowInputActive())
+            return;
+
+        if (_chartEditorNewPackDialogOpen)
+        {
+            if (KeybindSettings.IsPressed("menu_back"))
+            {
+                CancelNewPackDialog();
+                return;
+            }
+            if (KeybindSettings.IsTextFieldCommitPressed() || Pressed(keyboard, Keys.Enter))
+            {
+                ConfirmCreateEditorPack();
+                return;
+            }
+            if (_chartEditorNewPackNameEditing)
+            {
+                var previousName = _chartEditorNewPackNameEditor.Text;
+                _chartEditorNewPackNameEditor.HandleKeyDown(
+                    keyboard, _previousKeyboard, AllowNewChartFolderNameCharacter, gameTime.ElapsedGameTime.TotalSeconds);
+                _chartEditorNewPackName = _chartEditorNewPackNameEditor.Text;
+                if (!string.Equals(previousName, _chartEditorNewPackName, StringComparison.Ordinal))
+                    _errorMessage = null;
+            }
+        }
+        else if (_chartEditorUnsortedConfirmOpen)
+        {
+            if (KeybindSettings.IsPressed("menu_back"))
+            {
+                CancelUnsortedChartConfirmation();
+                return;
+            }
+            if (KeybindSettings.IsPressed("menu_confirm"))
+            {
+                ConfirmNewChartCreation(
+                    allowUnsorted: _chartEditorWarningIncludesUnsorted,
+                    allowUnnamed: _chartEditorWarningIncludesUnnamed);
+                return;
+            }
+        }
+        else if (_chartEditorSongFolderNameDialogOpen)
+        {
+            if (_chartEditorSongFolderNameEditing)
+            {
+                if (KeybindSettings.IsTextFieldCommitPressed() || Pressed(keyboard, Keys.Enter))
+                {
+                    ConfirmNewChartCreation(allowUnsorted: false);
+                    return;
+                }
+
+                var previousName = _chartEditorSongFolderNameEditor.Text;
+                _chartEditorSongFolderNameEditor.HandleKeyDown(
+                    keyboard, _previousKeyboard, AllowNewChartFolderNameCharacter, gameTime.ElapsedGameTime.TotalSeconds);
+                _chartEditorSongFolderName = _chartEditorSongFolderNameEditor.Text;
+                if (!string.Equals(previousName, _chartEditorSongFolderName, StringComparison.Ordinal))
+                    _errorMessage = null;
+            }
+            else
+            {
+                if (KeybindSettings.IsPressed("menu_back"))
+                {
+                    CancelNewChartSongFolderNameDialog();
+                    return;
+                }
+                if (KeybindSettings.IsPressed("menu_confirm"))
+                {
+                    ConfirmNewChartCreation(allowUnsorted: false);
+                    return;
+                }
+            }
+        }
+        else if (KeybindSettings.IsPressed("menu_back"))
+        {
+            _errorMessage = null;
+            _startupScreen = StartupScreen.ChartEditorSource;
+            return;
+        }
+
+        var modalOpen = _chartEditorNewPackDialogOpen || _chartEditorSongFolderNameDialogOpen ||
+            _chartEditorUnsortedConfirmOpen;
+        if (!modalOpen && (KeybindSettings.IsPressed("menu_up") || KeybindSettings.IsPressed("menu_down")))
+        {
+            if (_chartEditorPacks.Count > 0)
+            {
+                var direction = KeybindSettings.IsPressed("menu_down") ? 1 : -1;
+                var index = _chartEditorSelectedPackIndex < 0
+                    ? (direction > 0 ? 0 : _chartEditorPacks.Count - 1)
+                    : (_chartEditorSelectedPackIndex + direction + _chartEditorPacks.Count) % _chartEditorPacks.Count;
+                _chartEditorSelectedPackIndex = index;
+                _chartEditorSelectedPackPath = _chartEditorPacks[index].Path;
+                _chartEditorCustomDestinationFolder = null;
+            }
+            UpdateEditorNewChartMenuRuntimeState();
+            return;
+        }
+
+        if (!modalOpen && KeybindSettings.IsPressed("menu_confirm"))
+        {
+            OpenNewChartSongFolderNameDialog();
+            return;
+        }
+
+        if (TryUpdateEditorMenuUi(
+                "new_chart", "Create New Chart",
+                "Select a pack, or leave it unselected to use the root songs folder.",
+                _chartEditorSelectedPackIndex,
+                _chartEditorPacks.Select(pack => (pack.Name, $"{pack.SongCount} {(pack.SongCount == 1 ? "song" : "songs")}")).ToList(),
+                64, 8, keyboard, out var action))
+        {
+            var mouse = GlobalInput.Mouse;
+            var mousePressed = mouse.LeftButton == Microsoft.Xna.Framework.Input.ButtonState.Pressed &&
+                GlobalInput.PreviousMouse.LeftButton != Microsoft.Xna.Framework.Input.ButtonState.Pressed;
+            if (action is not null)
+            {
+                if (_chartEditorNewPackNameEditing &&
+                    !string.Equals(action.Name, "edit_new_chart_pack_name", StringComparison.OrdinalIgnoreCase))
+                    CommitNewPackNameEdit();
+                if (_chartEditorSongFolderNameEditing &&
+                    !string.Equals(action.Name, "edit_new_chart_song_folder_name", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(action.Name, "cancel_new_chart_song_folder_name", StringComparison.OrdinalIgnoreCase))
+                    CommitNewChartFolderNameEdit();
+            }
+            else if (mousePressed)
+            {
+                // Clicking outside an input commits it; idle frames keep focus.
+                CommitNewPackNameEdit();
+                CommitNewChartFolderNameEdit();
+            }
+
+            HandleNewChartMenuAction(action, mouse.Position.X);
+            UpdateChartEditorTextInputMouseSelection();
+            UpdateEditorNewChartMenuRuntimeState();
+            return;
+        }
+
+        HandleNewChartMenuFallbackInput();
+        UpdateChartEditorTextInputMouseSelection();
+        UpdateEditorNewChartMenuRuntimeState();
+    }
+
+    private void HandleNewChartMenuAction(SkinUiAction? action, int mouseX = 0)
+    {
+        if (action is null)
+            return;
+
+        if (string.Equals(action.Name, "edit_new_chart_pack_name", StringComparison.OrdinalIgnoreCase))
+        {
+            BeginNewPackNameEdit(mouseX);
+            return;
+        }
+        if (string.Equals(action.Name, "edit_new_chart_song_folder_name", StringComparison.OrdinalIgnoreCase))
+        {
+            BeginNewChartFolderNameEdit(mouseX);
+            return;
+        }
+        if (string.Equals(action.Name, "continue_new_chart", StringComparison.OrdinalIgnoreCase))
+        {
+            OpenNewChartSongFolderNameDialog();
+            return;
+        }
+        if (string.Equals(action.Name, "cancel_new_chart_song_folder_name", StringComparison.OrdinalIgnoreCase))
+        {
+            CancelNewChartSongFolderNameDialog();
+            return;
+        }
+
+        ClearChartEditorTextInputMouseSelection();
+
+        if (_chartEditorNewPackNameEditing)
+            CommitNewPackNameEdit();
+        CommitNewChartFolderNameEdit();
+
+        switch (action.Name)
+        {
+            case "select_editor_pack" when action.Value is double value:
+            {
+                var index = (int)Math.Round(value);
+                if (index < 0 || index >= _chartEditorPacks.Count)
+                    return;
+                if (_chartEditorSelectedPackIndex == index)
+                {
+                    _chartEditorSelectedPackIndex = -1;
+                    _chartEditorSelectedPackPath = null;
+                }
+                else
+                {
+                    _chartEditorSelectedPackIndex = index;
+                    _chartEditorSelectedPackPath = _chartEditorPacks[index].Path;
+                }
+                _chartEditorCustomDestinationFolder = null;
+                break;
+            }
+            case "create_editor_pack":
+                OpenNewPackDialog();
+                break;
+            case "confirm_create_editor_pack":
+                ConfirmCreateEditorPack();
+                break;
+            case "cancel_create_editor_pack":
+                CancelNewPackDialog();
+                break;
+            case "pick_new_chart_destination":
+                PickNewChartDestinationFolder();
+                break;
+            case "select_new_chart_format" when action.Value is double formatValue:
+            {
+                var index = (int)Math.Round(formatValue);
+                if (index >= 0 && index < ChartEditorBundleTemplates.Length)
+                {
+                    _chartEditorBundleTemplateIndex = index;
+                    _chartEditorBundleTemplate = ChartEditorBundleTemplates[index];
+                }
+                break;
+            }
+            case "select_new_chart_difficulty" when action.Value is double difficultyValue:
+            {
+                var index = (int)Math.Round(difficultyValue);
+                if (index >= 0 && index < ChartEditorDifficultyNames.Length)
+                    _chartEditorDifficultyIndex = index;
+                break;
+            }
+            case "confirm_new_chart":
+                ConfirmNewChartCreation(allowUnsorted: false, allowUnnamed: false);
+                break;
+            case "confirm_new_chart_unsorted":
+                ConfirmNewChartCreation(
+                    allowUnsorted: _chartEditorWarningIncludesUnsorted,
+                    allowUnnamed: _chartEditorWarningIncludesUnnamed);
+                break;
+            case "cancel_new_chart_unsorted":
+                CancelUnsortedChartConfirmation();
+                break;
+        }
+    }
+
+    private void CancelUnsortedChartConfirmation()
+    {
+        _chartEditorUnsortedConfirmOpen = false;
+        _chartEditorWarningIncludesUnsorted = false;
+        _chartEditorWarningIncludesUnnamed = false;
+        UpdateEditorNewChartMenuRuntimeState();
+    }
+
+    private void ConfirmNewChartCreation(bool allowUnsorted, bool allowUnnamed = false)
     {
         try
         {
-            _chartEditorMode = true;
-            _pendingPlayMode = false;
-            _returnToGameplayAfterLoad = false;
-            _errorMessage = null;
+            CommitNewChartFolderNameEdit();
+            var isUnnamed = string.IsNullOrWhiteSpace(_chartEditorSongFolderName);
+            var isUnsorted = _chartEditorSelectedPackIndex < 0 &&
+                string.IsNullOrWhiteSpace(_chartEditorCustomDestinationFolder);
 
-            switch (sourceIndex)
+            if ((isUnnamed && !allowUnnamed) || (isUnsorted && !allowUnsorted))
             {
-                case 0: // New Chart
-                    _chartEditorBundleTemplateIndex = 0;
-                    _chartEditorDifficultyIndex = 0;
-                    _startupScreen = StartupScreen.ChartEditorBundleTemplate;
-                    break;
-                case 1: // Open Chart
-                    OpenChartFilePicker();
-                    break;
+                _chartEditorWarningIncludesUnnamed = isUnnamed;
+                _chartEditorWarningIncludesUnsorted = isUnsorted;
+                _chartEditorUnsortedConfirmOpen = true;
+                _chartEditorSongFolderNameDialogOpen = true;
+                UpdateEditorNewChartMenuRuntimeState();
+                return;
             }
+
+            var folderName = isUnnamed ? "Untitled Song" : _chartEditorSongFolderName.Trim();
+            if (!IsValidNewChartFolderName(folderName))
+                throw new IOException("Enter a valid folder name. Do not use / \\ : * ? \" < > |, or a name ending in a dot or space.");
+
+            var destination = GetNewChartDestinationFolder();
+            var hasCustomSource = !string.IsNullOrWhiteSpace(_chartEditorCustomDestinationFolder) &&
+                Directory.Exists(_chartEditorCustomDestinationFolder);
+            var customSource = hasCustomSource ? Path.GetFullPath(_chartEditorCustomDestinationFolder!) : null;
+            var sameAsCustomSource = customSource is not null &&
+                string.Equals(customSource, destination, StringComparison.OrdinalIgnoreCase);
+
+            var destinationParent = Path.GetDirectoryName(destination) ?? throw new IOException("The destination folder is invalid.");
+            var matchingDirectory = Directory.Exists(destinationParent)
+                ? Directory.EnumerateDirectories(destinationParent).FirstOrDefault(path =>
+                    string.Equals(Path.GetFileName(path), folderName, StringComparison.OrdinalIgnoreCase))
+                : null;
+            if (matchingDirectory is not null || Directory.Exists(destination) || File.Exists(destination))
+            {
+                if (!sameAsCustomSource)
+                    throw new IOException($"A folder named \"{folderName}\" already exists at this destination. Choose a different name.");
+
+                if (Directory.EnumerateFileSystemEntries(destination).Any())
+                    throw new IOException("The selected destination folder is not empty. Choose an empty song folder.");
+            }
+
+            if (customSource is not null && !sameAsCustomSource)
+            {
+                if (Directory.EnumerateFileSystemEntries(customSource).Any())
+                    throw new IOException("The selected destination folder is no longer empty. Choose an empty song folder.");
+                Directory.Move(customSource, destination);
+                _chartEditorCustomDestinationFolder = destination;
+            }
+
+            Directory.CreateDirectory(destination);
+
+            _chartEditorUnsortedConfirmOpen = false;
+            _chartEditorWarningIncludesUnsorted = false;
+            _chartEditorWarningIncludesUnnamed = false;
+            _chartEditorSongFolderNameDialogOpen = false;
+            _chartEditorSongFolderNameEditing = false;
+            ClearChartEditorTextInputMouseSelection();
+            BeginEmptyEditorChart(ChartEditorDifficultyNames[_chartEditorDifficultyIndex], destination);
         }
         catch (Exception ex)
         {
-            _errorMessage = $"Could not open chart source: {ex.Message}";
+            _errorMessage = $"Could not create new chart: {ex.Message}";
+            _chartEditorUnsortedConfirmOpen = false;
+            _chartEditorWarningIncludesUnsorted = false;
+            _chartEditorWarningIncludesUnnamed = false;
+            _chartEditorSongFolderNameDialogOpen = true;
+            _chartEditorSongFolderNameEditor.Begin(_chartEditorSongFolderName ?? string.Empty);
+            _chartEditorSongFolderNameEditing = true;
+            _chartEditorSongFolderNameEditor.Focus();
+            UpdateEditorNewChartMenuRuntimeState();
+        }
+    }
+
+    private void PickNewChartDestinationFolder()
+    {
+        try
+        {
+            using var dialog = new System.Windows.Forms.FolderBrowserDialog
+            {
+                Description = "Choose an empty folder where the new song should be saved",
+                UseDescriptionForTitle = true,
+                ShowNewFolderButton = true,
+                SelectedPath = _chartEditorSelectedPackPath ?? _chartEditorSongsRoot ?? FindSongsRootForChartZipCache()
+            };
+            if (ShowNativeDialog(dialog) != System.Windows.Forms.DialogResult.OK || string.IsNullOrWhiteSpace(dialog.SelectedPath))
+                return;
+
+            var selectedPath = Path.GetFullPath(dialog.SelectedPath);
+            if (!Directory.Exists(selectedPath))
+                Directory.CreateDirectory(selectedPath);
+            if (Directory.EnumerateFileSystemEntries(selectedPath).Any())
+                throw new IOException("The selected folder is not empty. Choose an empty folder for the new song.");
+
+            _chartEditorCustomDestinationFolder = selectedPath;
+            _chartEditorSongFolderName = Path.GetFileName(selectedPath.TrimEnd(
+                Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            _chartEditorSongFolderNameEditor.Begin(_chartEditorSongFolderName);
+            _chartEditorSongFolderNameEditor.Blur();
+            _chartEditorSongFolderNameEditing = false;
+            ClearChartEditorTextInputMouseSelection();
+            _chartEditorSelectedPackIndex = -1;
+            _chartEditorSelectedPackPath = null;
+            _errorMessage = null;
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = $"Could not select destination: {ex.Message}";
+        }
+    }
+
+    private void HandleNewChartMenuFallbackInput()
+    {
+        var mouse = GlobalInput.Mouse;
+        var clicked = mouse.LeftButton == Microsoft.Xna.Framework.Input.ButtonState.Pressed &&
+                      GlobalInput.PreviousMouse.LeftButton != Microsoft.Xna.Framework.Input.ButtonState.Pressed;
+        if (!clicked)
+            return;
+
+        var width = GraphicsDevice.Viewport.Width;
+        var height = GraphicsDevice.Viewport.Height;
+        if (_chartEditorNewPackDialogOpen)
+        {
+            var layout = GetNewPackDialogLayout(width, height);
+            if (layout.NameInput.Contains(mouse.Position))
+                BeginNewPackNameEdit(mouse.Position.X, layout.NameInput);
+            else if (layout.Confirm.Contains(mouse.Position))
+                ConfirmCreateEditorPack();
+            else if (layout.Cancel.Contains(mouse.Position))
+                CancelNewPackDialog();
+            else
+                CancelNewPackDialog();
+            return;
+        }
+
+        if (_chartEditorUnsortedConfirmOpen)
+        {
+            var panel = new Rectangle((width - 560) / 2, (height - 230) / 2, 560, 230);
+            var buttonGap = 12;
+            var buttonWidth = (panel.Width - 48 - buttonGap) / 2;
+            var buttonY = panel.Bottom - 62;
+            var confirm = new Rectangle(panel.X + 24 + buttonWidth + buttonGap, buttonY, buttonWidth, 42);
+            if (confirm.Contains(mouse.Position))
+                ConfirmNewChartCreation(
+                    allowUnsorted: _chartEditorWarningIncludesUnsorted,
+                    allowUnnamed: _chartEditorWarningIncludesUnnamed);
+            else
+                CancelUnsortedChartConfirmation();
+            return;
+        }
+
+        if (_chartEditorSongFolderNameDialogOpen)
+        {
+            var layout = GetNewPackDialogLayout(width, height);
+            if (layout.NameInput.Contains(mouse.Position))
+                BeginNewChartFolderNameEdit(mouse.Position.X, layout.NameInput);
+            else if (layout.Confirm.Contains(mouse.Position))
+                ConfirmNewChartCreation(allowUnsorted: false);
+            else if (layout.Cancel.Contains(mouse.Position))
+                CancelNewChartSongFolderNameDialog();
+            else
+                CancelNewChartSongFolderNameDialog();
+            return;
+        }
+
+        var contentWidth = Math.Min(1120, width - 96);
+        var left = (width - contentWidth) / 2;
+
+        var listTop = (int)(height * 0.19f);
+        var rowHeight = Math.Max(48, (int)(height * 0.065f));
+        var visibleRows = Math.Max(1, (int)(height * 0.40f / rowHeight));
+        var drawnRows = Math.Min(_chartEditorPacks.Count, visibleRows);
+        var rowStride = rowHeight + 7;
+        var row = (mouse.Position.Y - listTop) / rowStride;
+        if (mouse.Position.X >= left && mouse.Position.X <= left + contentWidth &&
+            mouse.Position.Y >= listTop && row >= 0 && row < drawnRows &&
+            mouse.Position.Y < listTop + row * rowStride + rowHeight)
+        {
+            CommitNewChartFolderNameEdit();
+            if (_chartEditorSelectedPackIndex == row)
+            {
+                _chartEditorSelectedPackIndex = -1;
+                _chartEditorSelectedPackPath = null;
+            }
+            else
+            {
+                _chartEditorSelectedPackIndex = row;
+                _chartEditorSelectedPackPath = _chartEditorPacks[row].Path;
+            }
+            _chartEditorCustomDestinationFolder = null;
+            return;
+        }
+
+        var createPack = new Rectangle(left, listTop + drawnRows * rowStride, contentWidth, 38);
+        if (createPack.Contains(mouse.Position))
+        {
+            CommitNewChartFolderNameEdit();
+            OpenNewPackDialog();
+            return;
+        }
+
+        var footerY = height - 190;
+
+        var pickerY = footerY + 34;
+        var picker = new Rectangle(left, pickerY, contentWidth, 42);
+        if (picker.Contains(mouse.Position))
+        {
+            PickNewChartDestinationFolder();
+            return;
+        }
+
+        var controlGap = 10;
+        var controlWidth = (contentWidth - controlGap * 2) / 3;
+        var controlsY = pickerY + 52;
+        var format = new Rectangle(left, controlsY, controlWidth, 42);
+        var difficulty = new Rectangle(left + controlWidth + controlGap, controlsY, controlWidth, 42);
+        var continueButton = new Rectangle(left + (controlWidth + controlGap) * 2, controlsY, controlWidth, 42);
+        if (format.Contains(mouse.Position))
+        {
+            _chartEditorBundleTemplateIndex = (_chartEditorBundleTemplateIndex + 1) % ChartEditorBundleTemplates.Length;
+            _chartEditorBundleTemplate = ChartEditorBundleTemplates[_chartEditorBundleTemplateIndex];
+        }
+        else if (difficulty.Contains(mouse.Position))
+        {
+            _chartEditorDifficultyIndex = (_chartEditorDifficultyIndex + 1) % ChartEditorDifficultyNames.Length;
+        }
+        else if (continueButton.Contains(mouse.Position))
+        {
+            OpenNewChartSongFolderNameDialog();
         }
     }
 
@@ -5896,7 +6956,7 @@ public sealed class Game1 : Game
 
         if (KeybindSettings.IsPressed("menu_back"))
         {
-            _startupScreen = StartupScreen.ChartEditorSource;
+            _startupScreen = StartupScreen.ChartEditorNewChart;
             _errorMessage = null;
             return;
         }
@@ -6109,8 +7169,10 @@ public sealed class Game1 : Game
         }
     }
 
-    private void BeginEmptyEditorChart(string difficulty)
+    private void BeginEmptyEditorChart(string difficulty, string? destinationFolder = null)
     {
+        destinationFolder ??= GetNewChartDestinationFolder();
+        destinationFolder = Path.GetFullPath(destinationFolder);
         _chartEditorMode = true;
         _pendingPlayMode = false;
         _returnToGameplayAfterLoad = false;
@@ -6120,10 +7182,11 @@ public sealed class Game1 : Game
         _pendingAresPath = null;
         _pendingChartName = null;
         _pendingEditorEmptyDifficulty = difficulty;
+        _pendingEditorEmptyDestinationFolder = destinationFolder;
         _errorMessage = null;
         _chartEditorLoadKind = ChartEditorLoadKind.EmptyChart;
-        _chartEditorLoadSourcePath = difficulty;
-        BeginChartEditorLoadingTransition(StartupScreen.Gameplay, difficulty);
+        _chartEditorLoadSourcePath = destinationFolder;
+        BeginChartEditorLoadingTransition(StartupScreen.Gameplay, Path.GetFileName(destinationFolder));
     }
 
     private void BeginSimpleChartLoad(string path, bool isTsc)
@@ -6310,9 +7373,19 @@ public sealed class Game1 : Game
                         case ChartEditorLoadKind.EmptyChart:
                         {
                             var difficulty = _pendingEditorEmptyDifficulty ?? "Easy";
-                            _chartEditorLoadPlayfield.CreateEmptyEditorChart(difficulty, _chartEditorBundleTemplate);
+                            var destinationFolder = _pendingEditorEmptyDestinationFolder
+                                ?? throw new InvalidOperationException("The new chart destination folder was not set.");
+                            var songName = Path.GetFileName(destinationFolder.TrimEnd(
+                                Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                            if (string.IsNullOrWhiteSpace(songName))
+                                songName = "Untitled Song";
+                            _chartEditorLoadPlayfield.CreateEmptyEditorChart(
+                                difficulty, _chartEditorBundleTemplate, songName);
+                            _chartEditorLoadPlayfield.SaveEditorQuickToFolder(destinationFolder);
+                            Program.LogRuntime(
+                                $"EDITOR_NEW_CHART_CREATED format={_chartEditorBundleTemplate} difficulty={difficulty} destination={destinationFolder}");
                             _chartEditorLoadProgress = 0.78;
-                            _chartEditorLoadStageLabel = "NEW CHART CREATED";
+                            _chartEditorLoadStageLabel = "NEW CHART SAVED";
                             _chartEditorLoadStage = 3;
                             return;
                         }
@@ -6568,7 +7641,26 @@ public sealed class Game1 : Game
         _startupScreen = StartupScreen.Gameplay;
     }
 
-    private void DrawChartEditorSourcePicker()
+    private const int ChartEditorSourceRowGap = 14;
+
+    private int GetChartEditorSourceFallbackRowHeight(int index)
+    {
+        // Keep the fallback card height tied to its actual text bounds. The old
+        // fixed 118 px height was much taller than the title/description block.
+        const int titleTop = 18;
+        const int descriptionTop = 58;
+        const int bottomPadding = 18;
+
+        if (_font is null || index < 0 || index >= ChartEditorSourceLabels.Length)
+            return descriptionTop + 20 + bottomPadding;
+
+        var titleHeight = UnicodeTextRenderer.MeasureString(_font, ChartEditorSourceLabels[index]).Y;
+        var descriptionHeight = UnicodeTextRenderer.MeasureString(_font, ChartEditorSourceDescriptions[index]).Y;
+        var contentBottom = Math.Max(titleTop + titleHeight, descriptionTop + descriptionHeight);
+        return Math.Max(1, (int)Math.Ceiling(contentBottom + bottomPadding));
+    }
+
+    private void DrawChartEditorSourceChooser()
     {
         if (_font is null || _startupPixel is null || _startupSpriteBatch is null)
             return;
@@ -6576,29 +7668,330 @@ public sealed class Game1 : Game
         var viewport = GraphicsDevice.Viewport;
         var title = "Chart Editor";
         var titleSize = UnicodeTextRenderer.MeasureString(_font, title);
-        UnicodeTextRenderer.DrawString(_startupSpriteBatch!, _font, title,
+        UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, title,
             new Vector2((viewport.Width - titleSize.X) * 0.5f, viewport.Height * 0.16f), Color.White);
-        var hint = "Choose an action  |  Up/Down + Enter  |  Esc to return";
+        var hint = "Choose what to open or create  |  Up/Down + Enter  |  Esc to go back";
         var hintSize = UnicodeTextRenderer.MeasureString(_font, hint);
-        UnicodeTextRenderer.DrawString(_startupSpriteBatch!, _font, hint,
+        UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, hint,
             new Vector2((viewport.Width - hintSize.X) * 0.5f, viewport.Height * 0.24f), new Color(150, 160, 175));
 
-        var left = Math.Max(80, (viewport.Width - 900) / 2);
-        var width = Math.Min(900, viewport.Width - 160);
-        var top = Math.Max(0, (viewport.Height - (ChartEditorSourceLabels.Length * 76 - 10)) / 2);
+        var width = Math.Min(1120, viewport.Width - 96);
+        var left = (viewport.Width - width) / 2;
+        var rowY = (int)(viewport.Height * 0.31f);
         for (var i = 0; i < ChartEditorSourceLabels.Length; i++)
         {
-            var row = new Rectangle(left, top + i * 76, width, 66);
+            var rowHeight = GetChartEditorSourceFallbackRowHeight(i);
+            var row = new Rectangle(left, rowY, width, rowHeight);
             var mouseOver = row.Contains(GlobalInput.Mouse.Position);
             var selected = i == _chartEditorSourceIndex;
             var fill = selected ? new Color(62, 62, 65) : mouseOver ? new Color(38, 38, 40) : new Color(25, 25, 27);
             _startupSpriteBatch.Draw(_startupPixel, row, fill);
-            _startupSpriteBatch.Draw(_startupPixel, new Rectangle(row.X, row.Y, 4, row.Height), selected ? new Color(255, 215, 0) : new Color(90, 90, 92));
-            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, ChartEditorSourceLabels[i], new Vector2(row.X + 24, row.Y + 8), Color.White);
-            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, ChartEditorSourceDescriptions[i], new Vector2(row.X + 24, row.Y + 36), new Color(166, 174, 188));
+            _startupSpriteBatch.Draw(_startupPixel, new Rectangle(row.X, row.Y, 4, row.Height),
+                selected ? new Color(255, 215, 0) : new Color(90, 90, 92));
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, ChartEditorSourceLabels[i],
+                new Vector2(row.X + 24, row.Y + 18), Color.White);
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, ChartEditorSourceDescriptions[i],
+                new Vector2(row.X + 24, row.Y + 58), new Color(166, 174, 188));
+            rowY += rowHeight + ChartEditorSourceRowGap;
         }
+
         if (!string.IsNullOrWhiteSpace(_errorMessage))
-            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, _errorMessage, new Vector2(left, top + ChartEditorSourceLabels.Length * 76 + 10), new Color(255, 150, 150));
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, _errorMessage,
+                new Vector2(left, viewport.Height - 24), new Color(255, 150, 150));
+    }
+
+    private void DrawChartEditorNewChartPicker()
+    {
+        if (_font is null || _startupPixel is null || _startupSpriteBatch is null)
+            return;
+
+        var viewport = GraphicsDevice.Viewport;
+        var width = Math.Min(1120, viewport.Width - 96);
+        var left = (viewport.Width - width) / 2;
+        var title = "Create New Chart";
+        var titleSize = UnicodeTextRenderer.MeasureString(_font, title);
+        UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, title,
+            new Vector2((viewport.Width - titleSize.X) * 0.5f, 34), Color.White);
+        var hint = "Select a pack, then continue to name the song folder.";
+        var hintSize = UnicodeTextRenderer.MeasureString(_font, hint);
+        UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, hint,
+            new Vector2((viewport.Width - hintSize.X) * 0.5f, 78), new Color(150, 160, 175));
+
+        var listTop = (int)(viewport.Height * 0.19f);
+        var rowHeight = Math.Max(48, (int)(viewport.Height * 0.065f));
+        var visibleRows = Math.Max(1, (int)(viewport.Height * 0.40f / rowHeight));
+        var drawnRows = Math.Min(_chartEditorPacks.Count, visibleRows);
+        for (var i = 0; i < drawnRows; i++)
+        {
+            var pack = _chartEditorPacks[i];
+            var row = new Rectangle(left, listTop + i * (rowHeight + 7), width, rowHeight);
+            var mouseOver = row.Contains(GlobalInput.Mouse.Position);
+            var selected = i == _chartEditorSelectedPackIndex;
+            var fill = selected ? new Color(62, 62, 65) : mouseOver ? new Color(38, 38, 40) : new Color(25, 25, 27);
+            _startupSpriteBatch.Draw(_startupPixel, row, fill);
+            _startupSpriteBatch.Draw(_startupPixel,
+                new Rectangle(row.X, row.Y, 4, row.Height),
+                selected ? new Color(255, 215, 0) : new Color(90, 90, 92));
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, pack.Name,
+                new Vector2(row.X + 20, row.Y + 5), Color.White);
+            var description = $"{pack.SongCount} {(pack.SongCount == 1 ? "song" : "songs")}";
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, description,
+                new Vector2(row.X + 20, row.Y + 28), new Color(166, 174, 188));
+        }
+        if (_chartEditorPacks.Count == 0)
+        {
+            const string noPacks = "No packs found yet. Create a pack to organize your charts.";
+            var noPacksSize = UnicodeTextRenderer.MeasureString(_font, noPacks);
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, noPacks,
+                new Vector2((viewport.Width - noPacksSize.X) * 0.5f, listTop + 24), new Color(166, 174, 188));
+        }
+
+        var footerY = viewport.Height - 190;
+        var pathLabel = "Chart will be saved to " + GetNewChartDestinationDisplayPath();
+        DrawFallbackWrappedText(pathLabel,
+            new Rectangle(left, footerY, width, 30), new Color(210, 216, 226), 0.7f);
+
+        void DrawFallbackButton(Rectangle bounds, string label, bool primary = false)
+        {
+            var over = bounds.Contains(GlobalInput.Mouse.Position);
+            _startupSpriteBatch.Draw(_startupPixel, bounds,
+                primary ? new Color(47, 87, 136) : over ? new Color(48, 52, 60) : new Color(29, 33, 41));
+            var labelSize = UnicodeTextRenderer.MeasureString(_font, label);
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, label,
+                new Vector2(bounds.Center.X - labelSize.X * 0.5f, bounds.Center.Y - labelSize.Y * 0.5f), Color.White);
+        }
+
+        void DrawFallbackModalBackdrop()
+        {
+            _startupSpriteBatch.Draw(_startupPixel,
+                new Rectangle(0, 0, viewport.Width, viewport.Height), new Color(0, 0, 0, 190));
+        }
+
+        void DrawFallbackNameEntryDialog(
+            (Rectangle Panel, Rectangle NameInput, Rectangle Cancel, Rectangle Confirm) layout,
+            string title, string description, string fieldLabel,
+            TextInputController editor, bool editing, string value, string placeholder, string confirmLabel)
+        {
+            DrawFallbackModalBackdrop();
+            _startupSpriteBatch.Draw(_startupPixel, layout.Panel, new Color(28, 32, 40));
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, title,
+                new Vector2(layout.Panel.X + 24, layout.Panel.Y + 22), Color.White);
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, description,
+                new Vector2(layout.Panel.X + 24, layout.Panel.Y + 62), new Color(190, 198, 210));
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, fieldLabel,
+                new Vector2(layout.Panel.X + 24, layout.Panel.Y + 102), new Color(166, 174, 188));
+            DrawFallbackTextInput(layout.NameInput, editor, editing, value, placeholder);
+            if (!string.IsNullOrWhiteSpace(_errorMessage))
+                DrawFallbackWrappedText(_errorMessage,
+                    new Rectangle(layout.Panel.X + 24, layout.Panel.Y + 178, layout.Panel.Width - 48, 34),
+                    new Color(255, 150, 150), 0.65f);
+            DrawFallbackButton(layout.Cancel, "CANCEL");
+            DrawFallbackButton(layout.Confirm, confirmLabel, true);
+        }
+
+        var pickerY = footerY + 34;
+        DrawFallbackButton(new Rectangle(left, pickerY, width, 42), "PICK FROM FILE EXPLORER");
+        var controlGap = 10;
+        var controlWidth = (width - controlGap * 2) / 3;
+        var controlsY = pickerY + 52;
+        DrawFallbackButton(new Rectangle(left, controlsY, controlWidth, 42),
+            "FORMAT: " + ChartEditorBundleTemplateLabels[_chartEditorBundleTemplateIndex]);
+        DrawFallbackButton(new Rectangle(left + controlWidth + controlGap, controlsY, controlWidth, 42),
+            "DIFFICULTY: " + ChartEditorDifficultyNames[_chartEditorDifficultyIndex]);
+        DrawFallbackButton(new Rectangle(left + (controlWidth + controlGap) * 2, controlsY, controlWidth, 42), "CONTINUE", true);
+
+        var createPack = new Rectangle(left, listTop + drawnRows * (rowHeight + 7), width, 38);
+        DrawFallbackButton(createPack, "+  CREATE NEW PACK");
+
+        if (!string.IsNullOrWhiteSpace(_errorMessage))
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, _errorMessage,
+                new Vector2(left, viewport.Height - 18), new Color(255, 150, 150));
+
+        if (_chartEditorUnsortedConfirmOpen)
+        {
+            var panelWidth = Math.Min(600, Math.Max(1, viewport.Width - 32));
+            var maxPanelHeight = Math.Max(1, viewport.Height - 32);
+            var warningMessage = GetNewChartWarningMessage();
+            var messageWidth = Math.Max(1, panelWidth - 48);
+            var messageScale = 0.7f;
+            List<string> warningLines = [];
+            var lineHeight = 16f;
+            var maxMessageHeight = Math.Max(1, maxPanelHeight - 152);
+
+            // Match the shared Lua confirmation layout: fit the complete wrapped
+            // description before placing the buttons, shrinking only when a small
+            // display cannot accommodate the original message size.
+            for (var attempt = 0; attempt < 12; attempt++)
+            {
+                warningLines = WrapFallbackTextLines(warningMessage, messageWidth, messageScale);
+                lineHeight = Math.Max(12f, UnicodeTextRenderer.MeasureString(_font, "Ag").Y * messageScale);
+                if (warningLines.Count * lineHeight <= maxMessageHeight + 0.5f || messageScale <= 0.35f)
+                    break;
+                messageScale = Math.Max(0.35f, messageScale * 0.9f);
+            }
+
+            var messageHeight = Math.Max(28f, warningLines.Count * lineHeight);
+            var desiredPanelHeight = Math.Max(230, (int)Math.Ceiling(152 + messageHeight));
+            var panelHeight = Math.Min(maxPanelHeight, desiredPanelHeight);
+            var panel = new Rectangle((viewport.Width - panelWidth) / 2, (viewport.Height - panelHeight) / 2,
+                panelWidth, panelHeight);
+            DrawFallbackModalBackdrop();
+            _startupSpriteBatch.Draw(_startupPixel, panel, new Color(28, 32, 40));
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font,
+                _chartEditorWarningIncludesUnnamed ? "CONFIRM SONG FOLDER NAME?" : "SAVE UNSORTED CHART?",
+                new Vector2(panel.X + 24, panel.Y + 22), Color.White);
+            DrawFallbackWrappedText(warningMessage,
+                new Rectangle(panel.X + 24, panel.Y + 68, messageWidth, Math.Max(1, panelHeight - 150)),
+                new Color(190, 198, 210), messageScale);
+            var buttonGap = 12;
+            var buttonWidth = (panel.Width - 48 - buttonGap) / 2;
+            var buttonY = panel.Bottom - 62;
+            DrawFallbackButton(new Rectangle(panel.X + 24, buttonY, buttonWidth, 42), "CANCEL");
+            DrawFallbackButton(new Rectangle(panel.X + 24 + buttonWidth + buttonGap, buttonY, buttonWidth, 42), "CREATE CHART", true);
+        }
+
+        if (!_chartEditorUnsortedConfirmOpen && _chartEditorSongFolderNameDialogOpen)
+        {
+            var layout = GetNewPackDialogLayout(viewport.Width, viewport.Height);
+            DrawFallbackNameEntryDialog(layout,
+                "CREATE NEW SONG", "Enter a name for the song folder.", "SONG FOLDER NAME",
+                _chartEditorSongFolderNameEditor, _chartEditorSongFolderNameEditing,
+                _chartEditorSongFolderName, "Enter a song folder name", "CREATE CHART");
+        }
+
+        if (!_chartEditorUnsortedConfirmOpen && _chartEditorNewPackDialogOpen)
+        {
+            var layout = GetNewPackDialogLayout(viewport.Width, viewport.Height);
+            DrawFallbackNameEntryDialog(layout,
+                "CREATE NEW PACK", "Enter a name for the pack inside .\\songs.", "PACK NAME",
+                _chartEditorNewPackNameEditor, _chartEditorNewPackNameEditing,
+                _chartEditorNewPackName, "Enter a pack name", "CREATE PACK");
+        }
+    }
+
+    private void DrawFallbackTextInput(
+        Rectangle bounds,
+        TextInputController editor,
+        bool editing,
+        string committedText,
+        string placeholder)
+    {
+        if (_startupSpriteBatch is null || _startupPixel is null || _font is null)
+            return;
+
+        var hovered = bounds.Contains(GlobalInput.Mouse.Position);
+        var background = editing
+            ? new Color(52, 60, 72)
+            : hovered ? new Color(48, 52, 60) : new Color(29, 33, 41);
+        _startupSpriteBatch.Draw(_startupPixel, bounds, background);
+
+        var text = editing ? editor.Text : committedText ?? string.Empty;
+        var isPlaceholder = !editing && string.IsNullOrEmpty(text);
+        if (isPlaceholder)
+            text = placeholder;
+
+        var textSize = UnicodeTextRenderer.MeasureString(_font, text);
+        var textLeft = bounds.Center.X - textSize.X * 0.5f;
+        var textY = bounds.Center.Y - textSize.Y * 0.5f;
+        if (editing)
+        {
+            var selectionStart = Math.Clamp(editor.SelectionStart, 0, text.Length);
+            var selectionEnd = Math.Clamp(editor.SelectionEnd, selectionStart, text.Length);
+            if (selectionEnd > selectionStart)
+            {
+                var selectionLeft = UnicodeTextRenderer.MeasureString(_font, text[..selectionStart]).X;
+                var selectionWidth = UnicodeTextRenderer.MeasureString(_font, text[selectionStart..selectionEnd]).X;
+                if (selectionWidth > 0)
+                {
+                    var selection = new Rectangle(
+                        (int)MathF.Round(textLeft + selectionLeft),
+                        bounds.Y + 4,
+                        Math.Max(1, (int)MathF.Ceiling(selectionWidth)),
+                        Math.Max(1, bounds.Height - 8));
+                    _startupSpriteBatch.Draw(_startupPixel, selection, new Color(90, 104, 126));
+                }
+            }
+        }
+
+        var textColor = isPlaceholder ? new Color(166, 174, 188) : Color.White;
+        UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, text,
+            new Vector2(textLeft, textY), textColor);
+
+        if (editing)
+        {
+            var caret = Math.Clamp(editor.Caret, 0, text.Length);
+            var caretOffset = UnicodeTextRenderer.MeasureString(_font, text[..caret]).X;
+            var caretBounds = new Rectangle(
+                (int)MathF.Round(textLeft + caretOffset),
+                bounds.Y + 7,
+                2,
+                Math.Max(1, bounds.Height - 14));
+            _startupSpriteBatch.Draw(_startupPixel, caretBounds, Color.White);
+        }
+    }
+
+    private List<string> WrapFallbackTextLines(string text, int maxWidth, float fontScale)
+    {
+        var lines = new List<string>();
+        var font = _font;
+        if (font is null)
+            return lines;
+
+        bool Fits(string value) => UnicodeTextRenderer.MeasureString(font, value).X * fontScale <= Math.Max(1, maxWidth);
+        foreach (var paragraph in text.Replace("\r", string.Empty).Split('\n'))
+        {
+            var current = string.Empty;
+            foreach (var word in paragraph.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var candidate = string.IsNullOrEmpty(current) ? word : current + " " + word;
+                if (Fits(candidate))
+                {
+                    current = candidate;
+                    continue;
+                }
+
+                if (!string.IsNullOrEmpty(current))
+                    lines.Add(current);
+
+                var chunk = string.Empty;
+                foreach (var rune in word.EnumerateRunes())
+                {
+                    var glyph = rune.ToString();
+                    if (!string.IsNullOrEmpty(chunk) && !Fits(chunk + glyph))
+                    {
+                        lines.Add(chunk);
+                        chunk = glyph;
+                    }
+                    else
+                    {
+                        chunk += glyph;
+                    }
+                }
+                current = chunk;
+            }
+            lines.Add(current);
+        }
+
+        return lines;
+    }
+
+    private void DrawFallbackWrappedText(string text, Rectangle bounds, Color color, float fontScale)
+    {
+        if (_startupSpriteBatch is null || _font is null || string.IsNullOrEmpty(text))
+            return;
+
+        var lines = WrapFallbackTextLines(text, bounds.Width, fontScale);
+        var lineHeight = Math.Max(12f, UnicodeTextRenderer.MeasureString(_font, "Ag").Y * fontScale);
+        float y = bounds.Y;
+        foreach (var line in lines)
+        {
+            if (y + lineHeight > bounds.Bottom)
+                break;
+            UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, line,
+                new Vector2(bounds.X, y), color, 0f, Vector2.Zero, fontScale,
+                SpriteEffects.None, 0f);
+            y += lineHeight;
+        }
     }
 
     private void HandleEditorPreviewVideoExportRequested()

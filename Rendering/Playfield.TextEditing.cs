@@ -102,6 +102,7 @@ public sealed partial class Playfield
         Func<string, char, bool> allowCharacter)
     {
         var controller = GetOrCreateEditorTextController(fieldId, text);
+        controller.Focus();
         controller.SynchronizeState(text, caret, anchor, replaceOnNextKey);
         var handled = controller.HandleKeyDown(
             keyboard, previousKeyboard, allowCharacter, _editorTextInputDeltaSeconds,
@@ -217,6 +218,7 @@ public sealed partial class Playfield
         if (_editorTextActiveFieldId is { } fieldId &&
             _editorTextControllers.TryGetValue(fieldId, out var controller))
         {
+            controller.Blur();
             controller.ClearHistory();
             controller.ResetKeyboardState();
         }

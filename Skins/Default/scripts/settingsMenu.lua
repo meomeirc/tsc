@@ -100,77 +100,31 @@ local function draw_slider_row(options)
     local field_text = editing and tostring(menu.editing_text or "") or options.value_label
     local field_height = math.min(44, row_height - 4)
     local field_y = (row_height - field_height) * 0.5
-    UI.draw_input({
+    UI.draw_text_input({
         id = options.control_id .. "_value",
         parent = row_id,
         x = value_x,
         y = field_y,
         width = value_width,
         height = field_height,
-        -- Keep the caret separate from the measured text so typing never moves it.
-        label = editing and "" or field_text,
+        label = field_text,
+        text = field_text,
+        editing = editing,
+        caret = menu.editing_caret,
+        selection_start = menu.editing_selection_start,
+        selection_end = menu.editing_selection_end,
+        text_width = menu.editing_text_width,
+        caret_offset = menu.editing_caret_offset,
+        selection_offset = menu.editing_selection_offset,
+        selection_width = menu.editing_selection_width,
         text_size = UI.sizes.small,
         text_color = editing and UI.colors.text or UI.colors.muted,
         font = UI.fonts.medium,
         background_color = editing and UI.colors.selected or UI.colors.button,
-        accent = editing,
-        selected = editing,
         action = "edit_setting_value",
         value = options.setting_key,
         layer = 13,
     })
-    if editing then
-        local prefix = field_text:sub(1, math.max(0, math.min(#field_text, tonumber(menu.editing_caret or #field_text) or #field_text)))
-        local selected_start = math.max(0, math.min(#field_text, tonumber(menu.editing_selection_start or 0) or 0))
-        local selected_end = math.max(selected_start, math.min(#field_text, tonumber(menu.editing_selection_end or selected_start) or selected_start))
-        local char_width = UI.sizes.small * 0.55
-        local text_width = tonumber(menu.editing_text_width or 0) or 0
-        local caret_offset = tonumber(menu.editing_caret_offset or 0) or 0
-        local selection_offset = tonumber(menu.editing_selection_offset or 0) or 0
-        local selection_width = tonumber(menu.editing_selection_width or 0) or 0
-        if text_width <= 0 then
-            text_width = #field_text * char_width
-            caret_offset = #prefix * char_width
-            selection_offset = selected_start * char_width
-            selection_width = (selected_end - selected_start) * char_width
-        end
-        text_width = math.min(math.max(1, value_width - 12), text_width)
-        local text_left = value_x + (value_width - text_width) * 0.5
-        caret_offset = math.min(text_width, math.max(0, caret_offset))
-        selection_offset = math.min(text_width, math.max(0, selection_offset))
-        selection_width = math.min(math.max(0, text_width - selection_offset), math.max(0, selection_width))
-        if selected_end > selected_start and selection_width > 0 then
-            draw.rect({
-                parent = row_id,
-                x = text_left + selection_offset,
-                y = field_y + 4,
-                width = math.max(1, selection_width),
-                height = field_height - 8,
-                color = UI.colors.accent_dim,
-                layer = 14,
-            })
-        end
-        draw.text(field_text, {
-            parent = row_id,
-            x = value_x + value_width * 0.5,
-            y = field_y + field_height * 0.5,
-            size = UI.sizes.small,
-            color = UI.colors.text,
-            font = UI.fonts.medium,
-            anchor = "center",
-            layer = 15,
-        })
-        local caret_x = text_left + caret_offset
-        draw.rect({
-            parent = row_id,
-            x = caret_x,
-            y = field_y + 7,
-            width = 2,
-            height = math.max(1, field_height - 14),
-            color = UI.colors.text,
-            layer = 16,
-        })
-    end
 end
 
 local function draw_plain_row(options)

@@ -1,4 +1,4 @@
-﻿using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using XnaColor = Microsoft.Xna.Framework.Color;
 using XnaRectangle = Microsoft.Xna.Framework.Rectangle;
@@ -3580,6 +3580,17 @@ public struct SkinQuad3DMaskedVertex : IVertexType
     }
 }
 
+public readonly record struct SkinTextInputState(
+    string Text,
+    bool IsEditing,
+    int Caret,
+    int SelectionStart,
+    int SelectionEnd,
+    float TextWidth,
+    float CaretOffset,
+    float SelectionOffset,
+    float SelectionWidth);
+
 public sealed class SkinRuntime : IDisposable
 {
     private readonly string _scriptPath;
@@ -4069,6 +4080,11 @@ public sealed class SkinRuntime : IDisposable
     private TempoMap? _pendingPanelTrackTempo;
     private readonly Dictionary<string, SkinUiButton> _uiButtons = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, SkinUiSlider> _uiSliders = new(StringComparer.OrdinalIgnoreCase);
+    // Dropdown viewports occlude hover on controls behind them. Keep the previous
+    // frame's regions as well because a menu may draw an underlying button before
+    // it reaches the dropdown later in the same render callback.
+    private readonly List<SkinUiDropdownHoverBlocker> _uiDropdownHoverBlockers = new();
+    private readonly List<SkinUiDropdownHoverBlocker> _previousUiDropdownHoverBlockers = new();
     // Dropdown scroll handlers are shared across all Lua UI dropdowns in this runtime.
     // They survive frame rebuilds just like the native menu scroll controllers.
     private readonly Dictionary<string, TSC.UI.SmoothScrollHandler> _uiDropdownScrollHandlers = new(StringComparer.OrdinalIgnoreCase);
@@ -4228,6 +4244,18 @@ public sealed class SkinRuntime : IDisposable
             Size = size;
             Anchor = anchor;
             IsLine = isLine;
+        }
+    }
+
+    private sealed class SkinUiDropdownHoverBlocker
+    {
+        public string OwnerPrefix { get; }
+        public SkinUiButton Viewport { get; }
+
+        public SkinUiDropdownHoverBlocker(string ownerPrefix, SkinUiButton viewport)
+        {
+            OwnerPrefix = ownerPrefix;
+            Viewport = viewport;
         }
     }
 
@@ -4869,6 +4897,8 @@ public sealed class SkinRuntime : IDisposable
         _drawOrder = 0;
         _uiButtons.Clear();
         _uiSliders.Clear();
+        _uiDropdownHoverBlockers.Clear();
+        _previousUiDropdownHoverBlockers.Clear();
         _uiDropdownContentScrollHandler?.CancelPointer();
         _uiDropdownContentScrollHandler = null;
         _uiDropdownContentViewport = XnaRectangle.Empty;
@@ -5289,6 +5319,80 @@ public sealed class SkinRuntime : IDisposable
             rows.Set(i + 1, DynValue.NewTable(row));
         }
         _mainMenu.Set("items", DynValue.NewTable(rows));
+    }
+
+    /// <summary>Supplies the pack, destination and dropdown state for the new-chart page.</summary>
+    public void UpdateNewChartMenuState(
+        int selectedPackIndex,
+        string destinationPath,
+        int formatIndex,
+        string formatLabel,
+        IReadOnlyList<(string Label, int Value)> formatOptions,
+        int difficultyIndex,
+        string difficultyLabel,
+        IReadOnlyList<(string Label, int Value)> difficultyOptions,
+        bool unsortedConfirmationOpen,
+        bool songFolderNameDialogOpen,
+        SkinTextInputState songFolderNameInput,
+        string warningTitle,
+        string warningMessage,
+        string warningConfirmLabel,
+        bool createPackDialogOpen,
+        SkinTextInputState createPackNameInput)
+    {
+        if (_mainMenu is null || _script is null)
+            return;
+
+        _mainMenu.Set("new_chart_selected_pack", DynValue.NewNumber(selectedPackIndex));
+        _mainMenu.Set("new_chart_destination", DynValue.NewString(destinationPath ?? string.Empty));
+        _mainMenu.Set("new_chart_format_index", DynValue.NewNumber(formatIndex));
+        _mainMenu.Set("new_chart_format_label", DynValue.NewString(formatLabel ?? string.Empty));
+        _mainMenu.Set("new_chart_difficulty_index", DynValue.NewNumber(difficultyIndex));
+        _mainMenu.Set("new_chart_difficulty_label", DynValue.NewString(difficultyLabel ?? string.Empty));
+        _mainMenu.Set("new_chart_unsorted_confirm_open", DynValue.NewBoolean(unsortedConfirmationOpen));
+        _mainMenu.Set("new_chart_song_folder_name_dialog_open", DynValue.NewBoolean(songFolderNameDialogOpen));
+        _mainMenu.Set("new_chart_song_folder_name_text", DynValue.NewString(songFolderNameInput.Text ?? string.Empty));
+        _mainMenu.Set("new_chart_song_folder_name_editing", DynValue.NewBoolean(songFolderNameInput.IsEditing));
+        _mainMenu.Set("new_chart_song_folder_name_caret", DynValue.NewNumber(Math.Max(0, songFolderNameInput.Caret)));
+        _mainMenu.Set("new_chart_song_folder_name_selection_start", DynValue.NewNumber(Math.Max(0, songFolderNameInput.SelectionStart)));
+        _mainMenu.Set("new_chart_song_folder_name_selection_end", DynValue.NewNumber(Math.Max(0, songFolderNameInput.SelectionEnd)));
+        _mainMenu.Set("new_chart_song_folder_name_text_width", DynValue.NewNumber(Math.Max(0f, songFolderNameInput.TextWidth)));
+        _mainMenu.Set("new_chart_song_folder_name_caret_offset", DynValue.NewNumber(Math.Max(0f, songFolderNameInput.CaretOffset)));
+        _mainMenu.Set("new_chart_song_folder_name_selection_offset", DynValue.NewNumber(Math.Max(0f, songFolderNameInput.SelectionOffset)));
+        _mainMenu.Set("new_chart_song_folder_name_selection_width", DynValue.NewNumber(Math.Max(0f, songFolderNameInput.SelectionWidth)));
+        _mainMenu.Set("new_chart_warning_title", DynValue.NewString(warningTitle ?? string.Empty));
+        _mainMenu.Set("new_chart_warning_message", DynValue.NewString(warningMessage ?? string.Empty));
+        _mainMenu.Set("new_chart_warning_confirm_label", DynValue.NewString(warningConfirmLabel ?? string.Empty));
+        _mainMenu.Set("new_chart_create_pack_dialog_open", DynValue.NewBoolean(createPackDialogOpen));
+        _mainMenu.Set("new_chart_pack_name_text", DynValue.NewString(createPackNameInput.Text ?? string.Empty));
+        _mainMenu.Set("new_chart_pack_name_editing", DynValue.NewBoolean(createPackNameInput.IsEditing));
+        _mainMenu.Set("new_chart_pack_name_caret", DynValue.NewNumber(Math.Max(0, createPackNameInput.Caret)));
+        _mainMenu.Set("new_chart_pack_name_selection_start", DynValue.NewNumber(Math.Max(0, createPackNameInput.SelectionStart)));
+        _mainMenu.Set("new_chart_pack_name_selection_end", DynValue.NewNumber(Math.Max(0, createPackNameInput.SelectionEnd)));
+        _mainMenu.Set("new_chart_pack_name_text_width", DynValue.NewNumber(Math.Max(0f, createPackNameInput.TextWidth)));
+        _mainMenu.Set("new_chart_pack_name_caret_offset", DynValue.NewNumber(Math.Max(0f, createPackNameInput.CaretOffset)));
+        _mainMenu.Set("new_chart_pack_name_selection_offset", DynValue.NewNumber(Math.Max(0f, createPackNameInput.SelectionOffset)));
+        _mainMenu.Set("new_chart_pack_name_selection_width", DynValue.NewNumber(Math.Max(0f, createPackNameInput.SelectionWidth)));
+
+        var formats = new Table(_script);
+        for (var i = 0; i < formatOptions.Count; i++)
+        {
+            var option = new Table(_script);
+            option.Set("label", DynValue.NewString(formatOptions[i].Label ?? string.Empty));
+            option.Set("value", DynValue.NewNumber(formatOptions[i].Value));
+            formats.Set(i + 1, DynValue.NewTable(option));
+        }
+        _mainMenu.Set("new_chart_format_options", DynValue.NewTable(formats));
+
+        var difficulties = new Table(_script);
+        for (var i = 0; i < difficultyOptions.Count; i++)
+        {
+            var option = new Table(_script);
+            option.Set("label", DynValue.NewString(difficultyOptions[i].Label ?? string.Empty));
+            option.Set("value", DynValue.NewNumber(difficultyOptions[i].Value));
+            difficulties.Set(i + 1, DynValue.NewTable(option));
+        }
+        _mainMenu.Set("new_chart_difficulty_options", DynValue.NewTable(difficulties));
     }
 
     public void UpdateGameState(
@@ -5792,6 +5896,9 @@ public sealed class SkinRuntime : IDisposable
         _drawOrder = 0;
         _uiButtons.Clear();
         _uiSliders.Clear();
+        _previousUiDropdownHoverBlockers.Clear();
+        _previousUiDropdownHoverBlockers.AddRange(_uiDropdownHoverBlockers);
+        _uiDropdownHoverBlockers.Clear();
 
 #if DEBUG
         if (_skinPerfApi is not null)
@@ -10729,6 +10836,20 @@ public sealed class SkinRuntime : IDisposable
             _uiButtons[id] = button;
             RegisterInteractiveLayoutNode(id, parentId, (float)x, (float)y, (float)width, (float)height, button, null);
 
+            // The dropdown viewport is a visual hover shield as well as a click
+            // shield. Options and scrollbars share its ID prefix and remain
+            // eligible for hover; unrelated controls behind the popup do not.
+            const string dropdownPrefix = "ui_dropdown_";
+            const string viewportSuffix = "_viewport";
+            if (!isInput && id.StartsWith(dropdownPrefix, StringComparison.OrdinalIgnoreCase) &&
+                id.EndsWith(viewportSuffix, StringComparison.OrdinalIgnoreCase))
+            {
+                var ownerPrefix = id[..^viewportSuffix.Length];
+                if (_uiButtons.TryGetValue(ownerPrefix + "_backdrop", out var dropdownBackdrop) &&
+                    dropdownBackdrop.HitTestPriority >= 0)
+                    _uiDropdownHoverBlockers.Add(new SkinUiDropdownHoverBlocker(ownerPrefix, button));
+            }
+
             return DynValue.NewString(id);
         }
         finally
@@ -10850,16 +10971,18 @@ public sealed class SkinRuntime : IDisposable
         var id = args[0].String!;
         if (_uiButtons.TryGetValue(id, out var button))
         {
-            if (_uiPressedButtonId is not null &&
+            var occludedByDropdown = IsUiControlOccludedByDropdown(id);
+            if (!occludedByDropdown && _uiPressedButtonId is not null &&
                 _uiPointerLeftDown &&
                 string.Equals(_uiPressedButtonId, id, StringComparison.OrdinalIgnoreCase))
                 return DynValue.NewString("pressed");
 
             // ui.state() is normally called from inside render(), before the whole
-            // layout tree is resolved. Resolve this control now when its ancestor
-            // frames have already been declared, so the screen-space pointer is
-            // tested against the same bounds that click handling uses after render.
-            if (TryResolveLayoutNodeForUiState(id) && button.Contains(_uiPointerX, _uiPointerY))
+            // layout tree is resolved. Resolve this control early when possible.
+            // A dropdown viewport can cover a control that was registered earlier
+            // in the prior render order, so its cached region is checked as well.
+            if (!occludedByDropdown && TryResolveLayoutNodeForUiState(id) &&
+                button.Contains(_uiPointerX, _uiPointerY))
                 return DynValue.NewString("hovered");
 
             return DynValue.NewString("normal");
@@ -10867,12 +10990,14 @@ public sealed class SkinRuntime : IDisposable
 
         if (_uiSliders.TryGetValue(id, out var slider))
         {
-            if (_uiPressedSliderId is not null &&
+            var occludedByDropdown = IsUiControlOccludedByDropdown(id);
+            if (!occludedByDropdown && _uiPressedSliderId is not null &&
                 _uiPointerLeftDown &&
                 string.Equals(_uiPressedSliderId, id, StringComparison.OrdinalIgnoreCase))
                 return DynValue.NewString("pressed");
 
-            if (TryResolveLayoutNodeForUiState(id) && slider.Contains(_uiPointerX, _uiPointerY))
+            if (!occludedByDropdown && TryResolveLayoutNodeForUiState(id) &&
+                slider.Contains(_uiPointerX, _uiPointerY))
                 return DynValue.NewString("hovered");
 
             return DynValue.NewString("normal");
@@ -10889,6 +11014,28 @@ public sealed class SkinRuntime : IDisposable
     /// later in the same render callback. The normal final layout pass still
     /// reports missing parents and cycles.
     /// </summary>
+    private bool IsUiControlOccludedByDropdown(string controlId)
+    {
+        static bool IsOccludedBy(
+            string id,
+            float pointerX,
+            float pointerY,
+            IEnumerable<SkinUiDropdownHoverBlocker> blockers)
+        {
+            foreach (var blocker in blockers)
+            {
+                if (id.StartsWith(blocker.OwnerPrefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (blocker.Viewport.Contains(pointerX, pointerY))
+                    return true;
+            }
+            return false;
+        }
+
+        return IsOccludedBy(controlId, _uiPointerX, _uiPointerY, _uiDropdownHoverBlockers) ||
+               IsOccludedBy(controlId, _uiPointerX, _uiPointerY, _previousUiDropdownHoverBlockers);
+    }
+
     private bool TryResolveLayoutNodeForUiState(string id)
     {
         if (!_layoutNodes.TryGetValue(id, out var node))

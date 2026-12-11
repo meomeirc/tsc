@@ -11,6 +11,8 @@ namespace TSC.Input;
 /// </summary>
 internal class TextInputController
 {
+    private static TextInputController? _keyboardFocusOwner;
+
     private readonly Stack<string> _undo = new();
     private readonly Stack<string> _redo = new();
     private string _snapshot = string.Empty;
@@ -29,6 +31,49 @@ internal class TextInputController
     public int Anchor { get; private set; }
     public bool OverwriteMode { get; private set; }
     public bool ReplaceOnNextKey { get; private set; }
+
+    /// <summary>
+    /// True while any shared text input owns keyboard focus. KeybindSettings uses
+    /// this state to prevent the same keystroke from also activating a menu or
+    /// gameplay shortcut.
+    /// </summary>
+    internal static bool HasKeyboardFocus => _keyboardFocusOwner is not null;
+
+    public bool IsKeyboardFocused => ReferenceEquals(_keyboardFocusOwner, this);
+
+    public void Focus()
+    {
+        if (ReferenceEquals(_keyboardFocusOwner, this))
+            return;
+
+        // Transfer ownership cleanly when the user moves directly between fields.
+        // The previous controller must not retain held-key/repeat state that could
+        // resume if that field is focused again later.
+        _keyboardFocusOwner?.ResetRepeatState();
+        _keyboardFocusOwner = this;
+        ResetRepeatState();
+        KeybindSettings.NotifyTextInputFocusChanged(hasFocus: true);
+    }
+
+    public void Blur()
+    {
+        if (!ReferenceEquals(_keyboardFocusOwner, this))
+            return;
+
+        _keyboardFocusOwner = null;
+        ResetRepeatState();
+        KeybindSettings.NotifyTextInputFocusChanged(hasFocus: false);
+    }
+
+    internal static void ClearKeyboardFocus()
+    {
+        if (_keyboardFocusOwner is null)
+            return;
+
+        _keyboardFocusOwner.ResetRepeatState();
+        _keyboardFocusOwner = null;
+        KeybindSettings.NotifyTextInputFocusChanged(hasFocus: false);
+    }
 
     public bool IsKeyPressed(Keys key) => _keyRepeatPulses.Contains(key);
     public bool IsKeyFirstPressed(Keys key) => _keyRepeatInitialPulses.Contains(key);
@@ -98,6 +143,7 @@ internal class TextInputController
         ResetRepeatState();
         _undo.Clear();
         _redo.Clear();
+        Blur();
     }
 
     public void Cancel()
@@ -109,6 +155,7 @@ internal class TextInputController
         ResetRepeatState();
         _undo.Clear();
         _redo.Clear();
+        Blur();
     }
 
     public void SetCaret(int index, bool extendSelection)
@@ -120,6 +167,11 @@ internal class TextInputController
     public void HandleCharacter(char character, Func<string, char, bool>? allowCharacter = null)
     {
         if (character == '\0' || char.IsControl(character)) return;
+
+        // OS text-input events and polled key events share the same focus owner.
+        // This also protects fields that receive printable characters before
+        // their next HandleKeyDown update.
+        Focus();
 
         // MonoGame normally forwards OS text-repeat events. Keep one consistent
         // repeat cadence ourselves when a single physical key is held, and ignore
@@ -151,6 +203,10 @@ internal class TextInputController
         Func<string, char, bool>? allowCharacter = null, double deltaSeconds = 1.0 / 60.0,
         Func<char?>? typedCharacterProvider = null, bool processTextCharacterRepeat = true)
     {
+        // A controller that is actively receiving keyboard edits owns those
+        // keystrokes before any menu/gameplay keybinds are queried later in the
+        // same update.
+        Focus();
         UpdateKeyRepeats(keyboard, deltaSeconds);
         if (processTextCharacterRepeat)
             UpdateCharacterRepeat(deltaSeconds, allowCharacter);
