@@ -129,6 +129,31 @@ public sealed class ChartEvent
         return IsOpenStartSuperFlick && (bank is "Forward" or "Backward");
     }
 
+    /// <summary>
+    /// Whether this SuperFlick reserves the physical track. A normal SuperFlick
+    /// reserves every track in its authored bank; an open-start 60/70 also
+    /// reserves every track in the other outer bank on the same side.
+    /// </summary>
+    public bool OccupiesSuperFlickVisualTrack(int track)
+        => SuperFlickVisualFootprintContainsTrack(Attr, Track, track);
+
+    /// <summary>Tests whether a SuperFlick's visual footprint contains a physical track.</summary>
+    public static bool SuperFlickVisualFootprintContainsTrack(int attr, int superFlickTrack, int candidateTrack)
+    {
+        var sourcePosition = GearState.Position(superFlickTrack);
+        var targetPosition = GearState.Position(candidateTrack);
+        if (sourcePosition is null || targetPosition is null ||
+            !string.Equals(sourcePosition.Value.Side, targetPosition.Value.Side, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (string.Equals(sourcePosition.Value.Bank, targetPosition.Value.Bank, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var openStart = (attr is 60 or 70) &&
+            (sourcePosition.Value.Bank is "Forward" or "Backward");
+        return openStart && (targetPosition.Value.Bank is "Forward" or "Backward");
+    }
+
     /// <summary>Tests whether two authored SuperFlicks have overlapping bank-wide visuals.</summary>
     public static bool SuperFlickVisualFootprintsOverlap(int firstAttr, int firstTrack, int secondAttr, int secondTrack)
     {

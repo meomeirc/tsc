@@ -237,6 +237,13 @@ public sealed partial class Playfield
             .ToList();
 
         var playableNotes = notes.Where(ev => (ev.Track is >= 0 and <= 15) || (ev.Track is >= 17 and <= 20)).ToList();
+        static int DiagnosticsHitEndTick(ChartEvent ev)
+        {
+            if (ev.NoteType is NoteType.LinkHead or NoteType.LinkTail)
+                return ev.Duration > 6 ? ev.EndTick : ev.Tick;
+            return ev.IsHoldNote && ev.Duration > 6 ? ev.EndTick : ev.Tick;
+        }
+
         foreach (var group in playableNotes.GroupBy(ev => (ev.Tick, ev.Track)).Where(group => group.Count() > 1))
         {
             var first = group.First();
@@ -255,6 +262,36 @@ public sealed partial class Playfield
                      .GroupBy(ev => ev.Tick))
         {
             var events = tickGroup.ToList();
+
+            // The strip reserves the complete physical bank footprint, not just
+            // its fixed display track. For open-start 60/70 this includes both
+            // outer banks on the same side, including the mirrored 1K/3K copy.
+            foreach (var superFlick in events)
+            {
+                var overlappingNotes = playableNotes
+                    .Where(note => note.Tick <= superFlick.Tick &&
+                                   DiagnosticsHitEndTick(note) >= superFlick.Tick &&
+                                   !note.IsSuperFlick &&
+                                   !(note.Track == superFlick.Track && note.Tick == superFlick.Tick) &&
+                                   superFlick.OccupiesSuperFlickVisualTrack(note.Track))
+                    .OrderBy(note => note.Track)
+                    .ThenBy(note => note.EventIndex)
+                    .ToList();
+                if (overlappingNotes.Count == 0)
+                    continue;
+
+                var position = GearState.Position(superFlick.Track)!.Value;
+                var occupiedLabel = superFlick.IsOpenStartSuperFlick
+                    ? $"the {position.Side} 1K/3K banks"
+                    : $"the {position.Side} {BankModeLabel(position.Bank)} bank";
+                var tracks = string.Join(", ", overlappingNotes.Select(note => note.Track).Distinct());
+                var message = $"SuperFlick at track {superFlick.Track} reserves {occupiedLabel}; note(s) on track(s) {tracks} overlap its bank-wide footprint at tick {superFlick.Tick}.";
+                problems.Add(new EditorChartProblem(superFlick.Tick, superFlick.Track, message, superFlick));
+                problemEventKeys.Add(KeyOf(superFlick));
+                foreach (var note in overlappingNotes)
+                    problemEventKeys.Add(KeyOf(note));
+            }
+
             var colliding = new HashSet<ChartEvent>();
             for (var i = 0; i < events.Count; i++)
             for (var j = i + 1; j < events.Count; j++)
