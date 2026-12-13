@@ -161,8 +161,8 @@ local function draw_new_chart_page(width, height)
     local item_count = #items
     local total_rows_height = math.max(0, item_count * (row_height + row_gap) - row_gap)
     local maximum_scroll = math.max(0, total_rows_height - rows_height)
-    local scroll_id = "new_chart_pack_scrollbar"
-    local scroll_offset = maximum_scroll > 0 and (tonumber(ui.scroll_position(scroll_id), 0) or 0) or 0
+    local scroll_id = "ui_scroll_new_chart_pack_scrollbar"
+    local scroll_offset = maximum_scroll > 0 and (tonumber(ui.scroll_position(scroll_id)) or 0) or 0
     scroll_offset = clamp(scroll_offset, 0, maximum_scroll)
     local scrollbar_width = maximum_scroll > 0 and 12 or 0
     local row_width = math.max(1, content_width - scrollbar_width - (maximum_scroll > 0 and 12 or 0))
@@ -204,9 +204,15 @@ local function draw_new_chart_page(width, height)
             content_extent = total_rows_height, visible_extent = rows_height,
             minimum_thumb = 26,
         })
-        draw.rect({ x = track_x, y = list_top, width = scrollbar_width, height = rows_height,
+        -- The pack rows and slider are positioned relative to editor_content.
+        -- Keep the visible track/thumb in that same coordinate space; without
+        -- this parent their x coordinate is treated as screen-relative and the
+        -- scrollbar appears detached near the middle of the screen.
+        draw.rect({ parent = "editor_content", x = track_x, y = list_top,
+            width = scrollbar_width, height = rows_height,
             color = UI.colors.button, layer = 1 })
-        draw.rect({ x = track_x, y = thumb.y, width = scrollbar_width, height = thumb.height,
+        draw.rect({ parent = "editor_content", x = track_x, y = thumb.y,
+            width = scrollbar_width, height = thumb.height,
             color = UI.colors.accent, layer = 2 })
         ui.slider({
             id = scroll_id, parent = "editor_content",
@@ -214,6 +220,11 @@ local function draw_new_chart_page(width, height)
             min = 0, max = maximum_scroll, step = 0, value = scroll_offset,
             thumb_aware = true, content_extent = total_rows_height,
             visible_extent = rows_height, minimum_thumb = 26, axis = "vertical",
+            wheel_viewport = {
+                x = 0, y = list_top,
+                width = math.min(content_width, row_width + scrollbar_width + 4),
+                height = rows_height,
+            },
         })
     end
 
@@ -298,11 +309,20 @@ end
 
 local function draw_name_entry_modal(width, height, options)
     local panel_width = math.min(560, math.max(1, width - 32))
-    local panel_height = math.min(280, math.max(1, height - 32))
+    local detail_text = options.detail_text and wrap_description(options.detail_text, panel_width - 48) or nil
+    local detail_lines = {}
+    if detail_text ~= nil then
+        forEachLiteralLine(detail_text, function(line) table.insert(detail_lines, line) end)
+    end
+    local detail_line_count = #detail_lines
+    local panel_height = math.min(280 + detail_line_count * 20, math.max(1, height - 32))
     local panel_x = (width - panel_width) * 0.5
     local panel_y = (height - panel_height) * 0.5
     local prefix = options.prefix
     local layer = options.layer or 150
+    local field_label_y = 104 + detail_line_count * 18
+    local input_y = 132 + detail_line_count * 18
+    local error_y = 176 + detail_line_count * 18
 
     UI.draw_modal_backdrop({
         id = prefix .. "backdrop", width = width, height = height,
@@ -319,13 +339,22 @@ local function draw_name_entry_modal(width, height, options)
         size = UI.sizes.small, color = UI.colors.muted,
         font = UI.fonts.regular, anchor = "top-left", layer = layer + 3,
     })
-    draw.text(options.field_label, { parent = prefix .. "panel", x = 24, y = 104,
+    for line_index, line in ipairs(detail_lines) do
+        draw.text(line, {
+            parent = prefix .. "panel", x = 24, y = 94 + (line_index - 1) * 18,
+            size = UI.sizes.small,
+            color = line_index == 1 and UI.colors.muted or UI.colors.text,
+            font = line_index == 1 and UI.fonts.regular or UI.fonts.medium,
+            anchor = "top-left", layer = layer + 3,
+        })
+    end
+    draw.text(options.field_label, { parent = prefix .. "panel", x = 24, y = field_label_y,
         size = UI.sizes.small, color = UI.colors.muted,
         font = UI.fonts.medium, anchor = "top-left", layer = layer + 3 })
 
     UI.draw_text_input({
         id = prefix .. "name_input", parent = prefix .. "panel",
-        x = 24, y = 132, width = panel_width - 48, height = 42,
+        x = 24, y = input_y, width = panel_width - 48, height = 42,
         label = options.text ~= "" and options.text or options.placeholder,
         text = options.text,
         editing = options.editing,
@@ -345,7 +374,7 @@ local function draw_name_entry_modal(width, height, options)
     local error_text = tostring(menu.error or "")
     if error_text ~= "" then
         local wrapped = wrap_description(error_text, panel_width - 48)
-        draw.text(wrapped, { parent = prefix .. "panel", x = 24, y = 176,
+        draw.text(wrapped, { parent = prefix .. "panel", x = 24, y = error_y,
             size = UI.sizes.small, color = UI.colors.error,
             font = UI.fonts.regular, anchor = "top-left", layer = layer + 3 })
     end
@@ -392,6 +421,7 @@ local function draw_song_folder_name_modal(width, height)
         prefix = "new_chart_song_folder_name_modal_",
         title = "CREATE NEW SONG",
         description = "Enter a name for the song folder.",
+        detail_text = "Chart will be saved to " .. tostring(menu.new_chart_destination or ""),
         field_label = "SONG FOLDER NAME",
         text = song_folder_name_text,
         editing = menu.new_chart_song_folder_name_editing == true,

@@ -4085,9 +4085,9 @@ public sealed class SkinRuntime : IDisposable
     // it reaches the dropdown later in the same render callback.
     private readonly List<SkinUiDropdownHoverBlocker> _uiDropdownHoverBlockers = new();
     private readonly List<SkinUiDropdownHoverBlocker> _previousUiDropdownHoverBlockers = new();
-    // Dropdown scroll handlers are shared across all Lua UI dropdowns in this runtime.
-    // They survive frame rebuilds just like the native menu scroll controllers.
-    private readonly Dictionary<string, TSC.UI.SmoothScrollHandler> _uiDropdownScrollHandlers = new(StringComparer.OrdinalIgnoreCase);
+    // Persistent smooth-scroll state for shared dropdowns and standalone Lua UI lists.
+    // Handlers survive render rebuilds just like native menu scroll controllers.
+    private readonly Dictionary<string, TSC.UI.SmoothScrollHandler> _uiSharedScrollHandlers = new(StringComparer.OrdinalIgnoreCase);
     private float _uiPointerX;
     private float _uiPointerY;
     private bool _uiPointerLeftDown;
@@ -4339,6 +4339,7 @@ public sealed class SkinRuntime : IDisposable
         public TSC.UI.SmoothScrollHandler? ScrollHandler { get; }
         public double InitialValue { get; }
         public XnaRectangle? ScissorClip { get; }
+        public XnaRectangle? WheelViewport { get; private set; }
 
         public SkinUiSlider(
             string id,
@@ -4360,7 +4361,8 @@ public sealed class SkinRuntime : IDisposable
             int scrollMinimumThumbSize,
             TSC.UI.SmoothScrollHandler? scrollHandler,
             double initialValue,
-            XnaRectangle? scissorClip)
+            XnaRectangle? scissorClip,
+            XnaRectangle? wheelViewport)
         {
             Id = id;
             ParentId = parentId;
@@ -4382,12 +4384,25 @@ public sealed class SkinRuntime : IDisposable
             ScrollHandler = scrollHandler;
             InitialValue = Math.Clamp(initialValue, min, max);
             ScissorClip = scissorClip;
+            WheelViewport = wheelViewport;
         }
 
         internal void SetResolvedPosition(Vector2 topLeft)
         {
+            // The optional wheel viewport is authored in the same parent-local
+            // coordinate space as the slider. Resolve it alongside the slider so
+            // wheel hit-testing uses screen-space bounds after layout.
+            var parentOffset = new Vector2(topLeft.X - X, topLeft.Y - Y);
             X = topLeft.X;
             Y = topLeft.Y;
+            if (WheelViewport is { } wheelViewport)
+            {
+                WheelViewport = new XnaRectangle(
+                    wheelViewport.X + (int)Math.Round(parentOffset.X, MidpointRounding.AwayFromZero),
+                    wheelViewport.Y + (int)Math.Round(parentOffset.Y, MidpointRounding.AwayFromZero),
+                    wheelViewport.Width,
+                    wheelViewport.Height);
+            }
         }
 
         public bool Contains(float px, float py)
@@ -4903,7 +4918,7 @@ public sealed class SkinRuntime : IDisposable
         _uiDropdownContentScrollHandler = null;
         _uiDropdownContentViewport = XnaRectangle.Empty;
         _uiDropdownContentOptionId = null;
-        _uiDropdownScrollHandlers.Clear();
+        _uiSharedScrollHandlers.Clear();
         _uiPressedButtonId = null;
         _uiPressedSliderId = null;
         _uiPressedSliderValue = null;
@@ -10628,16 +10643,17 @@ public sealed class SkinRuntime : IDisposable
         if (resolved is not null)
             return resolved;
 
-        // The shared dropdown component uses a reserved ID prefix so every screen
-        // can create its own persistent scroll state without adding a host-specific
-        // resolver entry for each individual dropdown.
-        if (!id.StartsWith("ui_dropdown_", StringComparison.OrdinalIgnoreCase))
+        // Shared Lua dropdowns and standalone scrollable lists use reserved ID
+        // prefixes so each control can own persistent scroll state without a
+        // host-specific resolver entry for every screen.
+        if (!id.StartsWith("ui_dropdown_", StringComparison.OrdinalIgnoreCase) &&
+            !id.StartsWith("ui_scroll_", StringComparison.OrdinalIgnoreCase))
             return null;
 
-        if (!_uiDropdownScrollHandlers.TryGetValue(id, out var handler))
+        if (!_uiSharedScrollHandlers.TryGetValue(id, out var handler))
         {
             handler = new TSC.UI.SmoothScrollHandler();
-            _uiDropdownScrollHandlers[id] = handler;
+            _uiSharedScrollHandlers[id] = handler;
         }
         return handler;
     }
@@ -10691,9 +10707,10 @@ public sealed class SkinRuntime : IDisposable
     }
 
     /// <summary>
-    /// Routes wheel input to the visible viewport of a shared Lua dropdown. The
-    /// dropdown registers a popup viewport hitbox plus its native thumb-aware
-    /// scrollbar; both resolve to the same persistent SmoothScrollHandler.
+    /// Routes wheel input to registered Lua scroll viewports. Dropdowns own a
+    /// dedicated popup viewport hitbox; standalone lists can declare a larger
+    /// wheel viewport on their thumb-aware slider. Both paths use the same
+    /// persistent SmoothScrollHandler as pointer dragging.
     /// </summary>
     public bool HandleUiScrollWheel(float x, float y, int wheelDelta, double pixelsPerNotch)
     {
@@ -10718,6 +10735,23 @@ public sealed class SkinRuntime : IDisposable
             // Even a short, non-scrollable dropdown owns the wheel while the
             // pointer is inside it; otherwise the event can leak into the chart
             // or a scrollable screen behind the popup.
+            return true;
+        }
+
+        // Standalone lists can declare a larger wheel viewport than the visible
+        // scrollbar track, so users can scroll while pointing anywhere over the
+        // content instead of having to aim at the narrow thumb.
+        foreach (var slider in _uiSliders.Values)
+        {
+            if (!slider.ThumbAware || slider.ScrollHandler is null ||
+                slider.WheelViewport is not { } wheelViewport ||
+                x < wheelViewport.Left || x >= wheelViewport.Right ||
+                y < wheelViewport.Top || y >= wheelViewport.Bottom)
+                continue;
+
+            var handler = slider.ScrollHandler;
+            handler.SetMaximum(slider.Max - slider.Min);
+            handler.HandleWheel(wheelDelta, pixelsPerNotch);
             return true;
         }
 
@@ -10930,6 +10964,28 @@ public sealed class SkinRuntime : IDisposable
             throw new ScriptRuntimeException($"ui.slider '{id}' step must be finite and >= 0");
 
         var scissorClip = GetScissorClip(options);
+        XnaRectangle? wheelViewport = null;
+        var wheelViewportValue = options.Get("wheel_viewport");
+        if (wheelViewportValue.Type != DataType.Nil)
+        {
+            if (wheelViewportValue.Type != DataType.Table)
+                throw new ScriptRuntimeException($"ui.slider '{id}' wheel_viewport must be a table");
+
+            var viewportOptions = wheelViewportValue.Table!;
+            var viewportX = GetLayoutLength(viewportOptions.Get("x"), 0f, "wheel_viewport.x", parentId, vertical: false);
+            var viewportY = GetLayoutLength(viewportOptions.Get("y"), 0f, "wheel_viewport.y", parentId, vertical: true);
+            var viewportWidth = GetLayoutLength(viewportOptions.Get("width"), 0f, "wheel_viewport.width", parentId, vertical: false);
+            var viewportHeight = GetLayoutLength(viewportOptions.Get("height"), 0f, "wheel_viewport.height", parentId, vertical: true);
+            if (viewportWidth <= 0f || viewportHeight <= 0f)
+                throw new ScriptRuntimeException($"ui.slider '{id}' wheel_viewport requires positive width and height");
+
+            wheelViewport = new XnaRectangle(
+                (int)Math.Round(viewportX, MidpointRounding.AwayFromZero),
+                (int)Math.Round(viewportY, MidpointRounding.AwayFromZero),
+                Math.Max(1, (int)Math.Round(viewportWidth, MidpointRounding.AwayFromZero)),
+                Math.Max(1, (int)Math.Round(viewportHeight, MidpointRounding.AwayFromZero)));
+        }
+
         var scrollHandler = thumbAware ? ResolveUiScrollHandler(id) : null;
         if (thumbAware && scrollHandler is null)
             throw new ScriptRuntimeException($"ui.slider '{id}' could not resolve its shared SmoothScrollHandler");
@@ -10956,7 +11012,8 @@ public sealed class SkinRuntime : IDisposable
             scrollMinimumThumbSize,
             scrollHandler,
             initialValue,
-            scissorClip);
+            scissorClip,
+            wheelViewport);
         _uiSliders[id] = slider;
         RegisterInteractiveLayoutNode(id, parentId, (float)x, (float)y, (float)width, (float)height, null, slider);
 
@@ -11146,10 +11203,9 @@ public sealed class SkinRuntime : IDisposable
             _uiPressedSliderValue = null;
         }
 
-        // Dropdown wheel and touch-flick motion share the same scroll controller
-        // as native menus. Update once per pointer frame for runtimes whose host
-        // does not otherwise call SkinRuntime.Update().
-        foreach (var handler in _uiDropdownScrollHandlers.Values)
+        // Shared dropdown and standalone-list scroll handlers advance once per
+        // pointer frame for runtimes whose host does not otherwise update them.
+        foreach (var handler in _uiSharedScrollHandlers.Values)
             handler.Update(1.0 / 60.0);
     }
 

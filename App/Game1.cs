@@ -4633,6 +4633,16 @@ public sealed class Game1 : Game
             UpdateEditorNewChartMenuRuntimeState();
         _editorMenuRuntime.UpdateScreen(width, height);
         var mouse = GlobalInput.Mouse;
+        var previousMouse = GlobalInput.PreviousMouse;
+        var wheelDelta = mouse.ScrollWheelValue - previousMouse.ScrollWheelValue;
+        var newChartModalOpen = string.Equals(page, "new_chart", StringComparison.Ordinal) &&
+            (_chartEditorNewPackDialogOpen || _chartEditorSongFolderNameDialogOpen || _chartEditorUnsortedConfirmOpen);
+        if (wheelDelta != 0 && !newChartModalOpen)
+        {
+            _editorMenuRuntime.HandleUiScrollWheel(
+                mouse.Position.X, mouse.Position.Y, wheelDelta,
+                TSC.UI.SmoothScrollHandler.DefaultWheelPixelsPerNotch);
+        }
         _editorMenuRuntime.UpdateUiPointer(
             mouse.Position.X,
             mouse.Position.Y,
@@ -5894,12 +5904,19 @@ public sealed class Game1 : Game
         UpdateEditorNewChartMenuRuntimeState();
     }
 
-    private (Rectangle Panel, Rectangle NameInput, Rectangle Cancel, Rectangle Confirm) GetNewPackDialogLayout(int width, int height)
+    private (Rectangle Panel, Rectangle NameInput, Rectangle Cancel, Rectangle Confirm) GetNewPackDialogLayout(
+        int width, int height, bool includeDestination = false)
     {
         var panelWidth = Math.Min(560, Math.Max(1, width - 32));
-        var panelHeight = Math.Min(280, Math.Max(1, height - 32));
+        var detailLineCount = 0;
+        if (includeDestination)
+        {
+            var destinationText = "Chart will be saved to " + GetNewChartDestinationDisplayPath();
+            detailLineCount = Math.Max(1, WrapFallbackTextLines(destinationText, panelWidth - 48, 0.7f).Count);
+        }
+        var panelHeight = Math.Min(280 + detailLineCount * 20, Math.Max(1, height - 32));
         var panel = new Rectangle((width - panelWidth) / 2, (height - panelHeight) / 2, panelWidth, panelHeight);
-        var input = new Rectangle(panel.X + 24, panel.Y + 132, panel.Width - 48, 42);
+        var input = new Rectangle(panel.X + 24, panel.Y + 132 + detailLineCount * 18, panel.Width - 48, 42);
         var buttonGap = 12;
         var buttonWidth = (panel.Width - 48 - buttonGap) / 2;
         var buttonY = panel.Bottom - 62;
@@ -6541,7 +6558,7 @@ public sealed class Game1 : Game
 
         if (_chartEditorSongFolderNameDialogOpen)
         {
-            var layout = GetNewPackDialogLayout(width, height);
+            var layout = GetNewPackDialogLayout(width, height, includeDestination: true);
             if (layout.NameInput.Contains(mouse.Position))
                 BeginNewChartFolderNameEdit(mouse.Position.X, layout.NameInput);
             else if (layout.Confirm.Contains(mouse.Position))
@@ -7770,20 +7787,30 @@ public sealed class Game1 : Game
         void DrawFallbackNameEntryDialog(
             (Rectangle Panel, Rectangle NameInput, Rectangle Cancel, Rectangle Confirm) layout,
             string title, string description, string fieldLabel,
-            TextInputController editor, bool editing, string value, string placeholder, string confirmLabel)
+            TextInputController editor, bool editing, string value, string placeholder, string confirmLabel,
+            string? detailText = null)
         {
+            var detailLineCount = detailText is null
+                ? 0
+                : Math.Max(1, WrapFallbackTextLines(detailText, layout.Panel.Width - 48, 0.7f).Count);
             DrawFallbackModalBackdrop();
             _startupSpriteBatch.Draw(_startupPixel, layout.Panel, new Color(28, 32, 40));
             UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, title,
                 new Vector2(layout.Panel.X + 24, layout.Panel.Y + 22), Color.White);
             UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, description,
                 new Vector2(layout.Panel.X + 24, layout.Panel.Y + 62), new Color(190, 198, 210));
+            if (detailText is not null)
+                DrawFallbackWrappedText(detailText,
+                    new Rectangle(layout.Panel.X + 24, layout.Panel.Y + 92, layout.Panel.Width - 48,
+                        Math.Max(18, detailLineCount * 18)),
+                    new Color(190, 198, 210), 0.7f);
             UnicodeTextRenderer.DrawString(_startupSpriteBatch, _font, fieldLabel,
-                new Vector2(layout.Panel.X + 24, layout.Panel.Y + 102), new Color(166, 174, 188));
+                new Vector2(layout.Panel.X + 24, layout.Panel.Y + 102 + detailLineCount * 18), new Color(166, 174, 188));
             DrawFallbackTextInput(layout.NameInput, editor, editing, value, placeholder);
             if (!string.IsNullOrWhiteSpace(_errorMessage))
                 DrawFallbackWrappedText(_errorMessage,
-                    new Rectangle(layout.Panel.X + 24, layout.Panel.Y + 178, layout.Panel.Width - 48, 34),
+                    new Rectangle(layout.Panel.X + 24, layout.Panel.Y + 178 + detailLineCount * 18,
+                        layout.Panel.Width - 48, 34),
                     new Color(255, 150, 150), 0.65f);
             DrawFallbackButton(layout.Cancel, "CANCEL");
             DrawFallbackButton(layout.Confirm, confirmLabel, true);
@@ -7852,11 +7879,12 @@ public sealed class Game1 : Game
 
         if (!_chartEditorUnsortedConfirmOpen && _chartEditorSongFolderNameDialogOpen)
         {
-            var layout = GetNewPackDialogLayout(viewport.Width, viewport.Height);
+            var layout = GetNewPackDialogLayout(viewport.Width, viewport.Height, includeDestination: true);
             DrawFallbackNameEntryDialog(layout,
                 "CREATE NEW SONG", "Enter a name for the song folder.", "SONG FOLDER NAME",
                 _chartEditorSongFolderNameEditor, _chartEditorSongFolderNameEditing,
-                _chartEditorSongFolderName, "Enter a song folder name", "CREATE CHART");
+                _chartEditorSongFolderName, "Enter a song folder name", "CREATE CHART",
+                "Chart will be saved to " + GetNewChartDestinationDisplayPath());
         }
 
         if (!_chartEditorUnsortedConfirmOpen && _chartEditorNewPackDialogOpen)
