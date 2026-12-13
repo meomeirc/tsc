@@ -7804,8 +7804,13 @@ public sealed partial class Playfield
             ? selected.FirstOrDefault(ev => KeyOf(ev) == _selectedEventKey.Value)
             : null;
         var moving = selected.ToHashSet();
-        var destinations = selected.ToDictionary(ev => ev, ev => GetEditorAllowedTrackForNoteType(
-            MirrorEditorTrackX(ev.Track), ev.NoteType));
+        var destinations = selected.ToDictionary(ev => ev, ev =>
+        {
+            var mirroredTrack = MirrorEditorTrackX(ev.Track);
+            if (ev.IsSuperFlick)
+                mirroredTrack = GearState.GetSuperFlickPlacementTrack(mirroredTrack) ?? mirroredTrack;
+            return GetEditorAllowedTrackForNoteType(mirroredTrack, ev.NoteType);
+        });
 
         RemoveEditorEventsFromTrackLists(moving);
 
@@ -7914,6 +7919,8 @@ public sealed partial class Playfield
                 }
             }
 
+            if (ev.IsSuperFlick)
+                bestTrack = GearState.GetSuperFlickPlacementTrack(bestTrack) ?? bestTrack;
             destinations[ev] = GetEditorAllowedTrackForNoteType(bestTrack, ev.NoteType);
         }
 
@@ -8002,6 +8009,16 @@ public sealed partial class Playfield
     {
         if (_chart is null)
             return;
+        // New SuperFlicks always use the canonical lane for their source bank.
+        // This is deliberately limited to explicit placement; existing chart
+        // events keep their authored tracks until the user moves them.
+        var fixedTrack = GearState.GetSuperFlickPlacementTrack(track);
+        if (fixedTrack is null)
+        {
+            _statusMessage = "SuperFlick source must be on a lane.";
+            return;
+        }
+        track = fixedTrack.Value;
         var position = GearState.Position(track);
         if (position is null)
         {
@@ -8160,6 +8177,19 @@ public sealed partial class Playfield
     {
         if (_chart is null)
             return;
+
+        // Enforce canonical placement again at commit time. The pending preview
+        // is normally already on this track, but this keeps every caller on the
+        // same rule and prevents an alternate placement path from creating a
+        // SuperFlick on a non-canonical lane.
+        var fixedTrack = GearState.GetSuperFlickPlacementTrack(trackIndex);
+        if (fixedTrack is null)
+        {
+            _statusMessage = "SuperFlick placement cancelled: the source lane is invalid.";
+            CancelEditorSuperFlickPlacement(_statusMessage);
+            return;
+        }
+        trackIndex = fixedTrack.Value;
         if (!IsEditorTrackAllowedForNoteType(trackIndex, NoteType.Single))
         {
             _statusMessage = "In 1K, L1/L3/R1/R3 are reserved for link tails. Place SuperFlicks on L2/R2.";
@@ -9227,20 +9257,32 @@ public sealed partial class Playfield
         else
         {
             var destinationTrack = Math.Clamp(snappedTrack, 0, 15);
-            if (!IsEditorTrackAllowedForNoteType(destinationTrack, ev.NoteType))
-            {
-                _statusMessage = "In 1K, L1/L3/R1/R3 are reserved for link tails. Place other notes on L2/R2.";
-                return;
-            }
             if (ev.IsSuperFlick)
             {
                 var originalPosition = GearState.Position(_editorDragOriginalTrack);
-                var destinationPosition = GearState.Position(destinationTrack);
-                if (originalPosition is null || destinationPosition is null ||
-                    !string.Equals(originalPosition.Value.Side, destinationPosition.Value.Side, StringComparison.OrdinalIgnoreCase) ||
-                    !string.Equals(originalPosition.Value.Bank, destinationPosition.Value.Bank, StringComparison.OrdinalIgnoreCase))
+                var requestedPosition = GearState.Position(destinationTrack);
+                if (originalPosition is null || requestedPosition is null ||
+                    !string.Equals(originalPosition.Value.Side, requestedPosition.Value.Side, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(originalPosition.Value.Bank, requestedPosition.Value.Bank, StringComparison.OrdinalIgnoreCase))
                 {
                     _statusMessage = "SuperFlicks cannot be dragged to a different bank or side.";
+                    return;
+                }
+
+                // Preserve legacy/non-canonical placements until the user actually
+                // moves the note. Any deliberate move (including a time-only move)
+                // snaps it to the canonical track for its authored source bank.
+                var wasManuallyMoved = snappedTick.Value != _editorDragOriginalTick ||
+                                       destinationTrack != _editorDragOriginalTrack;
+                if (wasManuallyMoved)
+                    destinationTrack = GearState.GetSuperFlickPlacementTrack(_editorDragOriginalTrack) ?? destinationTrack;
+
+                var fixedPosition = GearState.Position(destinationTrack);
+                if (fixedPosition is null ||
+                    !string.Equals(originalPosition.Value.Side, fixedPosition.Value.Side, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(originalPosition.Value.Bank, fixedPosition.Value.Bank, StringComparison.OrdinalIgnoreCase))
+                {
+                    _statusMessage = "SuperFlick placement could not be resolved inside its source bank.";
                     return;
                 }
                 if (HasSuperFlickBankCollision(snappedTick.Value, destinationTrack, ev.Attr, new HashSet<ChartEvent> { ev }))
@@ -9248,6 +9290,11 @@ public sealed partial class Playfield
                     _statusMessage = "SuperFlick visuals cannot overlap at the same tick.";
                     return;
                 }
+            }
+            if (!IsEditorTrackAllowedForNoteType(destinationTrack, ev.NoteType))
+            {
+                _statusMessage = "In 1K, L1/L3/R1/R3 are reserved for link tails. Place other notes on L2/R2.";
+                return;
             }
             if (ev.NoteType == NoteType.LinkHead)
             {
@@ -9460,8 +9507,19 @@ public sealed partial class Playfield
             }
             return true;
         }
+        int TargetTrackFor(EditorMultiDragItem item, int delta, bool normalizeSuperFlicks)
+        {
+            if (item.Event.IsSuperFlick && normalizeSuperFlicks)
+                return GearState.GetSuperFlickPlacementTrack(item.Track) ?? item.Track;
+            return item.Track + delta;
+        }
         bool TrackShiftRespectsOneKRules(int delta)
-            => _editorMultiDragItems.All(item => IsEditorTrackAllowedForNoteType(item.Track + delta, item.Event.NoteType));
+        {
+            var normalizeSuperFlicks = tickDelta != 0 || delta != 0;
+            return _editorMultiDragItems.All(item =>
+                IsEditorTrackAllowedForNoteType(
+                    TargetTrackFor(item, delta, normalizeSuperFlicks), item.Event.NoteType));
+        }
         bool SuperFlickTrackShiftIsValid(int delta)
         {
             foreach (var item in _editorMultiDragItems)
@@ -9497,13 +9555,14 @@ public sealed partial class Playfield
         bool SuperFlickPlacementsAreUnique(int candidateTickDelta, int candidateTrackDelta)
         {
             var occupied = new List<(long Tick, int Track, int Attr)>();
+            var normalizeSuperFlicks = candidateTickDelta != 0 || candidateTrackDelta != 0;
             foreach (var item in _editorMultiDragItems)
             {
                 if (!item.Event.IsSuperFlick)
                     continue;
 
                 var targetTick = (long)item.Tick + candidateTickDelta;
-                var targetTrack = item.Track + candidateTrackDelta;
+                var targetTrack = TargetTrackFor(item, candidateTrackDelta, normalizeSuperFlicks);
                 if (targetTick < 0 || targetTick > int.MaxValue || GearState.Position(targetTrack) is null)
                     return false;
 
@@ -9539,7 +9598,7 @@ public sealed partial class Playfield
         foreach (var item in _editorMultiDragItems)
         {
             item.Event.Tick = item.Tick + tickDelta;
-            item.Event.Track = item.Track + trackDelta;
+            item.Event.Track = TargetTrackFor(item, trackDelta, tickDelta != 0 || trackDelta != 0);
             item.Event.Duration = item.Duration;
             if (item.Event.Track == item.Track)
                 item.Event.EventIndex = item.EventIndex;
@@ -9547,11 +9606,12 @@ public sealed partial class Playfield
 
         // Assign stable unique event indices for a track-shift preview, excluding
         // the selected notes from target occupancy because all of them move as a unit.
-        if (trackDelta != 0)
+        var anyTrackChanged = _editorMultiDragItems.Any(item => item.Event.Track != item.Track);
+        if (anyTrackChanged)
         {
             foreach (var group in _editorMultiDragItems
                          .OrderBy(item => item.Track).ThenBy(item => item.Tick).ThenBy(item => item.EventIndex)
-                         .GroupBy(item => item.Track + trackDelta))
+                         .GroupBy(item => item.Event.Track))
             {
                 var destination = _chart.FindTrack(group.Key);
                 var nextIndex = (destination?.Events
@@ -9571,7 +9631,9 @@ public sealed partial class Playfield
 
         _editorMultiDragLastTickDelta = tickDelta;
         _editorMultiDragLastTrackDelta = trackDelta;
-        _editorDragChanged = tickDelta != 0 || trackDelta != 0;
+        _editorDragChanged = _editorMultiDragItems.Any(item =>
+            item.Event.Tick != item.Tick || item.Event.Track != item.Track ||
+            item.Event.Duration != item.Duration);
         _selectedEventKey = KeyOf(anchor);
         _selectedBeatTick = null;
         _selectedBeatTrack = null;
@@ -11527,6 +11589,13 @@ public sealed partial class Playfield
                 // for an armed group-placement tool, not ordinary group editing.
                 var groupPlacementHover = _editorNoteGroupPlacementArmed;
                 var markerTrack = GetEditorHoverMarkerTrack(_hoverTrack.Value);
+                // Preview the canonical SuperFlick source lane before the click,
+                // matching the track that BeginEditorSuperFlickPlacement will use.
+                if (_editorSuperFlickTool == EditorSuperFlickTool.Place &&
+                    _editorPlacementEnabled && !groupPlacementHover)
+                {
+                    markerTrack = GearState.GetSuperFlickPlacementTrack(markerTrack) ?? markerTrack;
+                }
                 var point = _projection.ProjectAtTicks(markerTrack, _hoverBeatTick.Value, currentTick, currentState);
                 if (!OutsideNoteView(point, point))
                 {

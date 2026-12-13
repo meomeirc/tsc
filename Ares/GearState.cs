@@ -233,4 +233,31 @@ public sealed class GearState
             _ => null
         };
     }
+
+    /// <summary>
+    /// Returns the canonical lane for a SuperFlick authored in the supplied
+    /// source bank. Existing chart events are not normalized automatically;
+    /// callers should use this only when placing a new SuperFlick or committing
+    /// an explicit user move.
+    ///
+    /// Outer 1K/3K banks use their middle lane (L2/R2). The 2K center bank uses
+    /// its inner lane: left L2 is track 13, and right R1 is track 14.
+    /// </summary>
+    public static int? GetSuperFlickPlacementTrack(int sourceTrack)
+    {
+        var position = Position(sourceTrack);
+        if (position is null)
+            return null;
+
+        return (position.Value.Side, position.Value.Bank) switch
+        {
+            ("left", "Forward") => 1,
+            ("right", "Forward") => 4,
+            ("left", "Center") => 13,
+            ("right", "Center") => 14,
+            ("left", "Backward") => 7,
+            ("right", "Backward") => 10,
+            _ => null
+        };
+    }
 }
