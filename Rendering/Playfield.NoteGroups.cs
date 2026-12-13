@@ -147,7 +147,7 @@ public sealed partial class Playfield
         Enumerable.Range(0, 16).Select(_ => new List<(int Start, int End)>()).ToArray();
     private readonly List<int>[] _editorNoteGroupPlacementPreviewOccupiedIntervalMaxEnds =
         Enumerable.Range(0, 16).Select(_ => new List<int>()).ToArray();
-    private readonly HashSet<(int Tick, string Side, string Bank)> _editorNoteGroupPlacementPreviewOccupiedSuperFlickBanks = new();
+    private readonly List<(int Tick, int Track, int Attr)> _editorNoteGroupPlacementPreviewOccupiedSuperFlicks = new();
     private readonly HashSet<string> _editorNoteGroupPlacementPreviewLinkFamilies = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Family, int Pair), List<ChartEvent>> _editorNoteGroupPlacementPreviewLinkPairNodes = new();
     private AresChart? _editorNoteGroupPlacementPreviewRouteTimelineChart;
@@ -168,7 +168,7 @@ public sealed partial class Playfield
     private bool _editorNoteGroupPlacementPreviewInstanceIdsCacheValid;
     private readonly Dictionary<int, int> _editorNoteGroupPlacementPreviewMaxInstanceIdsByGroup = new();
     private readonly HashSet<(int Tick, int Track)> _editorNoteGroupPlacementPreviewPlannedCells = new();
-    private readonly HashSet<(int Tick, string Side, string Bank)> _editorNoteGroupPlacementPreviewPlannedSuperFlickBanks = new();
+    private readonly List<(int Tick, int Track, int Attr)> _editorNoteGroupPlacementPreviewPlannedSuperFlicks = new();
     private readonly Dictionary<int, string?> _editorNoteGroupPlacementPreviewPlannedChains = new();
     private readonly Dictionary<int, int> _editorNoteGroupPlacementPreviewTargetTracks = new();
     private readonly Dictionary<int, int> _editorNoteGroupPlacementPreviewTargetTicks = new();
@@ -189,7 +189,7 @@ public sealed partial class Playfield
         _editorNoteGroupPlacementPreviewOccupancyCacheValid = false;
         _editorNoteGroupPlacementPreviewOccupancyChart = null;
         _editorNoteGroupPlacementPreviewOccupiedCells.Clear();
-        _editorNoteGroupPlacementPreviewOccupiedSuperFlickBanks.Clear();
+        _editorNoteGroupPlacementPreviewOccupiedSuperFlicks.Clear();
         _editorNoteGroupPlacementPreviewLinkFamilies.Clear();
         _editorNoteGroupPlacementPreviewLinkPairNodes.Clear();
         foreach (var intervals in _editorNoteGroupPlacementPreviewOccupiedIntervals)
@@ -211,7 +211,7 @@ public sealed partial class Playfield
         _editorNoteGroupPlacementPreviewInstanceIdsChart = null;
         _editorNoteGroupPlacementPreviewMaxInstanceIdsByGroup.Clear();
         _editorNoteGroupPlacementPreviewPlannedCells.Clear();
-        _editorNoteGroupPlacementPreviewPlannedSuperFlickBanks.Clear();
+        _editorNoteGroupPlacementPreviewPlannedSuperFlicks.Clear();
         _editorNoteGroupPlacementPreviewPlannedChains.Clear();
         _editorNoteGroupPlacementPreviewTargetTracks.Clear();
         _editorNoteGroupPlacementPreviewTargetTicks.Clear();
@@ -251,7 +251,7 @@ public sealed partial class Playfield
             return;
 
         _editorNoteGroupPlacementPreviewOccupiedCells.Clear();
-        _editorNoteGroupPlacementPreviewOccupiedSuperFlickBanks.Clear();
+        _editorNoteGroupPlacementPreviewOccupiedSuperFlicks.Clear();
         _editorNoteGroupPlacementPreviewLinkFamilies.Clear();
         _editorNoteGroupPlacementPreviewLinkPairNodes.Clear();
         foreach (var intervals in _editorNoteGroupPlacementPreviewOccupiedIntervals)
@@ -270,10 +270,8 @@ public sealed partial class Playfield
 
             if (ev.IsSuperFlick)
             {
-                var position = GearState.Position(ev.Track);
-                if (position is { } bank)
-                    _editorNoteGroupPlacementPreviewOccupiedSuperFlickBanks.Add((
-                        ev.Tick, bank.Side.ToUpperInvariant(), bank.Bank.ToUpperInvariant()));
+                if (GearState.Position(ev.Track) is not null)
+                    _editorNoteGroupPlacementPreviewOccupiedSuperFlicks.Add((ev.Tick, ev.Track, ev.Attr));
             }
 
             if (ev.Kind != "Note")
@@ -353,11 +351,12 @@ public sealed partial class Playfield
     }
 
     private bool IsEditorNoteGroupPlacementPreviewSuperFlickBankOccupied(
-        int tick, string side, string bank)
+        int tick, int track, int attr)
     {
         EnsureEditorNoteGroupPlacementPreviewOccupancyCache();
-        return _editorNoteGroupPlacementPreviewOccupiedSuperFlickBanks.Contains(
-            (tick, side.ToUpperInvariant(), bank.ToUpperInvariant()));
+        return _editorNoteGroupPlacementPreviewOccupiedSuperFlicks.Any(existing =>
+            existing.Tick == tick && ChartEvent.SuperFlickVisualFootprintsOverlap(
+                attr, track, existing.Attr, existing.Track));
     }
 
     private GearTimeline GetEditorNoteGroupPlacementPreviewRouteTimeline()
@@ -748,8 +747,8 @@ public sealed partial class Playfield
             group, sourceInstance, sourceEvents);
         var plannedCells = _editorNoteGroupPlacementPreviewPlannedCells;
         plannedCells.Clear();
-        var plannedSuperFlickBanks = _editorNoteGroupPlacementPreviewPlannedSuperFlickBanks;
-        plannedSuperFlickBanks.Clear();
+        var plannedSuperFlicks = _editorNoteGroupPlacementPreviewPlannedSuperFlicks;
+        plannedSuperFlicks.Clear();
         var plannedChains = _editorNoteGroupPlacementPreviewPlannedChains;
         plannedChains.Clear();
         var targetTracks = _editorNoteGroupPlacementPreviewTargetTracks;
@@ -797,11 +796,14 @@ public sealed partial class Playfield
                     canPlace = false;
                 else
                 {
-                    var key = (tick, targetPosition.Value.Side.ToUpperInvariant(), targetPosition.Value.Bank.ToUpperInvariant());
-                    if (!plannedSuperFlickBanks.Add(key) ||
-                        IsEditorNoteGroupPlacementPreviewSuperFlickBankOccupied(
-                            tick, targetPosition.Value.Side, targetPosition.Value.Bank))
+                    var overlapsPlanned = plannedSuperFlicks.Any(existing =>
+                        existing.Tick == tick && ChartEvent.SuperFlickVisualFootprintsOverlap(
+                            source.Attr, trackIndex, existing.Attr, existing.Track));
+                    if (overlapsPlanned ||
+                        IsEditorNoteGroupPlacementPreviewSuperFlickBankOccupied(tick, trackIndex, source.Attr))
                         canPlace = false;
+                    else
+                        plannedSuperFlicks.Add((tick, trackIndex, source.Attr));
                 }
             }
 
@@ -1519,7 +1521,7 @@ public sealed partial class Playfield
             groupId, nextInstanceId + 1, startTick, targetCanonicalStartTrack, sourceInstance.IsMirrored);
 
         var plannedCells = new HashSet<(int Tick, int Track)>();
-        var plannedSuperFlickBanks = new HashSet<(int Tick, string Side, string Bank)>();
+        var plannedSuperFlicks = new List<(int Tick, int Track, int Attr)>();
         var plannedChains = new Dictionary<int, string?>();
         foreach (var member in group.Members)
         {
@@ -1578,12 +1580,15 @@ public sealed partial class Playfield
                     _statusMessage = $"Group G{groupId} cannot move a SuperFlick to a different side or bank.";
                     return;
                 }
-                var key = (tick, targetPosition.Value.Side.ToUpperInvariant(), targetPosition.Value.Bank.ToUpperInvariant());
-                if (!plannedSuperFlickBanks.Add(key) || HasSuperFlickBankCollision(tick, trackIndex))
+                var overlapsPlanned = plannedSuperFlicks.Any(existing =>
+                    existing.Tick == tick && ChartEvent.SuperFlickVisualFootprintsOverlap(
+                        source.Attr, trackIndex, existing.Attr, existing.Track));
+                if (overlapsPlanned || HasSuperFlickBankCollision(tick, trackIndex, source.Attr))
                 {
                     _statusMessage = $"Group placement blocked: a SuperFlick already occupies that bank at tick {tick}.";
                     return;
                 }
+                plannedSuperFlicks.Add((tick, trackIndex, source.Attr));
             }
         }
 

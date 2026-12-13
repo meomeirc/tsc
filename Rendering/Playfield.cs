@@ -136,7 +136,7 @@ public sealed partial class Playfield
     private readonly record struct ChartEventKey(int Tick, int Track, int EventIndex);
     private readonly record struct SkinPlayfieldRoleSizeReferenceKey(
         string NoteType, int Track, int Tick, int EventIndex, string Role);
-    private readonly record struct SkinSuperFlickComponentKey(int Track, int Tick, int EventIndex, string Component);
+    private readonly record struct SkinSuperFlickComponentKey(int Track, int Tick, int EventIndex, string Side, string Bank, string Component);
     private readonly record struct SuperFlickVisualKey(int Tick, string Side, string Bank, SuperFlickFamily Family, string TrackSide, int Direction);
     private readonly Dictionary<SkinPlayfieldRoleSizeReferenceKey, Vector2> _skinPlayfieldRoleSizeReferences = new();
     private readonly HashSet<SkinPlayfieldRoleSizeReferenceKey> _skinPlayfieldRoleSizeReferenceNeeds = new();

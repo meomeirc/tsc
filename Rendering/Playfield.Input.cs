@@ -961,7 +961,8 @@ public sealed partial class Playfield
         var family = ev.GetSuperFlickFamily(routeBeforeEvent);
         return p is null || side is null
             ? new SuperFlickVisualKey(ev.Tick, string.Empty, string.Empty, family, string.Empty, ev.Attr / 10)
-            : new SuperFlickVisualKey(ev.Tick, side, p.Value.Bank, family, p.Value.Side, ev.Attr / 10);
+            : new SuperFlickVisualKey(ev.Tick, side, ev.GetSuperFlickVisualBankKey() ?? p.Value.Bank,
+                family, p.Value.Side, ev.Attr / 10);
     }
 
     private bool SameSuperFlickVisual(ChartEvent a, ChartEvent b)
@@ -978,7 +979,7 @@ public sealed partial class Playfield
         var routeB = _gear?.AtTick(b.Tick, includeTickChanges: false);
         return string.Equals(sideA, sideB, StringComparison.OrdinalIgnoreCase)
             && string.Equals(pa.Value.Side, pb.Value.Side, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(pa.Value.Bank, pb.Value.Bank, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(a.GetSuperFlickVisualBankKey(), b.GetSuperFlickVisualBankKey(), StringComparison.OrdinalIgnoreCase)
             && a.GetSuperFlickFamily(routeA) == b.GetSuperFlickFamily(routeB);
     }
 

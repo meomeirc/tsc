@@ -101,6 +101,21 @@ public sealed partial class Playfield
             position.Value.Side, position.Value.Bank, state);
     }
 
+    private bool ShouldRenderEventTrackInCurrentEditorPass(ChartEvent ev, GearState state)
+    {
+        if (!ev.IsOpenStartSuperFlick)
+            return ShouldRenderTrackInCurrentEditorPass(ev.Track, state);
+
+        var position = GearState.Position(ev.Track);
+        if (position is null)
+            return false;
+        // One authored 60/70 event owns the visual in both outer banks. During
+        // editor bank-layer composition, include it in whichever outer-bank pass
+        // is currently being drawn.
+        return ShouldRenderBankInCurrentEditorPass(position.Value.Side, "Forward", state) ||
+               ShouldRenderBankInCurrentEditorPass(position.Value.Side, "Backward", state);
+    }
+
     private IEnumerable<(string Side, string Bank, bool Active)> VisibleBanks(GearState state)
     {
         foreach (var side in Sides)
@@ -218,7 +233,20 @@ public sealed partial class Playfield
 
     private bool ShouldRenderInCurrentBank(ChartEvent ev, GearState state)
     {
-        return IsEditorTrackVisible(ev.Track, state);
+        if (!ev.IsOpenStartSuperFlick)
+            return IsEditorTrackVisible(ev.Track, state);
+
+        var position = GearState.Position(ev.Track);
+        if (position is null)
+            return false;
+        var activeBank = GearTimeline.ActiveBankForSide(state, position.Value.Side);
+        if (_compact)
+            return activeBank is "Forward" or "Backward";
+        if (!_chartEditorMode)
+            return true;
+
+        return GetEditorBankOpacity(position.Value.Side, "Forward", state) > 0.001f ||
+               GetEditorBankOpacity(position.Value.Side, "Backward", state) > 0.001f;
     }
 
     private void DrawWarpedAcrossLine(

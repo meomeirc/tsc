@@ -72,8 +72,7 @@ public sealed class ChartEvent
             return null;
 
         // Attr 60/70 are bank-aware path IDs:
-        //   1K source: 70=left, 60=right (1K->2K)
-        //   3K source: 70=left, 60=right (3K->2K)
+        //   1K/3K source: 70=left, 60=right (open-start -> 2K from either bank)
         //   2K source: 60=left, 70=right (2K->1K)
         var sourceBank = GearState.Position(Track)?.Bank;
         if (Attr is 60 or 70)
@@ -91,15 +90,73 @@ public sealed class ChartEvent
         };
     }
 
+    /// <summary>
+    /// Attr 60/70 notes authored in either outer bank are open-start SuperFlicks:
+    /// the same logical path is visible/usable from both the 1K and 3K banks.
+    /// Center-bank 60/70 events retain their existing 2K->1K behavior.
+    /// </summary>
+    public bool IsOpenStartSuperFlick
+    {
+        get
+        {
+            if (Attr is not (60 or 70))
+                return false;
+            var bank = GearState.Position(Track)?.Bank;
+            return bank is "Forward" or "Backward";
+        }
+    }
+
+    /// <summary>Canonical bank identity used to deduplicate an open-start visual.</summary>
+    public string? GetSuperFlickVisualBankKey()
+    {
+        var position = GearState.Position(Track);
+        if (position is null)
+            return null;
+        return IsOpenStartSuperFlick ? "OpenStart" : position.Value.Bank;
+    }
+
+    /// <summary>
+    /// Whether this event's bank-wide SuperFlick visual occupies the specified bank
+    /// on its own side. Open-start 60/70 paths occupy both outer banks.
+    /// </summary>
+    public bool OccupiesSuperFlickVisualBank(string bank)
+    {
+        var position = GearState.Position(Track);
+        if (position is null || !IsSuperFlick)
+            return false;
+        if (string.Equals(position.Value.Bank, bank, StringComparison.OrdinalIgnoreCase))
+            return true;
+        return IsOpenStartSuperFlick && (bank is "Forward" or "Backward");
+    }
+
+    /// <summary>Tests whether two authored SuperFlicks have overlapping bank-wide visuals.</summary>
+    public static bool SuperFlickVisualFootprintsOverlap(int firstAttr, int firstTrack, int secondAttr, int secondTrack)
+    {
+        var first = GearState.Position(firstTrack);
+        var second = GearState.Position(secondTrack);
+        if (first is null || second is null ||
+            !string.Equals(first.Value.Side, second.Value.Side, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (string.Equals(first.Value.Bank, second.Value.Bank, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        static bool IsOuterBank(string bank) => bank is "Forward" or "Backward";
+        var firstOpenStart = (firstAttr is 60 or 70) && IsOuterBank(first.Value.Bank);
+        var secondOpenStart = (secondAttr is 60 or 70) && IsOuterBank(second.Value.Bank);
+        return (firstOpenStart && IsOuterBank(second.Value.Bank)) ||
+               (secondOpenStart && IsOuterBank(first.Value.Bank));
+    }
+
     /// <summary>Visual side of the authored SuperFlick strip.</summary>
     public string? GetSuperFlickRenderSide() => GetSuperFlickSide();
 
     /// <summary>
     /// Resolve the visual family from the authored path and source track.
     /// 20/40 are outer 1K&lt;-&gt;3K paths; 80/90 are outer 2K-&gt;3K paths.
-    /// For 60/70, the track bank identifies the path segment: Forward=inner
-    /// 1K-&gt;2K, Backward=inner 3K-&gt;2K, Center=outer 2K-&gt;1K. Forward and Backward
-    /// use 70=left/60=right; Center uses 60=left/70=right.
+    /// For 60/70, either outer bank is the same open-start inner path into 2K;
+    /// Center retains the outer 2K-&gt;1K path. Outer banks use 70=left/60=right;
+    /// Center uses 60=left/70=right.
     /// The route state is intentionally not used to select a different family:
     /// malformed events must still render as authored for debugging.
     /// </summary>
@@ -119,9 +176,9 @@ public sealed class ChartEvent
     }
 
     /// <summary>
-    /// The visible strip follows the authored track's bank. Gear state is only
-    /// used to decide whether the SuperFlick is valid/hittable, never to move its
-    /// rendering onto another bank. This also keeps malformed placements visible.
+    /// Returns the bank where the event was authored. Open-start 60/70 visuals
+    /// additionally render in the other outer bank; this value remains the source
+    /// bank for editing/debug metadata. Gear state only decides whether it is hittable.
     /// </summary>
     public string? GetSuperFlickSourceBank(GearState? state = null)
     {

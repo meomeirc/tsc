@@ -2240,24 +2240,26 @@ public sealed partial class Playfield
 
         bool HasInternalSuperFlickBankCollision()
         {
-            var occupied = new HashSet<(int Tick, string Side, string Bank)>();
+            var occupied = new List<(int Tick, int Track, int Attr)>();
             for (var i = 0; i < clipboardEntries.Count; i++)
             {
-                if (!clipboardEntries[i].IsSuperFlick)
+                var entry = clipboardEntries[i];
+                if (!entry.IsSuperFlick)
                     continue;
-                var position = GearState.Position(targetTracks[i]);
-                if (position is null)
+                var track = targetTracks[i];
+                if (GearState.Position(track) is null || occupied.Any(existing =>
+                        existing.Tick == entry.TickOffset &&
+                        ChartEvent.SuperFlickVisualFootprintsOverlap(
+                            entry.Attr, track, existing.Attr, existing.Track)))
                     return true;
-                var key = (clipboardEntries[i].TickOffset, position.Value.Side.ToUpperInvariant(), position.Value.Bank.ToUpperInvariant());
-                if (!occupied.Add(key))
-                    return true;
+                occupied.Add((entry.TickOffset, track, entry.Attr));
             }
             return false;
         }
 
         if (HasInternalSuperFlickBankCollision() && !fitGameplayToBank)
         {
-            _statusMessage = "Paste cancelled: the copied pattern has multiple SuperFlicks in the same physical bank at one tick.";
+            _statusMessage = "Paste cancelled: the copied pattern has overlapping SuperFlick visuals at one tick.";
             return;
         }
 
@@ -2280,11 +2282,14 @@ public sealed partial class Playfield
                     if (targetTick < 0 || targetTick > int.MaxValue)
                         return true;
                     var targetTrack = targetTracks[item.index];
-                    if (_editorPanelsViewEnabled)
-                        return FindEditorPanelsNoteStartingAtGridCell((int)targetTick, targetTrack) is not null;
-                    if (!fitGameplayToBank && item.entry.IsSuperFlick &&
-                        HasSuperFlickBankCollision((int)targetTick, targetTrack))
+                    if (_editorPanelsViewEnabled &&
+                        FindEditorPanelsNoteStartingAtGridCell((int)targetTick, targetTrack) is not null)
                         return true;
+                    if (!fitGameplayToBank && item.entry.IsSuperFlick &&
+                        HasSuperFlickBankCollision((int)targetTick, targetTrack, item.entry.Attr))
+                        return true;
+                    if (_editorPanelsViewEnabled)
+                        return false;
 
                     var occupied = FindEditorNoteAtGridCell((int)targetTick, targetTrack);
                     // Exact tick collisions are resolved by PASTE FIT's priority
@@ -2514,7 +2519,7 @@ public sealed partial class Playfield
                     }
                     var targetTick = (int)targetTickLong;
                     var targetTrack = targetTracks[index];
-                    if (clipboardEntries[index].IsSuperFlick && HasSuperFlickBankCollision(targetTick, targetTrack))
+                    if (clipboardEntries[index].IsSuperFlick && HasSuperFlickBankCollision(targetTick, targetTrack, clipboardEntries[index].Attr))
                     {
                         rejectedEntities.Add(pair.Key);
                         break;
@@ -2533,7 +2538,7 @@ public sealed partial class Playfield
             // priority notes first. Chains are considered as a whole, so a losing
             // point never leaves a half-pasted chain behind.
             var occupiedPasteCells = new HashSet<(long Tick, int Track)>();
-            var occupiedPasteSuperFlickBanks = new HashSet<(long Tick, string Side, string Bank)>();
+            var occupiedPasteSuperFlicks = new List<(long Tick, int Track, int Attr)>();
             var acceptedEntities = new HashSet<string>();
             foreach (var pair in entityMembers
                 .Where(pair => !rejectedEntities.Contains(pair.Key))
@@ -2543,21 +2548,37 @@ public sealed partial class Playfield
                 var cells = pair.Value.Select(index => (
                     Tick: (long)baseTick + clipboardEntries[index].TickOffset,
                     Track: targetTracks[index])).Distinct().ToList();
-                var superFlickCells = new List<(long Tick, string Side, string Bank)>();
+                var superFlickCells = new List<(long Tick, int Track, int Attr)>();
                 var invalidSuperFlickCell = false;
                 foreach (var index in pair.Value.Where(index => clipboardEntries[index].IsSuperFlick))
                 {
-                    var position = GearState.Position(targetTracks[index]);
+                    var targetTrack = targetTracks[index];
                     var tick = (long)baseTick + clipboardEntries[index].TickOffset;
-                    if (position is null || tick < 0 || tick > int.MaxValue)
+                    if (GearState.Position(targetTrack) is null || tick < 0 || tick > int.MaxValue)
                     {
                         invalidSuperFlickCell = true;
                         break;
                     }
-                    superFlickCells.Add((tick, position.Value.Side.ToUpperInvariant(), position.Value.Bank.ToUpperInvariant()));
+                    var attr = clipboardEntries[index].Attr;
+                    superFlickCells.Add((tick, targetTrack, attr));
                 }
-                if (invalidSuperFlickCell || cells.Any(occupiedPasteCells.Contains) ||
-                    superFlickCells.Any(occupiedPasteSuperFlickBanks.Contains))
+                var internalSuperFlickOverlap = false;
+                for (var candidateIndex = 0; candidateIndex < superFlickCells.Count && !internalSuperFlickOverlap; candidateIndex++)
+                {
+                    var candidate = superFlickCells[candidateIndex];
+                    internalSuperFlickOverlap = occupiedPasteSuperFlicks.Any(existing =>
+                        existing.Tick == candidate.Tick && ChartEvent.SuperFlickVisualFootprintsOverlap(
+                            candidate.Attr, candidate.Track, existing.Attr, existing.Track));
+                    for (var otherIndex = candidateIndex + 1;
+                         otherIndex < superFlickCells.Count && !internalSuperFlickOverlap; otherIndex++)
+                    {
+                        var other = superFlickCells[otherIndex];
+                        internalSuperFlickOverlap = other.Tick == candidate.Tick &&
+                            ChartEvent.SuperFlickVisualFootprintsOverlap(
+                                candidate.Attr, candidate.Track, other.Attr, other.Track);
+                    }
+                }
+                if (invalidSuperFlickCell || cells.Any(occupiedPasteCells.Contains) || internalSuperFlickOverlap)
                 {
                     rejectedEntities.Add(pair.Key);
                     continue;
@@ -2565,8 +2586,7 @@ public sealed partial class Playfield
                 acceptedEntities.Add(pair.Key);
                 foreach (var cell in cells)
                     occupiedPasteCells.Add(cell);
-                foreach (var cell in superFlickCells)
-                    occupiedPasteSuperFlickBanks.Add(cell);
+                occupiedPasteSuperFlicks.AddRange(superFlickCells);
             }
 
             fitDroppedConflicts = clipboardEntries.Count - entityMembers

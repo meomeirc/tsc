@@ -8137,26 +8137,23 @@ public sealed partial class Playfield
         };
     }
 
-    private bool HasSuperFlickBankCollision(int tick, int trackIndex, ISet<ChartEvent>? ignoredEvents = null)
+    private bool HasSuperFlickBankCollision(
+        int tick, int trackIndex, int candidateAttr, ISet<ChartEvent>? ignoredEvents = null)
     {
         if (_chart is null)
             return false;
 
-        var targetPosition = GearState.Position(trackIndex);
-        if (targetPosition is null)
+        if (GearState.Position(trackIndex) is null)
             return false;
 
+        // 60/70 authored in an outer bank occupy both the 1K and 3K visual
+        // footprints. Reject overlaps against either bank, not just an exact
+        // physical-bank match, while still allowing opposite physical sides.
         return _chart.Events.Any(existing =>
-        {
-            if (!existing.IsSuperFlick || existing.Track is < 0 or > 15 || existing.Tick != tick ||
-                ignoredEvents?.Contains(existing) == true)
-                return false;
-
-            var existingPosition = GearState.Position(existing.Track);
-            return existingPosition is not null &&
-                   string.Equals(existingPosition.Value.Side, targetPosition.Value.Side, StringComparison.OrdinalIgnoreCase) &&
-                   string.Equals(existingPosition.Value.Bank, targetPosition.Value.Bank, StringComparison.OrdinalIgnoreCase);
-        });
+            existing.IsSuperFlick && existing.Track is >= 0 and <= 15 && existing.Tick == tick &&
+            ignoredEvents?.Contains(existing) != true &&
+            ChartEvent.SuperFlickVisualFootprintsOverlap(
+                candidateAttr, trackIndex, existing.Attr, existing.Track));
     }
 
     private void PlaceEditorSuperFlick(int tick, int trackIndex, int attr)
@@ -8183,9 +8180,9 @@ public sealed partial class Playfield
             CancelEditorSuperFlickPlacement(_statusMessage);
             return;
         }
-        if (HasSuperFlickBankCollision(tick, trackIndex))
+        if (HasSuperFlickBankCollision(tick, trackIndex, attr))
         {
-            _statusMessage = $"SuperFlick placement cancelled: the {targetPosition.Value.Side} {BankModeLabel(targetPosition.Value.Bank)} bank already has a SuperFlick at tick {tick}.";
+            _statusMessage = $"SuperFlick placement cancelled: its visual overlaps another SuperFlick at tick {tick}.";
             CancelEditorSuperFlickPlacement(_statusMessage);
             return;
         }
@@ -9246,9 +9243,9 @@ public sealed partial class Playfield
                     _statusMessage = "SuperFlicks cannot be dragged to a different bank or side.";
                     return;
                 }
-                if (HasSuperFlickBankCollision(snappedTick.Value, destinationTrack, new HashSet<ChartEvent> { ev }))
+                if (HasSuperFlickBankCollision(snappedTick.Value, destinationTrack, ev.Attr, new HashSet<ChartEvent> { ev }))
                 {
-                    _statusMessage = "SuperFlicks cannot share the same physical bank at the same tick.";
+                    _statusMessage = "SuperFlick visuals cannot overlap at the same tick.";
                     return;
                 }
             }
@@ -9499,7 +9496,7 @@ public sealed partial class Playfield
         var rejectedSuperFlickBankCollision = false;
         bool SuperFlickPlacementsAreUnique(int candidateTickDelta, int candidateTrackDelta)
         {
-            var occupied = new HashSet<(long Tick, string Side, string Bank)>();
+            var occupied = new List<(long Tick, int Track, int Attr)>();
             foreach (var item in _editorMultiDragItems)
             {
                 if (!item.Event.IsSuperFlick)
@@ -9507,15 +9504,16 @@ public sealed partial class Playfield
 
                 var targetTick = (long)item.Tick + candidateTickDelta;
                 var targetTrack = item.Track + candidateTrackDelta;
-                if (targetTick < 0 || targetTick > int.MaxValue)
-                    return false;
-                var position = GearState.Position(targetTrack);
-                if (position is null)
+                if (targetTick < 0 || targetTick > int.MaxValue || GearState.Position(targetTrack) is null)
                     return false;
 
-                var key = ((long)targetTick, position.Value.Side.ToUpperInvariant(), position.Value.Bank.ToUpperInvariant());
-                if (!occupied.Add(key) || HasSuperFlickBankCollision((int)targetTick, targetTrack, movingEvents))
+                var overlapsMovingSelection = occupied.Any(existing => existing.Tick == targetTick &&
+                    ChartEvent.SuperFlickVisualFootprintsOverlap(
+                        item.Event.Attr, targetTrack, existing.Attr, existing.Track));
+                if (overlapsMovingSelection ||
+                    HasSuperFlickBankCollision((int)targetTick, targetTrack, item.Event.Attr, movingEvents))
                     return false;
+                occupied.Add((targetTick, targetTrack, item.Event.Attr));
             }
             return true;
         }
@@ -9530,7 +9528,7 @@ public sealed partial class Playfield
         if (tickDelta == _editorMultiDragLastTickDelta && trackDelta == _editorMultiDragLastTrackDelta)
         {
             if (rejectedSuperFlickBankCollision)
-                _statusMessage = "SuperFlicks cannot share the same physical bank at the same tick; selected notes were kept at their last valid positions.";
+                _statusMessage = "SuperFlick visuals cannot overlap at the same tick; selected notes were kept at their last valid positions.";
             else if (rejectedSuperFlickTrackShift)
                 _statusMessage = "SuperFlicks cannot be dragged to a different bank or side.";
             else if (rejectedLinkChainTrackShift)
@@ -9579,7 +9577,7 @@ public sealed partial class Playfield
         _selectedBeatTrack = null;
         _editorHoverCacheValid = false;
         _statusMessage = rejectedSuperFlickBankCollision
-            ? "SuperFlicks cannot share the same physical bank at the same tick; selected notes were kept at their last valid positions."
+            ? "SuperFlick visuals cannot overlap at the same tick; selected notes were kept at their last valid positions."
             : rejectedSuperFlickTrackShift
                 ? "SuperFlicks cannot be dragged to a different bank or side. Other selected notes stayed within the SuperFlick's bank."
                 : rejectedLinkChainTrackShift
@@ -9980,9 +9978,9 @@ public sealed partial class Playfield
             if (!_projection.RenderIntervalIntersects((float)startTravel, (float)endTravel))
                 continue;
 
-            // SuperFlicks are rendered across their complete source bank, not at
-            // the single physical track stored on the event. Hit-test that same
-            // bank-wide strip so users can click anywhere along the visible path.
+            // SuperFlicks are rendered across their complete visual bank, not at
+            // the single physical track stored on the event. Open-start 60/70 paths
+            // have a strip in both outer banks, so hit-test both representations.
             if (ev.IsSuperFlick)
             {
                 if (!TryGetEditorSuperFlickHitDistance(point, ev, currentTick, out var superFlickDistance))
@@ -10082,57 +10080,73 @@ public sealed partial class Playfield
 
         var routeBeforeEvent = _gear?.AtTick(ev.Tick, includeTickChanges: false);
         var side = ev.GetSuperFlickRenderSide() ?? physicalPosition.Value.Side;
-        var bank = ev.GetSuperFlickSourceBank(routeBeforeEvent) ?? physicalPosition.Value.Bank;
-        if (string.IsNullOrWhiteSpace(side) || string.IsNullOrWhiteSpace(bank))
+        var sourceBank = ev.GetSuperFlickSourceBank(routeBeforeEvent) ?? physicalPosition.Value.Bank;
+        if (string.IsNullOrWhiteSpace(side) || string.IsNullOrWhiteSpace(sourceBank))
             return false;
 
-        var (bankLeft, bankRight) = SuperFlickSpanEdges(side, bank);
-        var surface = _projection.BuildBankSurface(side, bank);
         var travel = (float)_projection.ScrollPixelsAtTicks(ev.Tick, currentTick);
+        var activeBank = GearTimeline.ActiveBankForSide(RenderGearState(currentTick), side);
+        var firstBank = ev.IsOpenStartSuperFlick
+            ? (_compact ? activeBank : "Forward")
+            : sourceBank;
+        var bankCount = ev.IsOpenStartSuperFlick && !_compact ? 2 : 1;
+        var foundHit = false;
 
-        // Sample across the bank instead of relying on the event's physical track.
-        // The projected strip can curve slightly with the bank surface, so use a
-        // short polyline rather than a single straight line between its endpoints.
-        const int segmentCount = 6;
-        var previousPoint = Vector2.Zero;
-        var closestDistance = float.MaxValue;
-        var maxHitRadius = 0f;
-
-        for (var i = 0; i <= segmentCount; i++)
+        for (var bankIndex = 0; bankIndex < bankCount; bankIndex++)
         {
-            var amount = i / (float)segmentCount;
-            var normalizedX = MathHelper.Lerp(bankLeft, bankRight, amount);
-            var context = _projection.BuildStandingNoteTravelContext(
-                surface, normalizedX, side, bank);
-            var basis = _projection.BuildStandingNoteBasis(context, travel);
-            var screenPoint = _projection.ScreenPositionFromCameraSpace(basis.Center);
+            var bank = ev.IsOpenStartSuperFlick && !_compact && bankIndex == 1
+                ? "Backward"
+                : firstBank;
+            if (ev.IsOpenStartSuperFlick && bank is not ("Forward" or "Backward"))
+                continue;
 
-            var judgeBasis = _projection.BuildStandingNoteBasis(context, 0f);
-            var currentPixelsPerWorld = Math.Max(0.0001f,
-                _projection.ScreenPixelsPerWorldUnit(basis.Center, basis.Across));
-            var referencePixelsPerWorld = Math.Max(0.0001f,
-                _projection.ScreenPixelsPerWorldUnit(judgeBasis.Center, judgeBasis.Across));
-            var localScale = currentPixelsPerWorld / referencePixelsPerWorld;
-            var stripHeight = Math.Max(3f, _projection.SuperFlickTextureWidth * localScale);
+            var (bankLeft, bankRight) = SuperFlickSpanEdges(side, bank);
+            var surface = _projection.BuildBankSurface(side, bank);
 
-            // Keep the hit area comfortably larger than the thin animated strip.
-            // The added padding makes it much easier to select without requiring
-            // pixel-perfect clicks, especially at the edges of a bank.
-            maxHitRadius = Math.Max(maxHitRadius, Math.Max(12f, stripHeight * 0.5f + 8f));
+            // Sample across the bank instead of relying on the event's physical track.
+            // The projected strip can curve slightly with the bank surface, so use a
+            // short polyline rather than a single straight line between its endpoints.
+            const int segmentCount = 6;
+            var previousPoint = Vector2.Zero;
+            var closestDistance = float.MaxValue;
+            var maxHitRadius = 0f;
 
-            if (i > 0)
-                closestDistance = Math.Min(
-                    closestDistance,
-                    PointToSegmentDistance(point, previousPoint, screenPoint));
+            for (var i = 0; i <= segmentCount; i++)
+            {
+                var amount = i / (float)segmentCount;
+                var normalizedX = MathHelper.Lerp(bankLeft, bankRight, amount);
+                var context = _projection.BuildStandingNoteTravelContext(
+                    surface, normalizedX, side, bank);
+                var basis = _projection.BuildStandingNoteBasis(context, travel);
+                var screenPoint = _projection.ScreenPositionFromCameraSpace(basis.Center);
 
-            previousPoint = screenPoint;
+                var judgeBasis = _projection.BuildStandingNoteBasis(context, 0f);
+                var currentPixelsPerWorld = Math.Max(0.0001f,
+                    _projection.ScreenPixelsPerWorldUnit(basis.Center, basis.Across));
+                var referencePixelsPerWorld = Math.Max(0.0001f,
+                    _projection.ScreenPixelsPerWorldUnit(judgeBasis.Center, judgeBasis.Across));
+                var localScale = currentPixelsPerWorld / referencePixelsPerWorld;
+                var stripHeight = Math.Max(3f, _projection.SuperFlickTextureWidth * localScale);
+
+                // Keep the hit area comfortably larger than the thin animated strip.
+                maxHitRadius = Math.Max(maxHitRadius, Math.Max(12f, stripHeight * 0.5f + 8f));
+
+                if (i > 0)
+                    closestDistance = Math.Min(
+                        closestDistance,
+                        PointToSegmentDistance(point, previousPoint, screenPoint));
+
+                previousPoint = screenPoint;
+            }
+
+            if (closestDistance <= maxHitRadius && closestDistance < hitDistance)
+            {
+                hitDistance = closestDistance;
+                foundHit = true;
+            }
         }
 
-        if (closestDistance > maxHitRadius)
-            return false;
-
-        hitDistance = closestDistance;
-        return true;
+        return foundHit;
     }
 
     private int? FindClickedQuarterBeat(Vector2 point, double currentTick, GearState currentState, out int track)

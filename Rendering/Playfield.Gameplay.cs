@@ -219,6 +219,11 @@ public sealed partial class Playfield
                     break;
 
                 var before = state.Copy();
+                // Open-start 60/70 events can be activated from either outer
+                // bank. When rewinding, the authored track alone cannot tell us
+                // whether the player came from 1K or 3K, so restore the route
+                // snapshot immediately before this transition when available.
+                var routeBeforeEvent = GetEditorTimelineRouteStateBefore(transitionSeconds);
                 var tickEvents = _editorTimelineTraceSuperFlicks
                     .GetRange(groupStart, groupEndExclusive - groupStart)
                     .Where(ev => !IsEditorPreviewSuperFlickLocked(ev))
@@ -234,7 +239,7 @@ public sealed partial class Playfield
                 bool CanReverse(ChartEvent candidate)
                 {
                     var probe = before.Copy();
-                    return TryReverseEditorPreviewSuperFlick(candidate, before, probe);
+                    return TryReverseEditorPreviewSuperFlick(candidate, before, probe, routeBeforeEvent);
                 }
 
                 if (hasLeftInner && hasRightInner)
@@ -245,8 +250,8 @@ public sealed partial class Playfield
                         string.Equals(ev.GetSuperFlickSide(), "right", StringComparison.OrdinalIgnoreCase) && CanReverse(ev));
                     if (left is not null && right is not null)
                     {
-                        TryReverseEditorPreviewSuperFlick(left, before, state);
-                        TryReverseEditorPreviewSuperFlick(right, before, state);
+                        TryReverseEditorPreviewSuperFlick(left, before, state, routeBeforeEvent);
+                        TryReverseEditorPreviewSuperFlick(right, before, state, routeBeforeEvent);
                         reversedSides.Add("left");
                         reversedSides.Add("right");
                     }
@@ -257,7 +262,7 @@ public sealed partial class Playfield
                     {
                         var side = ev.GetSuperFlickSide();
                         if (side is null || reversedSides.Contains(side) ||
-                            !TryReverseEditorPreviewSuperFlick(ev, before, state))
+                            !TryReverseEditorPreviewSuperFlick(ev, before, state, routeBeforeEvent))
                             continue;
                         reversedSides.Add(side);
                     }
@@ -267,7 +272,7 @@ public sealed partial class Playfield
                 {
                     var side = ev.GetSuperFlickSide();
                     if (side is null || reversedSides.Contains(side) ||
-                        !TryReverseEditorPreviewSuperFlick(ev, before, state))
+                        !TryReverseEditorPreviewSuperFlick(ev, before, state, routeBeforeEvent))
                         continue;
                     reversedSides.Add(side);
                 }
@@ -285,7 +290,20 @@ public sealed partial class Playfield
         SyncEditorPreviewBankIndicators(state);
     }
 
-    private bool TryReverseEditorPreviewSuperFlick(ChartEvent ev, GearState before, GearState state)
+    private GearState? GetEditorTimelineRouteStateBefore(double seconds)
+    {
+        const double epsilon = 0.0001;
+        for (var i = _editorTimelineRouteHistory.Count - 1; i >= 0; i--)
+        {
+            var entry = _editorTimelineRouteHistory[i];
+            if (entry.Seconds < seconds - epsilon)
+                return entry.State;
+        }
+        return _chartEditorMode ? CreateEditorPreviewInitialState() : _gear?.Initial;
+    }
+
+    private bool TryReverseEditorPreviewSuperFlick(
+        ChartEvent ev, GearState before, GearState state, GearState? routeBeforeHint = null)
     {
         if (!ev.IsSuperFlick || IsEditorPreviewSuperFlickLocked(ev))
             return false;
@@ -327,13 +345,16 @@ public sealed partial class Playfield
                 }
                 return false;
 
-            case 6: // Attr 60: outer right -> 2K, or left 2K -> 1K.
+            case 6: // Attr 60: outer right 1K/3K -> 2K, or left 2K -> 1K.
                 if (bank == "Forward" || bank == "Backward")
                 {
                     if (side != "right" || before.CenterRight != GearSide.CenterRight || before.Right != GearSide.Inactive)
                         return false;
+                    var previousRight = routeBeforeHint?.Right;
                     state.CenterRight = GearSide.Inactive;
-                    state.Right = bank == "Forward" ? GearSide.RightForward : GearSide.RightBackward;
+                    state.Right = previousRight is GearSide.RightForward or GearSide.RightBackward
+                        ? previousRight.Value
+                        : bank == "Forward" ? GearSide.RightForward : GearSide.RightBackward;
                     return true;
                 }
                 if (bank == "Center")
@@ -346,13 +367,16 @@ public sealed partial class Playfield
                 }
                 return false;
 
-            case 7: // Attr 70: outer left -> 2K, or right 2K -> 1K.
+            case 7: // Attr 70: outer left 1K/3K -> 2K, or right 2K -> 1K.
                 if (bank == "Forward" || bank == "Backward")
                 {
                     if (side != "left" || before.CenterLeft != GearSide.CenterLeft || before.Left != GearSide.Inactive)
                         return false;
+                    var previousLeft = routeBeforeHint?.Left;
                     state.CenterLeft = GearSide.Inactive;
-                    state.Left = bank == "Forward" ? GearSide.LeftForward : GearSide.LeftBackward;
+                    state.Left = previousLeft is GearSide.LeftForward or GearSide.LeftBackward
+                        ? previousLeft.Value
+                        : bank == "Forward" ? GearSide.LeftForward : GearSide.LeftBackward;
                     return true;
                 }
                 if (bank == "Center")
@@ -2050,8 +2074,12 @@ public sealed partial class Playfield
                     if (!IsRenderableNoteEvent(ev))
                         continue;
 
-                    var wasActive = before.IsActive(ev.Track);
-                    var isActive = after.IsActive(ev.Track);
+                    var wasActive = ev.IsSuperFlick
+                        ? before.CanApplySuperFlick(ev.Attr / 10, ev.Track)
+                        : before.IsActive(ev.Track);
+                    var isActive = ev.IsSuperFlick
+                        ? after.CanApplySuperFlick(ev.Attr / 10, ev.Track)
+                        : after.IsActive(ev.Track);
                     if (wasActive || !isActive)
                         continue;
 

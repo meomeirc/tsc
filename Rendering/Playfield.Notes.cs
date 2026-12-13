@@ -99,7 +99,10 @@ public sealed partial class Playfield
                     var activeBank = position.Value.Side.Equals("left", StringComparison.OrdinalIgnoreCase)
                         ? activeLeftBank
                         : activeRightBank;
-                    if (!string.Equals(activeBank, position.Value.Bank, StringComparison.OrdinalIgnoreCase))
+                    var sourceBankIsActive = ev.IsOpenStartSuperFlick
+                        ? activeBank is "Forward" or "Backward"
+                        : string.Equals(activeBank, position.Value.Bank, StringComparison.OrdinalIgnoreCase);
+                    if (!sourceBankIsActive)
                         continue;
                 }
 
@@ -341,7 +344,7 @@ public sealed partial class Playfield
             if (ev.Kind != "Note" || ev.Track is < 0 or > 15 || position is null || ev.NoteType == NoteType.End)
                 continue;
             var notePosition = position.Value;
-            if (!ShouldRenderTrackInCurrentEditorPass(ev.Track, currentState))
+            if (!ShouldRenderEventTrackInCurrentEditorPass(ev, currentState))
                 continue;
 
             // Collect selected visible notes as part of this exact render pass. The
@@ -350,14 +353,14 @@ public sealed partial class Playfield
             if (collectSelectionCandidates)
                 CollectEditorMultiSelectionRenderItem(eventIndex, ev, currentState);
 
-            // In compact mode, a note is visible only when its physical source
-            // bank is the active bank. Never bypass this check because a SuperFlick
-            // is invalid on the chart's authored route: that caused a SuperFlick
-            // from another bank to ghost into the active bank.
+            // In compact mode, ordinary notes are visible only in their physical
+            // source bank. Open-start 60/70 SuperFlicks are the deliberate exception:
+            // they are one logical event rendered in whichever outer bank is active.
+            var activeBankForNoteSide = notePosition.Side == "left" ? activeLeftBank : activeRightBank;
             var renderInBank = _editorNoteGroupPlacementPreviewRendering || !_compact ||
-                               (notePosition.Side == "left"
-                                    ? activeLeftBank == notePosition.Bank
-                                    : activeRightBank == notePosition.Bank);
+                               (ev.IsOpenStartSuperFlick
+                                   ? activeBankForNoteSide is "Forward" or "Backward"
+                                   : string.Equals(activeBankForNoteSide, notePosition.Bank, StringComparison.OrdinalIgnoreCase));
 
             // Avoid constructing a ChartEventKey for ordinary autoplay notes;
             // the key is only needed by gameplay hit/miss bookkeeping and link-chain
@@ -368,7 +371,7 @@ public sealed partial class Playfield
             // In collapsed gameplay mode, only the currently active bank exists
             // visually. Preserve IsActiveEvent's exact gameplay/non-gameplay state
             // semantics while avoiding its redundant renderable-position lookup.
-            if (_compact && UsesGameplayNoteRendering && !_gameplayState.IsActive(ev.Track))
+            if (_compact && UsesGameplayNoteRendering && !IsActiveEvent(ev, _gameplayState))
                 continue;
 
             // The gameplay-specific hold/link renderers have their own geometry
@@ -703,32 +706,52 @@ public sealed partial class Playfield
                 var routeBeforeEvent = _gear?.AtTick(ev.Tick, includeTickChanges: false);
                 var family = ev.GetSuperFlickFamily(routeBeforeEvent);
                 var side = ev.GetSuperFlickRenderSide() ?? notePosition.Side;
-                var bank = ev.GetSuperFlickSourceBank(routeBeforeEvent) ?? notePosition.Bank;
-                // Some ARES charts contain multiple raw records describing the
-                // same visual superFlick strip. In 3D those records can acquire slightly
-                // different projected scales and look like a fast and a slow layer.
-                // Collapse only records that are spatially co-located; genuinely
-                // separated superFlicks in the same bank remain independent.
-                var duplicate = false;
-                for (var i = 0; i < superFlicks.Count; i++)
+                var sourceBank = ev.GetSuperFlickSourceBank(routeBeforeEvent) ?? notePosition.Bank;
+
+                void AddSuperFlickBank(string visualBank)
                 {
-                    var existing = superFlicks[i];
-                    var existingPhysicalPosition = GearState.Position(existing.Event.Track);
-                    if (existing.Side == side &&
-                        existing.Bank == bank &&
-                        existing.Family == family &&
-                        existing.Event.Attr / 10 == ev.Attr / 10 &&
-                        string.Equals(existingPhysicalPosition?.Side, notePosition.Side, StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(existingPhysicalPosition?.Bank, notePosition.Bank, StringComparison.OrdinalIgnoreCase) &&
-                        Math.Abs(existing.Depth - p.Depth) < 18f &&
-                        Vector2.DistanceSquared(existing.Point.Position, p.Position) < 1296f)
+                    if (!ShouldRenderBankInCurrentEditorPass(side, visualBank, currentState))
+                        return;
+                    if (_compact && !string.Equals(activeBankForNoteSide, visualBank, StringComparison.OrdinalIgnoreCase))
+                        return;
+
+                    // Use a point projected in this specific bank for depth sorting.
+                    // The strip itself spans the whole bank, so its local column is
+                    // only a stable sort anchor and not the visual's actual width.
+                    var visualPoint = p;
+                    if (!string.Equals(visualBank, notePosition.Bank, StringComparison.OrdinalIgnoreCase) &&
+                        TryGetTrackForBankColumn(side, visualBank, 1, out var sortTrack))
+                        visualPoint = _projection.ProjectAtTravel(sortTrack, startTravel, currentState);
+
+                    // Raw charts may contain both outer-bank copies of one open-start
+                    // path. Deduplicate those against the canonical logical visual so
+                    // they never stack, score twice, or produce separate judgement.
+                    var duplicate = false;
+                    for (var i = 0; i < superFlicks.Count; i++)
                     {
-                        duplicate = true;
-                        break;
+                        var existing = superFlicks[i];
+                        if (existing.Side == side && existing.Bank == visualBank &&
+                            existing.Family == family && SameSuperFlickVisual(existing.Event, ev) &&
+                            Math.Abs(existing.Depth - visualPoint.Depth) < 18f &&
+                            Vector2.DistanceSquared(existing.Point.Position, visualPoint.Position) < 1296f)
+                        {
+                            duplicate = true;
+                            break;
+                        }
                     }
+                    if (!duplicate)
+                        superFlicks.Add((visualPoint.Depth, ev, visualPoint, side, visualBank, family));
                 }
-                if (!duplicate)
-                    superFlicks.Add((p.Depth, ev, p, side, bank, family));
+
+                if (ev.IsOpenStartSuperFlick)
+                {
+                    AddSuperFlickBank("Forward");
+                    AddSuperFlickBank("Backward");
+                }
+                else
+                {
+                    AddSuperFlickBank(sourceBank);
+                }
                 continue;
             }
 
@@ -2231,7 +2254,8 @@ public sealed partial class Playfield
                 if (replaceRequested && string.Equals(spriteSnapshot.NoteType, "super_flick", StringComparison.OrdinalIgnoreCase))
                 {
                     _skinReplacedSuperFlickComponents.Add(new SkinSuperFlickComponentKey(
-                        spriteSnapshot.Track, spriteSnapshot.Tick, spriteSnapshot.EventIndex, spriteSnapshot.Component));
+                        spriteSnapshot.Track, spriteSnapshot.Tick, spriteSnapshot.EventIndex,
+                        spriteSnapshot.Side, spriteSnapshot.Bank, spriteSnapshot.Component));
                 }
                 continue;
             }
@@ -2277,13 +2301,16 @@ public sealed partial class Playfield
             {
                 var flick = superFlicks[flickIndex];
                 var ev = flick.Event;
-                if (ev.Track != spriteSnapshot.Track || ev.Tick != spriteSnapshot.Tick || ev.EventIndex != spriteSnapshot.EventIndex)
+                if (ev.Track != spriteSnapshot.Track || ev.Tick != spriteSnapshot.Tick ||
+                    ev.EventIndex != spriteSnapshot.EventIndex ||
+                    !string.Equals(flick.Side, spriteSnapshot.Side, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(flick.Bank, spriteSnapshot.Bank, StringComparison.OrdinalIgnoreCase))
                     continue;
 
                 AddSkinSuperFlickSpriteCommand(request, flick, currentTick, _headCommands);
                 if (replaceRequested)
                     _skinReplacedSuperFlickComponents.Add(new SkinSuperFlickComponentKey(
-                        ev.Track, ev.Tick, ev.EventIndex, spriteSnapshot.Component));
+                        ev.Track, ev.Tick, ev.EventIndex, flick.Side, flick.Bank, spriteSnapshot.Component));
                 break;
             }
         }

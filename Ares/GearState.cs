@@ -72,10 +72,10 @@ public sealed class GearState
     /// Returns whether this event represents a valid SuperFlick path at this point
     /// in the route. `direction` is the raw attribute divided by ten:
     /// 2=Attr20 left outer 1K<->3K, 4=Attr40 right outer 1K<->3K,
-    /// 6=Attr60: right 1K->2K, right 3K->2K, left 2K->1K;
-    /// 7=Attr70: left 1K->2K, left 3K->2K, right 2K->1K.
-    /// Attrs 80/90 are the distinct outer 2K->3K paths. For 60/70, the authored
-    /// track bank identifies which path segment must be active.
+    /// 6=Attr60: right open-start 1K/3K->2K, left 2K->1K;
+    /// 7=Attr70: left open-start 1K/3K->2K, right 2K->1K.
+    /// Attrs 80/90 are the distinct outer 2K->3K paths. Forward/Backward 60/70
+    /// events can be hit from either outer bank on their authored side.
     /// </summary>
     public bool CanApplySuperFlick(int direction, int track)
     {
@@ -95,19 +95,21 @@ public sealed class GearState
             4 => side == "right" && CenterRight != GearSide.CenterRight &&
                  ((bank == "Forward" && Right == GearSide.RightForward) ||
                   (bank == "Backward" && Right == GearSide.RightBackward)),
-            // Attr 60: right-side 1K->2K, right-side 3K->2K, left-side 2K->1K.
+            // Attr 60: right-side open-start 1K/3K -> 2K, or left-side 2K -> 1K.
             6 => bank switch
             {
-                "Forward" => side == "right" && Right == GearSide.RightForward && CenterRight != GearSide.CenterRight,
-                "Backward" => side == "right" && Right == GearSide.RightBackward && CenterRight != GearSide.CenterRight,
+                "Forward" or "Backward" => side == "right" &&
+                    (Right is GearSide.RightForward or GearSide.RightBackward) &&
+                    CenterRight != GearSide.CenterRight,
                 "Center" => side == "left" && CenterLeft == GearSide.CenterLeft && Left == GearSide.Inactive,
                 _ => false
             },
-            // Attr 70: left-side 1K->2K, left-side 3K->2K, right-side 2K->1K.
+            // Attr 70: left-side open-start 1K/3K -> 2K, or right-side 2K -> 1K.
             7 => bank switch
             {
-                "Forward" => side == "left" && Left == GearSide.LeftForward && CenterLeft != GearSide.CenterLeft,
-                "Backward" => side == "left" && Left == GearSide.LeftBackward && CenterLeft != GearSide.CenterLeft,
+                "Forward" or "Backward" => side == "left" &&
+                    (Left is GearSide.LeftForward or GearSide.LeftBackward) &&
+                    CenterLeft != GearSide.CenterLeft,
                 "Center" => side == "right" && CenterRight == GearSide.CenterRight && Right == GearSide.Inactive,
                 _ => false
             },
@@ -120,8 +122,9 @@ public sealed class GearState
 
     /// <summary>
     /// Applies the transition encoded by the SuperFlick path and its authored
-    /// source bank. The track bank—not a guessed family or a previously active
-    /// state flag—selects the 60/70 segment of the three-step path.
+    /// source bank. For outer-bank 60/70 events the source bank only identifies
+    /// the open-start path; either active outer bank may reach the same 2K state.
+    /// Center-bank 60/70 events retain their distinct 2K-to-1K behavior.
     /// </summary>
     public bool ApplySuperFlick(int direction, int track)
     {
@@ -141,7 +144,7 @@ public sealed class GearState
             case 4: // Attr 40: outer 1K <-> 3K, right bank.
                 Right = bank == "Forward" ? GearSide.RightBackward : GearSide.RightForward;
                 return true;
-            case 6: // Attr 60: right 1K->2K, right 3K->2K, left 2K->1K.
+            case 6: // Attr 60: right open-start 1K/3K->2K, left 2K->1K.
                 switch (bank)
                 {
                     case "Forward":
@@ -159,7 +162,7 @@ public sealed class GearState
                     default:
                         return false;
                 }
-            case 7: // Attr 70: left 1K->2K, left 3K->2K, right 2K->1K.
+            case 7: // Attr 70: left open-start 1K/3K->2K, right 2K->1K.
                 switch (bank)
                 {
                     case "Forward":

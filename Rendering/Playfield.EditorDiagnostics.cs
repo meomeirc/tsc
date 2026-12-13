@@ -247,23 +247,44 @@ public sealed partial class Playfield
                 problemEventKeys.Add(KeyOf(ev));
         }
 
-        // SuperFlicks are bank-wide strips, not lane-local notes. Two different
-        // tracks in the same physical bank at one tick would overlap visually.
-        var superFlicksByPhysicalBank = playableNotes
-            .Where(ev => ev.Track is >= 0 and <= 15 && ev.IsSuperFlick)
-            .Select(ev => (Event: ev, Position: GearState.Position(ev.Track)))
-            .Where(item => item.Position.HasValue)
-            .GroupBy(item => (item.Event.Tick, item.Position!.Value.Side, item.Position.Value.Bank))
-            .Where(group => group.Count() > 1);
-        foreach (var group in superFlicksByPhysicalBank)
+        // SuperFlicks are bank-wide strips, not lane-local notes. Open-start
+        // 60/70 paths occupy both outer banks, so a note in the opposite 1K/3K
+        // bank can overlap even when the physical source tracks differ.
+        foreach (var tickGroup in playableNotes
+                     .Where(ev => ev.Track is >= 0 and <= 15 && ev.IsSuperFlick)
+                     .GroupBy(ev => ev.Tick))
         {
-            var members = group.Select(item => item.Event).ToList();
-            var first = members[0];
-            var position = GearState.Position(first.Track)!.Value;
-            var message = $"Multiple SuperFlicks occupy the {position.Side} {BankModeLabel(position.Bank)} bank at tick {first.Tick}; only one is allowed per bank at a tick.";
-            problems.Add(new EditorChartProblem(first.Tick, first.Track, message, first));
-            foreach (var ev in members)
-                problemEventKeys.Add(KeyOf(ev));
+            var events = tickGroup.ToList();
+            var colliding = new HashSet<ChartEvent>();
+            for (var i = 0; i < events.Count; i++)
+            for (var j = i + 1; j < events.Count; j++)
+            {
+                var first = events[i];
+                var second = events[j];
+                if (!ChartEvent.SuperFlickVisualFootprintsOverlap(
+                        first.Attr, first.Track, second.Attr, second.Track))
+                    continue;
+                colliding.Add(first);
+                colliding.Add(second);
+            }
+
+            foreach (var sideGroup in colliding
+                         .GroupBy(ev => GearState.Position(ev.Track)!.Value.Side))
+            {
+                var members = sideGroup.OrderBy(ev => ev.Track).ThenBy(ev => ev.EventIndex).ToList();
+                if (members.Count == 0)
+                    continue;
+                var first = members[0];
+                var hasOpenStart = members.Any(ev => ev.IsOpenStartSuperFlick);
+                var position = GearState.Position(first.Track)!.Value;
+                var occupiedLabel = hasOpenStart
+                    ? $"the {position.Side} 1K/3K banks"
+                    : $"the {position.Side} {BankModeLabel(position.Bank)} bank";
+                var message = $"Multiple SuperFlicks overlap {occupiedLabel} at tick {first.Tick}; only one visual may occupy a bank at a tick.";
+                problems.Add(new EditorChartProblem(first.Tick, first.Track, message, first));
+                foreach (var ev in members)
+                    problemEventKeys.Add(KeyOf(ev));
+            }
         }
 
         // TSTS bundles may not support the distinct outer 2K->3K SuperFlick

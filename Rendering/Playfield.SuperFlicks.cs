@@ -213,7 +213,7 @@ public sealed partial class Playfield
 
         foreach (var (_, ev, _, side, bank, family) in superFlicks)
         {
-            if (IsSkinSuperFlickComponentReplaced(ev, "highlight"))
+            if (IsSkinSuperFlickComponentReplaced(ev, side, bank, "highlight"))
                 continue;
             var bankOpacity = _chartEditorMode
                 ? GetEditorBankOpacity(side, bank, RenderGearState(currentTick))
@@ -266,9 +266,9 @@ public sealed partial class Playfield
         _spriteBatch.End();
     }
 
-    private bool IsSkinSuperFlickComponentReplaced(ChartEvent ev, string component)
+    private bool IsSkinSuperFlickComponentReplaced(ChartEvent ev, string side, string bank, string component)
         => _skinReplacedSuperFlickComponents.Contains(
-            new SkinSuperFlickComponentKey(ev.Track, ev.Tick, ev.EventIndex, component));
+            new SkinSuperFlickComponentKey(ev.Track, ev.Tick, ev.EventIndex, side, bank, component));
 
     private void AddSkinSuperFlickSpriteCommand(
         SkinPlayfieldSpriteDrawRequest request,
@@ -636,7 +636,7 @@ public sealed partial class Playfield
 
         foreach (var (_, ev, _, side, bank, family) in superFlicks)
         {
-            if (IsSkinSuperFlickComponentReplaced(ev, "strip"))
+            if (IsSkinSuperFlickComponentReplaced(ev, side, bank, "strip"))
                 continue;
             // A SuperFlick must obey the current preview's bank opacity just like
             // a note on that physical bank. Do not force chart-route-invalid flicks

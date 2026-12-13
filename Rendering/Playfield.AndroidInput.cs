@@ -264,7 +264,9 @@ public sealed partial class Playfield
             // stroke cannot repeatedly hit SuperFlicks there. Leaving it rearms it.
             if (swipe.Direction != expectedDirection ||
                 swipe.EndArea is not { } endArea ||
-                !TouchSwipeAreaMatchesPosition(swipe.EndArea, side, position.Value.Bank) ||
+                !string.Equals(endArea.Side, side, StringComparison.OrdinalIgnoreCase) ||
+                !(string.Equals(endArea.Bank, position.Value.Bank, StringComparison.OrdinalIgnoreCase) ||
+                  (ev.IsOpenStartSuperFlick && (endArea.Bank is "Forward" or "Backward"))) ||
                 !_androidGameplayTouchGestureStates.TryGetValue(swipe.TouchId, out var gesture) ||
                 gesture.DisarmedFlickTrack == endArea.Track)
                 continue;
