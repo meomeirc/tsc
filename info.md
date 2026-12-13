@@ -1,4 +1,12 @@
-hi hello for bugs and feedbacks ping me (@phigos)
+hi hello for bugs and feedbacks ping me (@phogis)
+
+# 0.0.70
+
+- reworked new chart creation flow
+- added blend modes and color selection to preview visualizer
+- changed 2K SuperFlick to be open-start (eg. 1K->2K also work as 3K->2K on the same tick)
+- changed SuperFlick to have fixed track placement and reserve all tracks on its bank
+- other fixes
 
 # 0.0.69
 
