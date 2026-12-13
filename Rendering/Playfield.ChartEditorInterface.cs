@@ -1039,6 +1039,8 @@ public sealed partial class Playfield
             ["visualizer_preview_image_scale"] = _editorVisualizerPreviewImageScale,
             ["visualizer_fft_size"] = GetEditorPreviewVideoVisualizerFftSize(),
             ["visualizer_preview_color"] = GetEditorVisualizerSkinPreviewColor(),
+            ["visualizer_color"] = GameConfig.NormalizePreviewVideoVisualizerColor(_skin.GameConfig.PreviewVideoVisualizerColor),
+            ["visualizer_color_options"] = GetEditorPreviewVideoVisualizerColorOptions(),
             ["visualizer_preview_time"] = FormatEditorProgressTimestamp(GetEditorVisualizerPreviewSourceSeconds()),
             ["meta_visible_rows"] = metaVisibleRows,
             ["meta_scroll"] = _editorMetaScroll.Position,
@@ -1526,6 +1528,14 @@ public sealed partial class Playfield
                 {
                     _skin.GameConfig.PreviewVideoVisualizerBlendMode =
                         GameConfig.NormalizePreviewVideoVisualizerBlendMode(blendMode);
+                    SaveEditorPreviewVideoVisualizerSettings();
+                }
+                return true;
+            case "editor.visualizer.color":
+                if (value is string visualizerColor)
+                {
+                    _skin.GameConfig.PreviewVideoVisualizerColor =
+                        GameConfig.NormalizePreviewVideoVisualizerColor(visualizerColor);
                     SaveEditorPreviewVideoVisualizerSettings();
                 }
                 return true;

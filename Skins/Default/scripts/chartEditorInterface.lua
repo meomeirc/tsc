@@ -2932,7 +2932,21 @@ local function drawVisualizerSettings(state, w, h, layer)
     drawVisualizerSlider("gap", "BAR GAP", state.visualizer_gap, 0, 6, " px", 4)
     drawVisualizerSlider("image_pulse", "IMAGE PULSE", state.visualizer_image_pulse, 0, 100, "%", 5)
 
-    local blendY = controlTop + 6 * rowHeight + 2 * scale
+    local fftY = controlTop + 6 * rowHeight + 2 * scale
+    label("FFT WINDOW", controlsX, fftY, fontSize("small"), C.muted, nil, base + 4, F.medium)
+    local fftGap = 8 * scale
+    local fftW = math.max(1, (controlsW - fftGap * 2) / 3)
+    for index, fft in ipairs({ 1024, 2048, 4096 }) do
+        local selected = num(state.visualizer_fft_size, 2048) == fft
+        UI.draw_button({ id = "editor_visualizer_modal_fft_" .. tostring(fft),
+            x = controlsX + (index - 1) * (fftW + fftGap), y = fftY + 25 * scale,
+            width = fftW, height = 34 * scale, label = tostring(fft),
+            action = "editor.visualizer.fft", value = fft, selected = selected,
+            variant = selected and "primary" or "secondary", font = F.medium,
+            text_size = fontSize("small"), hit_test_priority = 700, layer = base + 8 })
+    end
+
+    local blendY = fftY + 66 * scale
     label("BAR BLENDING", controlsX, blendY, fontSize("small"), C.muted, nil, base + 4, F.medium)
     local blendModes = {
         { id = "normal", label = "NORMAL" },
@@ -2952,18 +2966,27 @@ local function drawVisualizerSettings(state, w, h, layer)
             hit_test_priority = 700, layer = base + 8 })
     end
 
-    local fftY = blendY + 58 * scale
-    label("FFT WINDOW", controlsX, fftY, fontSize("small"), C.muted, nil, base + 4, F.medium)
-    local fftGap = 8 * scale
-    local fftW = math.max(1, (controlsW - fftGap * 2) / 3)
-    for index, fft in ipairs({ 1024, 2048, 4096 }) do
-        local selected = num(state.visualizer_fft_size, 2048) == fft
-        UI.draw_button({ id = "editor_visualizer_modal_fft_" .. tostring(fft),
-            x = controlsX + (index - 1) * (fftW + fftGap), y = fftY + 25 * scale,
-            width = fftW, height = 34 * scale, label = tostring(fft),
-            action = "editor.visualizer.fft", value = fft, selected = selected,
-            variant = selected and "primary" or "secondary", font = F.medium,
-            text_size = fontSize("small"), hit_test_priority = 700, layer = base + 8 })
+    label("BAR COLOR", controlsX, blendY + 58 * scale, fontSize("small"), C.muted, nil, base + 4, F.medium)
+    local colorOptions = state.visualizer_color_options or {}
+    local currentColor = tostring(state.visualizer_color or "#F87171")
+    local swatchSize = 26 * scale
+    local swatchGap = 10 * scale
+    local swatchY = blendY + 80 * scale
+    for index, option in ipairs(colorOptions) do
+        local swatchX = controlsX + (index - 1) * (swatchSize + swatchGap)
+        local selected = currentColor == tostring(option.id)
+        local color = { r = num(option.r, 248), g = num(option.g, 113),
+            b = num(option.b, 113), a = 255 }
+        ui.button({ id = "editor_visualizer_modal_color_" .. tostring(index),
+            x = swatchX - 2 * scale, y = swatchY - 2 * scale,
+            width = swatchSize + 4 * scale, height = swatchSize + 4 * scale,
+            action = "editor.visualizer.color", value = option.id,
+            selected = selected, hit_test_priority = 720, layer = base + 9 })
+        draw.rect({ x = swatchX - 2 * scale, y = swatchY - 2 * scale,
+            width = swatchSize + 4 * scale, height = swatchSize + 4 * scale,
+            color = selected and C.accent or C.accent_dim, layer = base + 9 })
+        draw.rect({ x = swatchX, y = swatchY, width = swatchSize, height = swatchSize,
+            color = color, layer = base + 10 })
     end
 
     local footerY = y + panelH - 54 * scale

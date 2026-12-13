@@ -52,6 +52,35 @@ public sealed class GameConfig
     public int PreviewVideoVisualizerImagePulse { get; set; } = 0;
     public int PreviewVideoVisualizerFftSize { get; set; } = 2048;
     public string PreviewVideoVisualizerBlendMode { get; set; } = "normal";
+    // Explicit bar color replaces the former automatic chart-element coloring.
+    public string PreviewVideoVisualizerColor { get; set; } = DefaultPreviewVideoVisualizerColor;
+
+    public const string DefaultPreviewVideoVisualizerColor = "#F87171";
+    private static readonly string[] PreviewVideoVisualizerColors =
+    {
+        "#F87171", // Coral
+        "#60A5FA", // Blue
+        "#34D399", // Green
+        "#FBBF24", // Amber
+        "#A78BFA", // Violet
+        "#22D3EE", // Cyan
+        "#F472B6", // Pink
+        "#F9FAFB", // White
+    };
+
+    public static IReadOnlyList<string> PreviewVideoVisualizerColorPalette { get; }
+        = Array.AsReadOnly(PreviewVideoVisualizerColors);
+
+    public static string NormalizePreviewVideoVisualizerColor(string? value)
+    {
+        var normalized = value?.Trim().ToUpperInvariant();
+        foreach (var color in PreviewVideoVisualizerColors)
+        {
+            if (string.Equals(normalized, color, StringComparison.Ordinal))
+                return color;
+        }
+        return DefaultPreviewVideoVisualizerColor;
+    }
 
     public static string NormalizePreviewVideoVisualizerBlendMode(string? value)
         => value?.Trim().ToLowerInvariant() switch

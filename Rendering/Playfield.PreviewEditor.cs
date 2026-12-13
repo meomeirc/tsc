@@ -1353,6 +1353,8 @@ public sealed partial class Playfield
             _skin.GameConfig.PreviewVideoVisualizerImagePulse = GetEditorPreviewVideoVisualizerImagePulse();
             _skin.GameConfig.PreviewVideoVisualizerFftSize = GetEditorPreviewVideoVisualizerFftSize();
             _skin.GameConfig.PreviewVideoVisualizerBlendMode = GetEditorPreviewVideoVisualizerBlendMode();
+            _skin.GameConfig.PreviewVideoVisualizerColor =
+                GameConfig.NormalizePreviewVideoVisualizerColor(_skin.GameConfig.PreviewVideoVisualizerColor);
             SkinConfigStore.SaveGameConfig(UserDataPaths.GameConfigPath, _skin.GameConfig);
             _statusMessage = "Preview visualizer settings saved.";
         }
@@ -1364,7 +1366,7 @@ public sealed partial class Playfield
 
     /// <summary>
     /// Exports the saved preview range as an MP4 with album artwork and an
-    /// element-coloured frequency-bar visualizer using the selected blend mode.
+    /// selected-color frequency-bar visualizer using the selected blend mode.
     /// </summary>
     public void ExportEditorPreviewVideo(string outputPath)
     {
@@ -1404,12 +1406,7 @@ public sealed partial class Playfield
         if (_audio.PcmBytes <= 0)
             throw new InvalidOperationException("Decoded song audio is not ready for visualizer rendering. Reload the song audio and try again.");
 
-        var visualizerColor = NormalizeEditorElement(_chart.Element) switch
-        {
-            "VOCAL" => new Color(96, 165, 250),
-            "SESSION" => new Color(52, 211, 153),
-            _ => new Color(248, 113, 113)
-        };
+        var visualizerColor = GetEditorPreviewVideoVisualizerColor();
 
         // Build the export bars with the exact FFT, gain normalization, fade,
         // height, spacing and opacity math used by the on-screen visualizer.
@@ -2723,7 +2720,8 @@ public sealed partial class Playfield
         var unit = _projection.ScalePixels(1f);
         var margin = Math.Max(12, (int)MathF.Round(18f * unit));
         var width = Math.Min((int)MathF.Round(820f * unit), Math.Max(1, virtualWidth - margin * 2));
-        var height = Math.Min((int)MathF.Round(490f * unit), Math.Max(1, virtualHeight - margin * 2));
+        // Reserve a dedicated row for the color swatches below the FFT choices.
+        var height = Math.Min((int)MathF.Round(530f * unit), Math.Max(1, virtualHeight - margin * 2));
         return new Rectangle((virtualWidth - width) / 2, (virtualHeight - height) / 2, width, height);
     }
 
@@ -2771,6 +2769,16 @@ public sealed partial class Playfield
         var width = Math.Max(1, (controls.Width - gap * 2) / 3);
         var index = fftSize switch { 1024 => 0, 2048 => 1, 4096 => 2, _ => 1 };
         return new Rectangle(controls.X + index * (width + gap), y, width, Math.Max(1, (int)MathF.Round(30f * unit)));
+    }
+
+    private Rectangle GetEditorVisualizerColorSwatchBounds(int index, int virtualWidth, int virtualHeight)
+    {
+        var controls = GetEditorVisualizerSettingsControlsBounds(virtualWidth, virtualHeight);
+        var unit = _projection.ScalePixels(1f);
+        var size = Math.Max(16, (int)MathF.Round(24f * unit));
+        var gap = Math.Max(4, (int)MathF.Round(8f * unit));
+        var y = controls.Y + (int)MathF.Round(356f * unit);
+        return new Rectangle(controls.X + Math.Max(0, index) * (size + gap), y, size, size);
     }
 
     private Rectangle GetEditorVisualizerPreviewPlayButtonBounds(int virtualWidth, int virtualHeight)
@@ -3056,22 +3064,47 @@ public sealed partial class Playfield
             _editorVisualizerPreviewPulseEnvelope;
     }
 
+    private static Color GetEditorPreviewVideoVisualizerPaletteColor(string? value)
+        => GameConfig.NormalizePreviewVideoVisualizerColor(value) switch
+        {
+            "#60A5FA" => new Color(96, 165, 250),
+            "#34D399" => new Color(52, 211, 153),
+            "#FBBF24" => new Color(251, 191, 36),
+            "#A78BFA" => new Color(167, 139, 250),
+            "#22D3EE" => new Color(34, 211, 238),
+            "#F472B6" => new Color(244, 114, 182),
+            "#F9FAFB" => new Color(249, 250, 251),
+            _ => new Color(248, 113, 113)
+        };
+
+    private Color GetEditorPreviewVideoVisualizerColor()
+        => GetEditorPreviewVideoVisualizerPaletteColor(_skin.GameConfig.PreviewVideoVisualizerColor);
+
     private Dictionary<string, object?> GetEditorVisualizerSkinPreviewColor()
     {
-        var (red, green, blue) = NormalizeEditorElement(_chart?.Element) switch
-        {
-            "VOCAL" => ((byte)96, (byte)165, (byte)250),
-            "SESSION" => ((byte)52, (byte)211, (byte)153),
-            _ => ((byte)248, (byte)113, (byte)113)
-        };
+        var color = GetEditorPreviewVideoVisualizerColor();
         return new Dictionary<string, object?>
         {
-            ["r"] = red,
-            ["g"] = green,
-            ["b"] = blue,
-            ["a"] = 255
+            ["r"] = color.R,
+            ["g"] = color.G,
+            ["b"] = color.B,
+            ["a"] = color.A
         };
     }
+
+    private object[] GetEditorPreviewVideoVisualizerColorOptions()
+        => GameConfig.PreviewVideoVisualizerColorPalette.Select(hex =>
+        {
+            var color = GetEditorPreviewVideoVisualizerPaletteColor(hex);
+            return (object)new Dictionary<string, object?>
+            {
+                ["id"] = hex,
+                ["r"] = color.R,
+                ["g"] = color.G,
+                ["b"] = color.B,
+                ["a"] = color.A
+            };
+        }).ToArray();
 
     private void SetEditorPreviewVideoVisualizerSetting(string setting, object? rawValue)
     {
@@ -3229,6 +3262,7 @@ public sealed partial class Playfield
         _skin.GameConfig.PreviewVideoVisualizerImagePulse = 0;
         _skin.GameConfig.PreviewVideoVisualizerFftSize = 2048;
         _skin.GameConfig.PreviewVideoVisualizerBlendMode = "normal";
+        _skin.GameConfig.PreviewVideoVisualizerColor = GameConfig.DefaultPreviewVideoVisualizerColor;
         SaveEditorPreviewVideoVisualizerSettings();
     }
 
@@ -3301,15 +3335,7 @@ public sealed partial class Playfield
             }
             if (GetEditorVisualizerResetButtonBounds(virtualWidth, virtualHeight).Contains(point))
             {
-                _skin.GameConfig.PreviewVideoVisualizerGain = 24;
-                _skin.GameConfig.PreviewVideoVisualizerBarCount = 45;
-                _skin.GameConfig.PreviewVideoVisualizerHeight = 180;
-                _skin.GameConfig.PreviewVideoVisualizerOpacity = 60;
-                _skin.GameConfig.PreviewVideoVisualizerGap = 2;
-                _skin.GameConfig.PreviewVideoVisualizerImagePulse = 0;
-                _skin.GameConfig.PreviewVideoVisualizerFftSize = 2048;
-                _skin.GameConfig.PreviewVideoVisualizerBlendMode = "normal";
-                SaveEditorPreviewVideoVisualizerSettings();
+                ResetEditorPreviewVideoVisualizerSettings();
                 return true;
             }
             if (GetEditorVisualizerPreviewPlayButtonBounds(virtualWidth, virtualHeight).Contains(point))
@@ -3333,6 +3359,16 @@ public sealed partial class Playfield
                 if (!GetEditorVisualizerFftButtonBounds(fftSize, virtualWidth, virtualHeight).Contains(point))
                     continue;
                 _skin.GameConfig.PreviewVideoVisualizerFftSize = fftSize;
+                SaveEditorPreviewVideoVisualizerSettings();
+                return true;
+            }
+
+            for (var index = 0; index < GameConfig.PreviewVideoVisualizerColorPalette.Count; index++)
+            {
+                if (!GetEditorVisualizerColorSwatchBounds(index, virtualWidth, virtualHeight).Contains(point))
+                    continue;
+                _skin.GameConfig.PreviewVideoVisualizerColor =
+                    GameConfig.NormalizePreviewVideoVisualizerColor(GameConfig.PreviewVideoVisualizerColorPalette[index]);
                 SaveEditorPreviewVideoVisualizerSettings();
                 return true;
             }
@@ -3464,12 +3500,7 @@ public sealed partial class Playfield
             for (var index = 0; index < bars.Length; index++)
                 bars[index] *= (float)(musicVolume * fadeGain);
 
-            var elementColor = NormalizeEditorElement(_chart?.Element) switch
-            {
-                "VOCAL" => new Color(96, 165, 250),
-                "SESSION" => new Color(52, 211, 153),
-                _ => new Color(248, 113, 113)
-            };
+            var visualizerColor = GetEditorPreviewVideoVisualizerColor();
             var cellWidth = preview.Width / (float)count;
             var gap = preview.Width * (GetEditorPreviewVideoVisualizerGap() / 720f);
             var barHeightScale = GetEditorPreviewVideoVisualizerHeight() / 720f * preview.Height;
@@ -3487,9 +3518,9 @@ public sealed partial class Playfield
                 // AlphaBlend state. Premultiply RGB once here so its final
                 // composite matches both the Lua preview and FFmpeg export.
                 var tint = new Color(
-                    (byte)Math.Clamp((int)MathF.Round(elementColor.R * opacity), 0, 255),
-                    (byte)Math.Clamp((int)MathF.Round(elementColor.G * opacity), 0, 255),
-                    (byte)Math.Clamp((int)MathF.Round(elementColor.B * opacity), 0, 255),
+                    (byte)Math.Clamp((int)MathF.Round(visualizerColor.R * opacity), 0, 255),
+                    (byte)Math.Clamp((int)MathF.Round(visualizerColor.G * opacity), 0, 255),
+                    (byte)Math.Clamp((int)MathF.Round(visualizerColor.B * opacity), 0, 255),
                     alpha);
                 _spriteBatch.Draw(_pixel, new Rectangle(x, preview.Bottom - height, width, height), tint);
             }
@@ -3528,6 +3559,22 @@ public sealed partial class Playfield
                 fftSize.ToString(CultureInfo.InvariantCulture),
                 selected ? new Color(58, 58, 60, 250) : new Color(28, 28, 30, 250),
                 selected ? Active : new Color(100, 100, 102));
+        }
+
+        var colorLabelY = controls.Y + (int)MathF.Round(338f * unit);
+        DrawEditorPreviewLabel("BAR COLOR", new Rectangle(controls.X, colorLabelY,
+            controls.Width / 2, Math.Max(1, (int)MathF.Round(18f * unit))), Muted, unit);
+        var selectedColor = GameConfig.NormalizePreviewVideoVisualizerColor(_skin.GameConfig.PreviewVideoVisualizerColor);
+        for (var index = 0; index < GameConfig.PreviewVideoVisualizerColorPalette.Count; index++)
+        {
+            var swatch = GetEditorVisualizerColorSwatchBounds(index, virtualWidth, virtualHeight);
+            var selected = string.Equals(selectedColor, GameConfig.PreviewVideoVisualizerColorPalette[index],
+                StringComparison.OrdinalIgnoreCase);
+            var border = swatch;
+            border.Inflate(Math.Max(1, (int)MathF.Round(2f * unit)), Math.Max(1, (int)MathF.Round(2f * unit)));
+            _spriteBatch.Draw(_pixel, border, selected ? Active : new Color(75, 78, 84, 255));
+            _spriteBatch.Draw(_pixel, swatch,
+                GetEditorPreviewVideoVisualizerPaletteColor(GameConfig.PreviewVideoVisualizerColorPalette[index]));
         }
 
         DrawEditorMetaButton(GetEditorVisualizerExportButtonBounds(virtualWidth, virtualHeight), "EXPORT VIDEO",
