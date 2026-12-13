@@ -9213,6 +9213,23 @@ public sealed partial class Playfield
         return true;
     }
 
+    private static bool IsSuperFlickDragTargetAllowed(ChartEvent ev, int sourceTrack, int requestedTrack)
+    {
+        var sourcePosition = GearState.Position(sourceTrack);
+        var requestedPosition = GearState.Position(requestedTrack);
+        if (sourcePosition is null || requestedPosition is null ||
+            !string.Equals(sourcePosition.Value.Side, requestedPosition.Value.Side, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        // Open-start 60/70 SuperFlicks are rendered as one logical event in both
+        // outer-bank copies. Let the user drag from either visible copy, while
+        // keeping the authored/source bank as the event's physical destination.
+        // Other SuperFlick families remain restricted to their source bank.
+        return string.Equals(sourcePosition.Value.Bank, requestedPosition.Value.Bank, StringComparison.OrdinalIgnoreCase) ||
+               (ev.IsOpenStartSuperFlick &&
+                (requestedPosition.Value.Bank is "Forward" or "Backward"));
+    }
+
     private void UpdateEditorDrag(Vector2 point, double currentTick, GearState currentState)
     {
         var ev = _editorDraggedEvent;
@@ -9259,11 +9276,7 @@ public sealed partial class Playfield
             var destinationTrack = Math.Clamp(snappedTrack, 0, 15);
             if (ev.IsSuperFlick)
             {
-                var originalPosition = GearState.Position(_editorDragOriginalTrack);
-                var requestedPosition = GearState.Position(destinationTrack);
-                if (originalPosition is null || requestedPosition is null ||
-                    !string.Equals(originalPosition.Value.Side, requestedPosition.Value.Side, StringComparison.OrdinalIgnoreCase) ||
-                    !string.Equals(originalPosition.Value.Bank, requestedPosition.Value.Bank, StringComparison.OrdinalIgnoreCase))
+                if (!IsSuperFlickDragTargetAllowed(ev, _editorDragOriginalTrack, destinationTrack))
                 {
                     _statusMessage = "SuperFlicks cannot be dragged to a different bank or side.";
                     return;
@@ -9277,8 +9290,9 @@ public sealed partial class Playfield
                 if (wasManuallyMoved)
                     destinationTrack = GearState.GetSuperFlickPlacementTrack(_editorDragOriginalTrack) ?? destinationTrack;
 
+                var originalPosition = GearState.Position(_editorDragOriginalTrack);
                 var fixedPosition = GearState.Position(destinationTrack);
-                if (fixedPosition is null ||
+                if (originalPosition is null || fixedPosition is null ||
                     !string.Equals(originalPosition.Value.Side, fixedPosition.Value.Side, StringComparison.OrdinalIgnoreCase) ||
                     !string.Equals(originalPosition.Value.Bank, fixedPosition.Value.Bank, StringComparison.OrdinalIgnoreCase))
                 {
@@ -9526,11 +9540,7 @@ public sealed partial class Playfield
             {
                 if (!item.Event.IsSuperFlick)
                     continue;
-                var originalPosition = GearState.Position(item.Track);
-                var targetPosition = GearState.Position(item.Track + delta);
-                if (originalPosition is null || targetPosition is null ||
-                    !string.Equals(originalPosition.Value.Side, targetPosition.Value.Side, StringComparison.OrdinalIgnoreCase) ||
-                    !string.Equals(originalPosition.Value.Bank, targetPosition.Value.Bank, StringComparison.OrdinalIgnoreCase))
+                if (!IsSuperFlickDragTargetAllowed(item.Event, item.Track, item.Track + delta))
                     return false;
             }
             return true;
