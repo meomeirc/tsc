@@ -551,6 +551,7 @@ local function drawToolbar(state, screenWidth, x, stripY, width, layer)
         local function drawCaptionedChild(index, x, y, w)
             local caption = captionByValue[index]
             local item = childByValue[index]
+            if not item or tostring(item.label or "") == "" then return end
             if caption and caption ~= "" then
                 label(caption, x + 2 * ACTIVE_SCALE, y + rowInset,
                     fontSize("small"), C.muted, nil, (layer or 4) + 3)
@@ -587,12 +588,30 @@ local function drawToolbar(state, screenWidth, x, stripY, width, layer)
         local patternY = firstRowY + rowH + rowGap
         label("PATTERN", innerX + 2 * ACTIVE_SCALE, patternY + rowInset,
             fontSize("small"), C.muted, nil, (layer or 4) + 3)
-        local patternGap = 4 * ACTIVE_SCALE
-        local patternW = (innerW - patternGap * 2) / 3
-        for i, item in ipairs(patterns) do
-            button(item, innerX + (i - 1) * (patternW + patternGap),
-                patternY + rowInset + rowLabelH + rowLabelGap, patternW, childH,
-                { layer = (layer or 4) + 3, text_size = fontSize("body") })
+        local selectorY = patternY + rowInset + rowLabelH + rowLabelGap
+        local selector = state.stutter_pattern_toggle
+        if selector then
+            button(selector, innerX, selectorY, innerW, childH,
+                { layer = (layer or 4) + 4, text_size = fontSize("body") })
+        end
+        if state.stutter_pattern_dropdown_open == true and #patterns > 0 then
+            local optionGap = 3 * ACTIVE_SCALE
+            local optionH = 34 * ACTIVE_SCALE
+            local dropdownW = math.min(innerW, 210 * ACTIVE_SCALE)
+            local dropdownX = innerX + innerW - dropdownW
+            local dropdownY = selectorY + childH + optionGap
+            local dropdownH = #patterns * optionH + (#patterns - 1) * optionGap
+            local panelBottom = menuY + menuH - menuPadding
+            if dropdownY + dropdownH > panelBottom then
+                dropdownY = math.max(menuY + menuPadding, selectorY - dropdownH - optionGap)
+            end
+            draw.rect({ x = dropdownX - 3 * ACTIVE_SCALE, y = dropdownY - 3 * ACTIVE_SCALE,
+                width = dropdownW + 6 * ACTIVE_SCALE, height = dropdownH + 6 * ACTIVE_SCALE,
+                color = C.panel, alpha = 0.98, layer = (layer or 4) + 8 })
+            for i, item in ipairs(patterns) do
+                button(item, dropdownX, dropdownY + (i - 1) * (optionH + optionGap),
+                    dropdownW, optionH, { layer = (layer or 4) + 9, text_size = fontSize("body") })
+            end
         end
 
         local actionY = firstRowY + 5 * (rowH + rowGap)
@@ -1572,14 +1591,19 @@ local function drawMeta(state, w, h, layer)
         draw.rect({ id = "editor_meta_stats_combo", x = fieldX, y = fieldY,
             width = fieldW, height = fieldH, color = C.button, clip = clip, layer = drawLayer })
         local headerBandHeight = 30 * scale
-        draw.text("INTENDED ROUTE ONLY", {
+        local items = item.combo_items or {}
+        local total = math.max(0, num(item.combo_total, 0))
+        local totalText = string.format("%.0f", total)
+        local groupedTotal = totalText:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+        local tag = "TOTAL " .. groupedTotal .. " (INTENDED ROUTE ONLY)"
+        local tagSize = fontSize("small")
+        tag = fittedMeasuredText(tag, math.max(1, fieldW - 16 * scale), tagSize, F.regular)
+        draw.text(tag, {
             x = fieldX + fieldW - 8 * scale, y = fieldY + headerBandHeight * 0.5,
-            size = fontSize("small"), color = C.muted, font = F.regular,
+            size = tagSize, color = C.muted, font = F.regular,
             anchor = "right", clip = clip, layer = drawLayer + 2,
         })
 
-        local items = item.combo_items or {}
-        local total = math.max(0, num(item.combo_total, 0))
         -- Keep the legend colors fixed so each note type has the same meaning
         -- in both the distribution bar and its labels.
         local colors = { "#60A5FA", "#FB923C", "#22B981", "#FACC15", "#A3E635", "#FF4DB8" }

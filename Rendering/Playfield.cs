@@ -739,7 +739,10 @@ public sealed partial class Playfield
         SlowTimeBeats,
         FastTimeBeats,
         RampStartBpm,
-        RampTargetBpm
+        RampTargetBpm,
+        PatternGapBeats,
+        PatternHighBpm,
+        PatternHighTimeBeats
     }
 
     private enum EditorSuperFlickTool
@@ -777,13 +780,20 @@ public sealed partial class Playfield
     private bool _editorStutterInputReplaceOnNextKey;
     private int _editorStutterInputCaretIndex;
     private double _editorStutterPulseIntervalBeats = 0.25;
-    private double _editorStutterSlowBpm = 90.0;
-    private double _editorStutterFastBpm = 180.0;
+    private double _editorStutterSlowBpm = 60.0;
+    private double _editorStutterFastBpm = 120.0;
     private double _editorStutterSlowTimeBeats = 0.5;
     private double _editorStutterFastTimeBeats = 0.125;
     private bool _editorStutterBalanced = true;
     private bool _editorStutterAlternate;
     private bool _editorStutterRamp;
+    private bool _editorStutterPattern;
+    private bool _editorStutterPatternDropdownOpen;
+    private bool _editorPatternEqualSpacing;
+    private bool _editorPatternIncludeHoldEnds;
+    private double _editorPatternGapBeats = 0.25;
+    private double _editorPatternHighBpm = 120.0;
+    private double _editorPatternHighTimeBeats = 0.25;
     private double _editorRampStartBpm = 120.0;
     private double _editorRampTargetBpm = 180.0;
     // Sampling density for the piecewise-constant BPM events used to approximate a ramp.
@@ -1593,7 +1603,7 @@ public sealed partial class Playfield
             // distinguish a deliberately edited chart from a blank placeholder.
             if (ev.RawType == 3 && ev.Tick > 0 && float.IsFinite(ev.Value) && ev.Value > 0f)
                 return true;
-            if (ev.Track == 30 && ev.RawType == 1 && (ev.Attr is 1 or 2 or 3) && ev.Duration > 0)
+            if (ev.Track == 30 && ev.RawType == 1 && (ev.Attr is 1 or 2 or 3 or 20) && ev.Duration > 0)
                 return true;
         }
 
@@ -8279,6 +8289,9 @@ public sealed partial class Playfield
             EditorStutterInputField.FastTimeBeats => _editorStutterFastTimeBeats,
             EditorStutterInputField.RampStartBpm => _editorRampStartBpm,
             EditorStutterInputField.RampTargetBpm => _editorRampTargetBpm,
+            EditorStutterInputField.PatternGapBeats => _editorPatternGapBeats,
+            EditorStutterInputField.PatternHighBpm => _editorPatternHighBpm,
+            EditorStutterInputField.PatternHighTimeBeats => _editorPatternHighTimeBeats,
             _ => 0.0
         };
         _editorStutterInputText = IsEditorBeatValueField(field)
@@ -8299,6 +8312,9 @@ public sealed partial class Playfield
             EditorStutterInputField.FastTimeBeats => "fast phase length in beats",
             EditorStutterInputField.RampStartBpm => "ramp start BPM",
             EditorStutterInputField.RampTargetBpm => "ramp target BPM",
+            EditorStutterInputField.PatternGapBeats => "Note-Driven gap in beats",
+            EditorStutterInputField.PatternHighBpm => "Note-Driven High Speed BPM",
+            EditorStutterInputField.PatternHighTimeBeats => "Note-Driven High-Speed Duration in beats",
             _ => "generator value"
         };
         _statusMessage = IsEditorBeatValueField(field)
@@ -8308,7 +8324,8 @@ public sealed partial class Playfield
 
     private static bool IsEditorBeatValueField(EditorStutterInputField field)
         => field is EditorStutterInputField.PulseIntervalBeats or
-            EditorStutterInputField.SlowTimeBeats or EditorStutterInputField.FastTimeBeats;
+            EditorStutterInputField.SlowTimeBeats or EditorStutterInputField.FastTimeBeats or
+            EditorStutterInputField.PatternGapBeats or EditorStutterInputField.PatternHighTimeBeats;
 
     private static bool TryParseEditorStutterInputValue(EditorStutterInputField field, string text, out double value)
     {
@@ -8353,14 +8370,16 @@ public sealed partial class Playfield
             EditorStutterInputField.FastTimeBeats => _editorStutterFastTimeBeats,
             EditorStutterInputField.RampStartBpm => _editorRampStartBpm,
             EditorStutterInputField.RampTargetBpm => _editorRampTargetBpm,
+            EditorStutterInputField.PatternGapBeats => _editorPatternGapBeats,
+            EditorStutterInputField.PatternHighBpm => _editorPatternHighBpm,
+            EditorStutterInputField.PatternHighTimeBeats => _editorPatternHighTimeBeats,
             _ => 1.0
         };
         if (_editorStutterInputField == field &&
             TryParseEditorStutterInputValue(field, _editorStutterInputText, out var typedValue))
             current = typedValue;
 
-        var isBeatValue = field is EditorStutterInputField.PulseIntervalBeats or
-            EditorStutterInputField.SlowTimeBeats or EditorStutterInputField.FastTimeBeats;
+        var isBeatValue = IsEditorBeatValueField(field);
         var step = isBeatValue ? 0.25 : 1.0;
         var next = current + direction * step;
         next = isBeatValue ? Math.Clamp(next, 0.015625, 256.0) : Math.Clamp(next, 1.0, float.MaxValue);
@@ -8433,9 +8452,12 @@ public sealed partial class Playfield
         {
             EditorStutterInputField.PulseIntervalBeats or
                 EditorStutterInputField.SlowTimeBeats or
-                EditorStutterInputField.FastTimeBeats => value >= 0.015625 && value <= 256.0,
+                EditorStutterInputField.FastTimeBeats or
+                EditorStutterInputField.PatternGapBeats or
+                EditorStutterInputField.PatternHighTimeBeats => value >= 0.015625 && value <= 256.0,
             EditorStutterInputField.SlowBpm or EditorStutterInputField.FastBpm or
-                EditorStutterInputField.RampStartBpm or EditorStutterInputField.RampTargetBpm => value >= 1.0 && value <= float.MaxValue,
+                EditorStutterInputField.RampStartBpm or EditorStutterInputField.RampTargetBpm or
+                EditorStutterInputField.PatternHighBpm => value >= 1.0 && value <= float.MaxValue,
             _ => false
         };
         if (!valid)
@@ -8443,9 +8465,11 @@ public sealed partial class Playfield
             _statusMessage = _editorStutterInputField switch
             {
                 EditorStutterInputField.PulseIntervalBeats => "Pulse interval must be between 1/64 and 256 beats.",
-                EditorStutterInputField.SlowTimeBeats or EditorStutterInputField.FastTimeBeats => "Phase length must be between 1/64 and 256 beats.",
+                EditorStutterInputField.SlowTimeBeats or EditorStutterInputField.FastTimeBeats or
+                    EditorStutterInputField.PatternGapBeats or EditorStutterInputField.PatternHighTimeBeats => "Beat length must be between 1/64 and 256 beats.",
                 EditorStutterInputField.SlowBpm or EditorStutterInputField.FastBpm or
-                    EditorStutterInputField.RampStartBpm or EditorStutterInputField.RampTargetBpm => "BPM must be at least 1 and fit the chart's numeric format.",
+                    EditorStutterInputField.RampStartBpm or EditorStutterInputField.RampTargetBpm or
+                    EditorStutterInputField.PatternHighBpm => "BPM must be at least 1 and fit the chart's numeric format.",
                 _ => "Invalid generator value."
             };
             return false;
@@ -8460,9 +8484,13 @@ public sealed partial class Playfield
             case EditorStutterInputField.FastTimeBeats: _editorStutterFastTimeBeats = value; break;
             case EditorStutterInputField.RampStartBpm: _editorRampStartBpm = value; break;
             case EditorStutterInputField.RampTargetBpm: _editorRampTargetBpm = value; break;
+            case EditorStutterInputField.PatternGapBeats: _editorPatternGapBeats = value; break;
+            case EditorStutterInputField.PatternHighBpm: _editorPatternHighBpm = value; break;
+            case EditorStutterInputField.PatternHighTimeBeats: _editorPatternHighTimeBeats = value; break;
             default: return false;
         }
-        _statusMessage = _editorStutterRamp ? "Ramp setting updated." : "Stutter value updated.";
+        _statusMessage = _editorStutterPattern ? "Note-Driven generator setting updated." :
+            _editorStutterRamp ? "Ramp setting updated." : "Stutter value updated.";
         return true;
     }
 
@@ -8593,6 +8621,30 @@ public sealed partial class Playfield
     private static int GetEditorRampMetadataValue(ChartEvent? ev)
         => ev is null ? 0 : ((ev.Velocity & 0xFF) << 8) | (ev.Pan & 0xFF);
 
+    // Pattern-generator settings are kept as short, non-rendered notes on reserved
+    // track 30. Attributes 21..33 store gap ticks, high-BPM bits, high-speed duration,
+    // spacing mode, restore-BPM bits, source-range bounds, and Include Hold-End.
+    private static bool IsEditorPatternMetadataEvent(ChartEvent ev)
+        => ev.Track == 30 && ev.RawType == 1 && ev.Attr is >= 21 and <= 33;
+
+    private List<ChartEvent> GetEditorPatternMetadataEvents(ChartEvent group)
+        => _chart is null || group.Attr != 20
+            ? new List<ChartEvent>()
+            : _chart.Tracks.SelectMany(track => track.Events).Distinct()
+                .Where(ev => IsEditorPatternMetadataEvent(ev) && ev.Tick == group.Tick)
+                .OrderBy(ev => ev.Attr)
+                .ThenBy(ev => ev.EventIndex)
+                .ToList();
+
+    private ChartEvent? FindEditorPatternMetadata(ChartEvent group, int attr)
+        => GetEditorPatternMetadataEvents(group).FirstOrDefault(ev => ev.Attr == attr);
+
+    private static int GetEditorPatternMetadataValue(ChartEvent? ev)
+        => ev is null ? 0 : ((ev.Velocity & 0xFF) << 8) | (ev.Pan & 0xFF);
+
+    private static uint GetEditorPatternMetadataUInt(ChartEvent? low, ChartEvent? high)
+        => unchecked((uint)GetEditorPatternMetadataValue(low) | ((uint)GetEditorPatternMetadataValue(high) << 16));
+
     private double GetEditorRampRestoreBpm(ChartEvent group)
     {
         if (_chart is null)
@@ -8625,7 +8677,7 @@ public sealed partial class Playfield
         => _chart is null
             ? new List<ChartEvent>()
             : _chart.Tracks.SelectMany(track => track.Events).Distinct()
-                .Where(ev => ev.Track == 30 && ev.RawType == 1 && (ev.Attr is 1 or 2 or 3) && ev.Duration > 0)
+                .Where(ev => ev.Track == 30 && ev.RawType == 1 && (ev.Attr is 1 or 2 or 3 or 20) && ev.Duration > 0)
                 .OrderBy(ev => ev.Tick)
                 .ThenBy(ev => ev.EventIndex)
                 .ToList();
@@ -8727,6 +8779,19 @@ public sealed partial class Playfield
     {
         if (group.Attr == 3)
             return GetEditorRampRestoreBpm(group);
+        if (group.Attr == 20)
+        {
+            var low = FindEditorPatternMetadata(group, 27);
+            var high = FindEditorPatternMetadata(group, 28);
+            if (low is not null && high is not null)
+            {
+                var bits = unchecked((uint)GetEditorPatternMetadataValue(low) |
+                    ((uint)GetEditorPatternMetadataValue(high) << 16));
+                var bpm = BitConverter.Int32BitsToSingle(unchecked((int)bits));
+                if (float.IsFinite(bpm) && bpm >= 1f)
+                    return bpm;
+            }
+        }
 
         var endTick = GetEditorStutterEndTick(group);
         var disabledEndTempo = FindEditorDisabledTempoEndingEvent(group);
@@ -8810,6 +8875,13 @@ public sealed partial class Playfield
         var internalTempos = GetEditorStutterTempoEvents(group, includeEnd: false);
         if (group.Attr == 3)
             return "BPM RAMP LINEAR";
+        if (group.Attr == 20)
+        {
+            var gapTicks = GetEditorPatternMetadataValue(FindEditorPatternMetadata(group, 21));
+            var spacingMode = GetEditorPatternMetadataValue(FindEditorPatternMetadata(group, 26));
+            var gapBeats = gapTicks > 0 ? gapTicks / ticksPerBeat : 0.25;
+            return $"NOTE-DRIVEN {(spacingMode == 0 ? "ADAPTIVE" : "EQUAL")} {FormatEditorBeatFraction(gapBeats)}";
+        }
         if (group.Attr == 1)
         {
             var firstFast = internalTempos.FirstOrDefault(ev => ev.Tick == group.Tick);
@@ -8840,6 +8912,8 @@ public sealed partial class Playfield
         _editorStutterEndTick = endTick;
         _editorStutterAlternate = group.Attr == 2;
         _editorStutterRamp = group.Attr == 3;
+        _editorStutterPattern = group.Attr == 20;
+        _editorStutterPatternDropdownOpen = false;
         _editorStutterStartPlacementPending = false;
         _editorStutterEndPlacementPending = false;
 
@@ -8862,6 +8936,22 @@ public sealed partial class Playfield
             var resolutionMetadata = FindEditorRampMetadata(group, 6);
             _editorRampResolutionIndex = Math.Clamp(resolutionMetadata is null ? 0 : GetEditorRampMetadataValue(resolutionMetadata),
                 0, EditorRampResolutionBeats.Length - 1);
+        }
+        else if (_editorStutterPattern)
+        {
+            var gapTicks = GetEditorPatternMetadataValue(FindEditorPatternMetadata(group, 21));
+            var highBpmBits = GetEditorPatternMetadataUInt(FindEditorPatternMetadata(group, 22), FindEditorPatternMetadata(group, 23));
+            var durationTicks = GetEditorPatternMetadataUInt(FindEditorPatternMetadata(group, 24), FindEditorPatternMetadata(group, 25));
+            var spacingMode = GetEditorPatternMetadataValue(FindEditorPatternMetadata(group, 26));
+            var storedHighBpm = BitConverter.Int32BitsToSingle(unchecked((int)highBpmBits));
+            if (gapTicks > 0)
+                _editorPatternGapBeats = Math.Clamp(gapTicks / ticksPerBeat, 0.015625, 256.0);
+            if (float.IsFinite(storedHighBpm) && storedHighBpm >= 1f)
+                _editorPatternHighBpm = storedHighBpm;
+            if (durationTicks > 0)
+                _editorPatternHighTimeBeats = Math.Clamp(durationTicks / ticksPerBeat, 0.015625, 256.0);
+            _editorPatternEqualSpacing = spacingMode != 0;
+            _editorPatternIncludeHoldEnds = GetEditorPatternMetadataValue(FindEditorPatternMetadata(group, 33)) != 0;
         }
         else if (_editorStutterAlternate)
         {
@@ -8918,9 +9008,12 @@ public sealed partial class Playfield
         _editorSelectedLinkRoot = null;
         _editorSelectedHoldEnd = false;
         ClearEditorMultiSelection();
-        _statusMessage = group.Attr == 3
-            ? $"Selected ramp group at tick {group.Tick}. Edit its settings, apply, delete the group, or ungroup it."
-            : $"Selected stutter group at tick {group.Tick}. Edit its settings, apply, delete the group, or ungroup it.";
+        _statusMessage = group.Attr switch
+        {
+            3 => $"Selected ramp group at tick {group.Tick}. Edit its settings, apply, delete the group, or ungroup it.",
+            20 => $"Selected Note-Driven group at tick {group.Tick}. Edit its settings, apply, delete the group, or ungroup it.",
+            _ => $"Selected stutter group at tick {group.Tick}. Edit its settings, apply, delete the group, or ungroup it."
+        };
         return true;
     }
 
@@ -8932,8 +9025,8 @@ public sealed partial class Playfield
         return _chart.Tracks.SelectMany(track => track.Events).Distinct()
             .Where(ev =>
             {
-                var isRampMetadata = IsEditorRampMetadataEvent(ev);
-                var isStutterGroup = ev.RawType == 1 && ev.Track == 30 && (ev.Attr is 1 or 2 or 3) && ev.Duration > 0;
+                var isRampMetadata = IsEditorRampMetadataEvent(ev) || IsEditorPatternMetadataEvent(ev);
+                var isStutterGroup = ev.RawType == 1 && ev.Track == 30 && (ev.Attr is 1 or 2 or 3 or 20) && ev.Duration > 0;
                 var endTick = isRampMetadata ? ev.Tick : isStutterGroup ? (long)ev.Tick + ev.Duration : ev.EndTick;
                 return !ReferenceEquals(ev, excludedEvent) && ev.RawType != 30 &&
                     (ev.Tick > targetTick || (!isRampMetadata && ev.RawType == 1 && ev.Duration > 6 && endTick > targetTick));
@@ -8942,8 +9035,8 @@ public sealed partial class Playfield
             {
                 // Track 30 group Duration is a half-open group span. Ramp metadata
                 // also uses Duration as a stored value, not as a note length.
-                var isRampMetadata = IsEditorRampMetadataEvent(ev);
-                var isStutterGroup = ev.RawType == 1 && ev.Track == 30 && (ev.Attr is 1 or 2 or 3) && ev.Duration > 0;
+                var isRampMetadata = IsEditorRampMetadataEvent(ev) || IsEditorPatternMetadataEvent(ev);
+                var isStutterGroup = ev.RawType == 1 && ev.Track == 30 && (ev.Attr is 1 or 2 or 3 or 20) && ev.Duration > 0;
                 var adjustedEndTick = isRampMetadata
                     ? ev.Tick
                     : isStutterGroup
@@ -9018,6 +9111,15 @@ public sealed partial class Playfield
         if (_chart is null)
             return;
 
+        var generatorMetadata = timelinePoints.Select(point => point.Event)
+            .Where(ev => ev.Track == 30 && ev.RawType == 1 && ev.Duration > 0 && ev.Attr is 3 or 20)
+            .Distinct()
+            .Select(group => (Group: group, Metadata: group.Attr == 20
+                ? GetEditorPatternMetadataEvents(group)
+                : GetEditorRampMetadataEvents(group)))
+            .Where(item => item.Metadata.Count > 0)
+            .ToList();
+
         // Keep the existing edge relationships during the remap. Re-rounding each
         // endpoint independently can make a segment one tick too short, which causes
         // LinkBuilder to disconnect it from the following point.
@@ -9062,7 +9164,7 @@ public sealed partial class Playfield
             point.Event.Tick = newTick;
             var isRampMetadata = IsEditorRampMetadataEvent(point.Event);
             var isStutterGroup = point.Event.RawType == 1 && point.Event.Track == 30 &&
-                (point.Event.Attr is 1 or 2 or 3) && point.Event.Duration > 0;
+                (point.Event.Attr is 1 or 2 or 3 or 20) && point.Event.Duration > 0;
             if (!isRampMetadata && point.Event.RawType == 1 && (point.Event.Duration > 6 || isStutterGroup) && point.OldEndTick > targetTick)
                 point.Event.Duration = Math.Max(1, newEndTick - newTick);
         }
@@ -9080,6 +9182,11 @@ public sealed partial class Playfield
             head.Duration = Math.Max(6, tail.Tick - head.Tick);
         }
 
+        foreach (var (group, metadataEvents) in generatorMetadata)
+        {
+            foreach (var metadataEvent in metadataEvents)
+                metadataEvent.Tick = group.Tick;
+        }
         RebuildChartTempoEventsFromTracks();
     }
 
@@ -9091,6 +9198,14 @@ public sealed partial class Playfield
         if (_chart is null)
             return;
 
+        var generatorMetadata = timelinePoints.Select(point => point.Event)
+            .Where(ev => ev.Track == 30 && ev.RawType == 1 && ev.Duration > 0 && ev.Attr is 3 or 20)
+            .Distinct()
+            .Select(group => (Group: group, Metadata: group.Attr == 20
+                ? GetEditorPatternMetadataEvents(group)
+                : GetEditorRampMetadataEvents(group)))
+            .Where(item => item.Metadata.Count > 0)
+            .ToList();
         var presentEvents = _chart.Tracks.SelectMany(track => track.Events).ToHashSet();
         var futureTempoPoints = timelinePoints
             .Where(point => point.Event.RawType == 3 && point.OldTick > targetTick && presentEvents.Contains(point.Event))
@@ -9153,7 +9268,7 @@ public sealed partial class Playfield
             point.Event.Tick = newTick;
             var isRampMetadata = IsEditorRampMetadataEvent(point.Event);
             var isStutterGroup = point.Event.RawType == 1 && point.Event.Track == 30 &&
-                (point.Event.Attr is 1 or 2 or 3) && point.Event.Duration > 0;
+                (point.Event.Attr is 1 or 2 or 3 or 20) && point.Event.Duration > 0;
             if (!isRampMetadata && point.Event.RawType == 1 && (point.Event.Duration > 6 || isStutterGroup) && point.OldEndTick > targetTick)
                 point.Event.Duration = Math.Max(1, newEndTick - newTick);
         }
@@ -9167,11 +9282,703 @@ public sealed partial class Playfield
                 continue;
             head.Duration = Math.Max(6, tail.Tick - head.Tick);
         }
+        foreach (var (group, metadataEvents) in generatorMetadata)
+        {
+            foreach (var metadataEvent in metadataEvents)
+                metadataEvent.Tick = group.Tick;
+        }
         RebuildChartTempoEventsFromTracks();
+    }
+
+    private void GenerateEditorPatternStutter()
+    {
+        if (!_chartEditorMode || _chart is null || _tempo is null)
+        {
+            _statusMessage = "Note-driven generation is available only while editing a chart.";
+            return;
+        }
+        if (_editorStutterInputField != EditorStutterInputField.None)
+        {
+            _statusMessage = "Press Enter or Escape to finish the current generator value edit first.";
+            return;
+        }
+        if (_editorStutterStartPlacementPending || _editorStutterEndPlacementPending)
+        {
+            _statusMessage = "Finish or cancel the pending Note-Driven boundary placement first.";
+            return;
+        }
+        if (_editorStutterStartTick < 0 || _editorStutterEndTick <= _editorStutterStartTick)
+        {
+            _statusMessage = "Set a valid start and end tick before generating the note-driven tempo effect.";
+            return;
+        }
+
+        var ticksPerBeat = _tempo.TicksPerBeat;
+        if (!double.IsFinite(ticksPerBeat) || ticksPerBeat <= 0)
+        {
+            _statusMessage = "Note-driven generation cancelled: the chart tick grid is invalid.";
+            return;
+        }
+
+        var editingGroup = _editorStutterEditingGroup;
+        if (editingGroup is not null && !GetEditorStutterGroups().Contains(editingGroup))
+        {
+            editingGroup = null;
+            _editorStutterEditingGroup = null;
+        }
+        if (editingGroup is not null && editingGroup.Attr != 20)
+        {
+            _statusMessage = "Delete the existing Pulse, Alternate, or Ramp group before generating Note-Driven; it also stores a remapped note grid.";
+            return;
+        }
+        if (editingGroup is not null && IsEditorStutterEndingTempoOverridden(editingGroup))
+        {
+            _statusMessage = "This generator has an overriding tempo at its ending tick. Remove that override before editing it.";
+            return;
+        }
+
+        var oldTempo = _tempo;
+        var outputStartTick = Math.Max(0, _editorStutterStartTick);
+        var oldGroupEndTick = editingGroup is null ? -1 : GetEditorStutterEndTick(editingGroup);
+        var currentSourceRangeStart = editingGroup?.Tick ?? outputStartTick;
+        var currentSourceRangeEnd = editingGroup is null ? _editorStutterEndTick : oldGroupEndTick;
+        if (currentSourceRangeEnd <= currentSourceRangeStart)
+        {
+            _statusMessage = "Note-driven generation cancelled: the source range is empty.";
+            return;
+        }
+
+        var oldGroupTempoEvents = editingGroup is null
+            ? new List<ChartEvent>()
+            : GetEditorStutterTempoEvents(editingGroup, includeEnd: true).ToList();
+        var oldGroupTempoSet = oldGroupTempoEvents.ToHashSet();
+        var oldPatternMetadataEvents = editingGroup is null
+            ? new List<ChartEvent>()
+            : GetEditorPatternMetadataEvents(editingGroup).ToList();
+        var oldRampMetadataEvents = editingGroup is null
+            ? new List<ChartEvent>()
+            : GetEditorRampMetadataEvents(editingGroup).ToList();
+        var restoreBpm = editingGroup is not null
+            ? GetEditorStutterBaseBpm(editingGroup)
+            : oldTempo.BpmAt(outputStartTick);
+        if (!double.IsFinite(restoreBpm) || restoreBpm < 1.0 || restoreBpm > float.MaxValue ||
+            !double.IsFinite(_editorPatternHighBpm) || _editorPatternHighBpm < 1.0 || _editorPatternHighBpm > float.MaxValue)
+        {
+            _statusMessage = "Note-Driven BPM values must be at least 1 and fit the chart's numeric format.";
+            return;
+        }
+
+        var gapTicksDouble = Math.Round(_editorPatternGapBeats * ticksPerBeat, MidpointRounding.AwayFromZero);
+        var highDurationTicksDouble = Math.Round(_editorPatternHighTimeBeats * ticksPerBeat, MidpointRounding.AwayFromZero);
+        if (!double.IsFinite(gapTicksDouble) || gapTicksDouble < 1 || gapTicksDouble > ushort.MaxValue ||
+            !double.IsFinite(highDurationTicksDouble) || highDurationTicksDouble < 1 || highDurationTicksDouble > int.MaxValue)
+        {
+            _statusMessage = "Note-Driven gap and high-speed duration must each be at least one chart tick.";
+            return;
+        }
+        var gapTicks = (int)gapTicksDouble;
+        var highDurationTicks = (int)highDurationTicksDouble;
+
+        var isEditingPattern = editingGroup?.Attr == 20;
+        var sourceOriginTick = currentSourceRangeStart;
+        var sourceEndTick = currentSourceRangeEnd;
+        if (isEditingPattern)
+        {
+            var sourceOriginLow = FindEditorPatternMetadata(editingGroup!, 31);
+            var sourceOriginHigh = FindEditorPatternMetadata(editingGroup!, 32);
+            var sourceEndLow = FindEditorPatternMetadata(editingGroup!, 29);
+            var sourceEndHigh = FindEditorPatternMetadata(editingGroup!, 30);
+            var storedOrigin = GetEditorPatternMetadataUInt(sourceOriginLow, sourceOriginHigh);
+            var storedEnd = GetEditorPatternMetadataUInt(sourceEndLow, sourceEndHigh);
+            if (sourceOriginLow is not null && sourceOriginHigh is not null && storedOrigin <= int.MaxValue)
+                sourceOriginTick = (int)storedOrigin;
+            if (sourceEndLow is not null && sourceEndHigh is not null &&
+                storedEnd <= int.MaxValue && storedEnd > sourceOriginTick)
+                sourceEndTick = (int)storedEnd;
+        }
+
+        var originSeconds = oldTempo.TickToSeconds(currentSourceRangeStart);
+        var requestedEndSeconds = oldTempo.TickToSeconds(currentSourceRangeEnd);
+        if (!double.IsFinite(originSeconds) || !double.IsFinite(requestedEndSeconds) || requestedEndSeconds <= originSeconds)
+        {
+            _statusMessage = "Note-driven generation cancelled: the selected range has invalid playback timing.";
+            return;
+        }
+
+        double GetSourceTick(int currentTick)
+        {
+            if (!isEditingPattern)
+                return currentTick;
+            var seconds = oldTempo.TickToSeconds(currentTick);
+            return sourceOriginTick + (seconds - originSeconds) * restoreBpm * ticksPerBeat / 60.0;
+        }
+
+        double GetSourceTickAtSeconds(double seconds)
+            => isEditingPattern
+                ? sourceOriginTick + (seconds - originSeconds) * restoreBpm * ticksPerBeat / 60.0
+                : currentSourceRangeStart + (seconds - originSeconds) * ticksPerBeat * restoreBpm / 60.0;
+
+        var sourceEndFromTime = GetSourceTickAtSeconds(requestedEndSeconds);
+        if (!double.IsFinite(sourceEndFromTime) || sourceEndFromTime <= sourceOriginTick)
+        {
+            _statusMessage = "Note-driven generation cancelled: the selected end is before the source range.";
+            return;
+        }
+        if (!isEditingPattern)
+            sourceEndTick = currentSourceRangeEnd;
+        else
+            sourceEndTick = (int)Math.Clamp(Math.Round(sourceEndFromTime, MidpointRounding.AwayFromZero),
+                sourceOriginTick + 1.0, int.MaxValue);
+
+        var allPlayableNotes = _chart.Tracks.SelectMany(track => track.Events).Distinct()
+            .Where(ev => ev.RawType == 1 && ev.Kind == "Note" && ev.Track is >= 0 and <= 15 &&
+                ev.NoteType != NoteType.End)
+            .ToList();
+        var patternNotes = allPlayableNotes
+            .Where(ev => ev.Tick >= currentSourceRangeStart && ev.Tick <= currentSourceRangeEnd)
+            .ToList();
+
+        var noteRecords = patternNotes.Select(ev =>
+        {
+            var seconds = oldTempo.TickToSeconds(ev.Tick);
+            var sourceTick = GetSourceTick(ev.Tick);
+            var roundedSourceTick = (int)Math.Clamp(Math.Round(sourceTick, MidpointRounding.AwayFromZero),
+                sourceOriginTick, int.MaxValue);
+            return (Event: ev, Seconds: seconds, SourceTick: roundedSourceTick);
+        }).ToList();
+
+        // Optional hold endpoints participate in the pattern exactly like another
+        // note position. They are anchors only; the existing duration/link data is
+        // mapped through the same piecewise tick map below, preserving its hit time.
+        var anchorRecords = noteRecords
+            .Select(record => (record.SourceTick, record.Seconds))
+            .ToList();
+        var holdEndRecords = new List<(ChartEvent Event, int EndTick)>();
+        if (_editorPatternIncludeHoldEnds)
+        {
+            var seenHoldEndEvents = new HashSet<ChartEvent>();
+            void AddHoldEndAnchor(ChartEvent holdEvent, int holdEndTick)
+            {
+                if (holdEndTick <= holdEvent.Tick || holdEndTick < currentSourceRangeStart ||
+                    holdEndTick > currentSourceRangeEnd || !seenHoldEndEvents.Add(holdEvent))
+                    return;
+
+                var seconds = oldTempo.TickToSeconds(holdEndTick);
+                var sourceTick = GetSourceTick(holdEndTick);
+                if (!double.IsFinite(seconds) || !double.IsFinite(sourceTick))
+                    return;
+                var roundedSourceTick = (int)Math.Clamp(
+                    Math.Round(sourceTick, MidpointRounding.AwayFromZero), sourceOriginTick, int.MaxValue);
+                anchorRecords.Add((roundedSourceTick, seconds));
+                holdEndRecords.Add((holdEvent, holdEndTick));
+            }
+
+            // Search the whole chart, not only note heads inside the range. A hold
+            // can begin before the selected range and still end inside it; its end
+            // must be included and remapped while its already-played head stays put.
+            foreach (var ev in allPlayableNotes)
+            {
+                // Reuse the editor's canonical body-end calculation. For link
+                // segments, this resolves the next connection point; for terminal
+                // holds, it resolves the explicit duration endpoint. Connection
+                // points already present as note heads naturally deduplicate below.
+                var holdEndTick = GetEditorNoteHitEndTick(ev);
+                if (holdEndTick > ev.Tick)
+                    AddHoldEndAnchor(ev, holdEndTick);
+            }
+        }
+
+        var anchors = anchorRecords
+            .GroupBy(record => record.SourceTick)
+            .Select(group => (SourceTick: group.Key, Seconds: group.Min(record => record.Seconds)))
+            .OrderBy(anchor => anchor.SourceTick)
+            .ToList();
+        if (anchors.Count == 0 || anchors[0].SourceTick < sourceOriginTick || sourceEndTick < anchors[^1].SourceTick)
+        {
+            _statusMessage = _editorPatternIncludeHoldEnds
+                ? "Note-Driven generation cancelled: no note or included hold-end positions were found inside the selected range."
+                : "Note-Driven generation cancelled: no playable notes were found inside the selected range.";
+            return;
+        }
+
+        var mappedAnchors = new List<(int SourceTick, int OutputTick, double Seconds)>(anchors.Count);
+        var firstOffset = anchors[0].SourceTick - sourceOriginTick;
+        var firstOutputTickLong = (long)outputStartTick + firstOffset;
+        if (firstOutputTickLong > int.MaxValue)
+        {
+            _statusMessage = "Note-driven generation cancelled: the mapped start exceeds the chart tick range.";
+            return;
+        }
+        mappedAnchors.Add((anchors[0].SourceTick, (int)firstOutputTickLong, anchors[0].Seconds));
+        for (var index = 1; index < anchors.Count; index++)
+        {
+            var sourceGap = anchors[index].SourceTick - anchors[index - 1].SourceTick;
+            if (sourceGap <= 0)
+                continue;
+            var mappedGap = _editorPatternEqualSpacing ? gapTicks : Math.Min(sourceGap, gapTicks);
+            var nextOutput = (long)mappedAnchors[^1].OutputTick + mappedGap;
+            if (nextOutput > int.MaxValue)
+            {
+                _statusMessage = "Note-driven generation cancelled: the mapped note range exceeds the chart tick range.";
+                return;
+            }
+            mappedAnchors.Add((anchors[index].SourceTick, (int)nextOutput, anchors[index].Seconds));
+        }
+        if (mappedAnchors.Count == 0)
+        {
+            _statusMessage = "Note-driven generation cancelled: no distinct note positions were found.";
+            return;
+        }
+
+        int MapSourceTick(int sourceTick)
+        {
+            if (sourceTick <= mappedAnchors[0].SourceTick)
+                return (int)Math.Clamp((long)mappedAnchors[0].OutputTick + sourceTick - mappedAnchors[0].SourceTick, 0L, int.MaxValue);
+            if (sourceTick >= mappedAnchors[^1].SourceTick)
+                return (int)Math.Clamp((long)mappedAnchors[^1].OutputTick + sourceTick - mappedAnchors[^1].SourceTick, 0L, int.MaxValue);
+            for (var index = 1; index < mappedAnchors.Count; index++)
+            {
+                var left = mappedAnchors[index - 1];
+                var right = mappedAnchors[index];
+                if (sourceTick > right.SourceTick)
+                    continue;
+                var sourceSpan = right.SourceTick - left.SourceTick;
+                var outputSpan = right.OutputTick - left.OutputTick;
+                var progress = (sourceTick - left.SourceTick) / (double)sourceSpan;
+                return (int)Math.Clamp(Math.Round(left.OutputTick + outputSpan * progress, MidpointRounding.AwayFromZero),
+                    left.OutputTick, right.OutputTick);
+            }
+            return mappedAnchors[^1].OutputTick;
+        }
+
+        var mappedEndTick = MapSourceTick(sourceEndTick);
+        var outputDurationLong = (long)mappedEndTick - outputStartTick;
+        if (mappedEndTick < mappedAnchors[^1].OutputTick || outputDurationLong < 1 || outputDurationLong > ushort.MaxValue)
+        {
+            _statusMessage = "Note-driven generation cancelled: the mapped range must fit a 16-bit generator duration and contain a positive span.";
+            return;
+        }
+
+        var otherGroups = GetEditorStutterGroups().Where(group => !ReferenceEquals(group, editingGroup)).ToList();
+        var overlappingGroup = otherGroups.FirstOrDefault(group =>
+            group.Tick < mappedEndTick && GetEditorStutterEndTick(group) > outputStartTick);
+        if (overlappingGroup is not null)
+        {
+            _statusMessage = $"Note-Driven generator not applied: its mapped range overlaps the generator at tick {overlappingGroup.Tick}.";
+            return;
+        }
+
+        var groupEndingAtNewStart = otherGroups.FirstOrDefault(group => GetEditorStutterEndTick(group) == outputStartTick);
+        var groupStartingAtNewEnd = otherGroups.FirstOrDefault(group => group.Tick == mappedEndTick);
+        var startBoundaryTempo = groupEndingAtNewStart is null ? null :
+            GetEditorStutterTempoEvents(groupEndingAtNewStart, includeEnd: true)
+                .FirstOrDefault(ev => ev.Tick == outputStartTick && ev.RawType == 3);
+        var endBoundaryTempo = groupStartingAtNewEnd is null ? null :
+            GetEditorStutterTempoEvents(groupStartingAtNewEnd, includeEnd: false)
+                .FirstOrDefault(ev => ev.Tick == mappedEndTick && ev.RawType == 3);
+        var allTempoEvents = _chart.Tracks.SelectMany(track => track.Events)
+            .Where(ev => ev.RawType == 3).Distinct().ToList();
+        var sourceRangeHasFollowingGroup = GetEditorStutterGroups().Any(group =>
+            !ReferenceEquals(group, editingGroup) && group.Tick == currentSourceRangeEnd);
+        var conflictingSourceTempo = allTempoEvents.FirstOrDefault(ev =>
+            ev.Tick >= currentSourceRangeStart && ev.Tick <= currentSourceRangeEnd &&
+            !oldGroupTempoSet.Contains(ev) && ev.Tick != currentSourceRangeStart &&
+            !(sourceRangeHasFollowingGroup && ev.Tick == currentSourceRangeEnd));
+        if (conflictingSourceTempo is not null)
+        {
+            _statusMessage = $"Note-Driven generator not applied: an existing tempo change is at source tick {conflictingSourceTempo.Tick} inside the selected range. Split the range at that tempo change first.";
+            return;
+        }
+        var conflictingTempo = allTempoEvents.FirstOrDefault(ev =>
+            ev.Tick >= outputStartTick && ev.Tick <= mappedEndTick &&
+            !(outputStartTick == 0 && ev.Tick == 0) && !oldGroupTempoSet.Contains(ev) &&
+            !ReferenceEquals(ev, startBoundaryTempo) && !ReferenceEquals(ev, endBoundaryTempo));
+        if (conflictingTempo is not null)
+        {
+            _statusMessage = $"Note-Driven generator not applied: an existing tempo change is at tick {conflictingTempo.Tick} in the mapped range. Move it or edit that generator first.";
+            return;
+        }
+
+        var timelinePoints = _editorAutoAdjustBpm
+            ? CaptureEditorTimelinePoints(oldTempo, Math.Max(0, currentSourceRangeEnd), editingGroup)
+                .Where(point => !oldGroupTempoSet.Contains(point.Event) &&
+                    !oldPatternMetadataEvents.Contains(point.Event) &&
+                    !oldRampMetadataEvents.Contains(point.Event) &&
+                    !patternNotes.Contains(point.Event))
+                .ToList()
+            : new List<EditorTimelinePoint>();
+        var undoSnapshot = CaptureEditorChartSnapshot();
+        if (undoSnapshot is null)
+        {
+            _statusMessage = "Note-driven generation cancelled: could not capture an undo snapshot.";
+            return;
+        }
+
+        // A type-30 marker at the old end belongs to a preceding generator's
+        // disabled endpoint backup when another group starts there. Remove that
+        // stale backup while resizing/rebuilding this group; a new one is written
+        // below only if the rebuilt range still shares an endpoint.
+        if (editingGroup is not null &&
+            otherGroups.Any(group => group.Tick == oldGroupEndTick) &&
+            FindEditorDisabledTempoEndingEvent(editingGroup) is not null)
+            RemoveEditorDisabledTempoEndingEvent(editingGroup);
+
+        if (groupEndingAtNewStart is not null)
+        {
+            var priorEnding = GetEditorStutterTempoEvents(groupEndingAtNewStart, includeEnd: true)
+                .FirstOrDefault(ev => ev.Tick == outputStartTick && ev.RawType == 3);
+            if (priorEnding is not null)
+            {
+                priorEnding.RawType = 30;
+                priorEnding.Kind = "DisabledTempo";
+                priorEnding.TypeIndex = -1;
+            }
+        }
+        foreach (var metadataEvent in oldPatternMetadataEvents.Concat(oldRampMetadataEvents).Distinct())
+        {
+            foreach (var track in _chart.Tracks)
+                track.Events.Remove(metadataEvent);
+            _chart.Events.Remove(metadataEvent);
+        }
+        foreach (var tempoEvent in oldGroupTempoEvents)
+        {
+            if (tempoEvent.Tick == 0)
+                continue;
+            foreach (var track in _chart.Tracks)
+                track.Events.Remove(tempoEvent);
+            _chart.Events.Remove(tempoEvent);
+        }
+        if (editingGroup is not null && oldGroupTempoEvents.Any(ev => ev.Tick == 0))
+        {
+            _chart.InitialTempo = restoreBpm;
+            foreach (var tickZeroTempo in _chart.Tracks.SelectMany(track => track.Events)
+                         .Where(ev => ev.RawType == 3 && ev.Tick == 0))
+                tickZeroTempo.Value = (float)restoreBpm;
+        }
+
+        // Remap every playable note and its long-note endpoint through the same
+        // piecewise map. The BPM profile below then makes the new tick positions
+        // land at exactly the old note timestamps.
+        var remappedNoteEvents = noteRecords.Select(record => record.Event).ToHashSet();
+        foreach (var record in noteRecords)
+        {
+            var ev = record.Event;
+            var oldEndTick = ev.Duration > 6 ? ev.EndTick : ev.Tick;
+            var oldEndSeconds = oldTempo.TickToSeconds(oldEndTick);
+            var sourceEnd = isEditingPattern ? GetSourceTickAtSeconds(oldEndSeconds) : oldEndTick;
+            var roundedSourceEnd = (int)Math.Clamp(Math.Round(sourceEnd, MidpointRounding.AwayFromZero),
+                sourceOriginTick, int.MaxValue);
+            var newTick = MapSourceTick(record.SourceTick);
+            ev.Tick = newTick;
+            if (record.Event.Duration > 6)
+            {
+                var newEndTick = Math.Max(newTick + 1, MapSourceTick(roundedSourceEnd));
+                ev.Duration = Math.Max(1, newEndTick - newTick);
+            }
+        }
+        foreach (var holdEnd in holdEndRecords)
+        {
+            if (remappedNoteEvents.Contains(holdEnd.Event))
+                continue;
+
+            var sourceEnd = GetSourceTick(holdEnd.EndTick);
+            var roundedSourceEnd = (int)Math.Clamp(
+                Math.Round(sourceEnd, MidpointRounding.AwayFromZero), sourceOriginTick, int.MaxValue);
+            var mappedHoldEndTick = MapSourceTick(roundedSourceEnd);
+            if (mappedHoldEndTick <= holdEnd.Event.Tick)
+            {
+                _statusMessage = "Note-Driven generation cancelled: an included hold end would move to or before its note head.";
+                RestoreEditorChartSnapshot(undoSnapshot);
+                RefreshAfterEditorMutation();
+                return;
+            }
+            holdEnd.Event.Duration = mappedHoldEndTick - holdEnd.Event.Tick;
+        }
+        foreach (var allNoteEvent in _chart.Tracks.SelectMany(track => track.Events).Distinct()
+                     .Where(ev => ev.RawType == 1 && ev.Kind == "Note" && ev.Track is >= 0 and <= 15 &&
+                         ev.NoteType == NoteType.End && ev.Tick >= currentSourceRangeStart && ev.Tick <= currentSourceRangeEnd))
+        {
+            var sourceTick = (int)Math.Clamp(Math.Round(GetSourceTick(allNoteEvent.Tick), MidpointRounding.AwayFromZero),
+                sourceOriginTick, int.MaxValue);
+            allNoteEvent.Tick = MapSourceTick(sourceTick);
+        }
+        var remainingEvents = _chart.Tracks.SelectMany(track => track.Events).ToHashSet();
+        foreach (var link in _chart.Links)
+        {
+            if (remainingEvents.Contains(link.Head) && remainingEvents.Contains(link.Tail))
+                link.Head.Duration = Math.Max(6, link.Tail.Tick - link.Head.Tick);
+        }
+
+        var tempoTrackIndex = allTempoEvents.FirstOrDefault()?.Track ?? 0;
+        var tempoTrack = _chart.FindTrack(tempoTrackIndex);
+        if (tempoTrack is null)
+        {
+            tempoTrack = new ChartTrack { TrackIndex = tempoTrackIndex };
+            _chart.Tracks.Add(tempoTrack);
+        }
+        _chart.AresTrackCount = Math.Max(_chart.AresTrackCount, 31);
+        var createdTempoEvents = new Dictionary<int, ChartEvent>();
+        var lastGeneratedBpm = restoreBpm;
+        void AddPatternTempo(int tick, double bpm)
+        {
+            if (!double.IsFinite(bpm) || bpm < 1.0 || bpm > float.MaxValue)
+                throw new InvalidOperationException("A generated pattern BPM is outside the chart's numeric range.");
+            if (createdTempoEvents.TryGetValue(tick, out var existing))
+            {
+                existing.Value = (float)bpm;
+                lastGeneratedBpm = bpm;
+                return;
+            }
+            var nextEventIndex = tempoTrack.Events.Count == 0 ? 0 : tempoTrack.Events.Max(ev => ev.EventIndex) + 1;
+            var tempoEvent = new ChartEvent
+            {
+                Tick = tick,
+                Track = tempoTrack.TrackIndex,
+                RawType = 3,
+                TypeIndex = -1,
+                EventIndex = nextEventIndex,
+                Kind = "Tempo",
+                Value = (float)bpm
+            };
+            tempoTrack.Events.Add(tempoEvent);
+            _chart.Events.Add(tempoEvent);
+            createdTempoEvents.Add(tick, tempoEvent);
+            lastGeneratedBpm = bpm;
+            if (tick == 0)
+            {
+                _chart.InitialTempo = bpm;
+                foreach (var tickZeroTempo in _chart.Tracks.SelectMany(track => track.Events)
+                             .Where(ev => ev.RawType == 3 && ev.Tick == 0))
+                    tickZeroTempo.Value = (float)bpm;
+            }
+        }
+
+        var highestGeneratedBpm = _editorPatternHighBpm;
+        var uncappedIntervals = 0;
+        void AddTempoProfile(int fromTick, int toTick, double fromSeconds, double toSeconds,
+            bool applyEffect, bool denseEqualSpacing = false)
+        {
+            var spanTicks = toTick - fromTick;
+            var spanSeconds = toSeconds - fromSeconds;
+            if (spanTicks <= 0 || !double.IsFinite(spanSeconds) || spanSeconds <= 0)
+                return;
+            var effectiveBpm = spanTicks / ticksPerBeat * 60.0 / spanSeconds;
+            if (!double.IsFinite(effectiveBpm) || effectiveBpm < 1.0 || effectiveBpm > float.MaxValue)
+                throw new InvalidOperationException("The hit-time-preserving BPM exceeds the chart's numeric range.");
+
+            if (!applyEffect)
+            {
+                // Adaptive intervals at or below the configured gap are already
+                // authored at the desired density. Keep them free of generated BPM
+                // points, except when returning from a preceding slowdown/high phase.
+                if (Math.Abs(lastGeneratedBpm - restoreBpm) > 0.01)
+                    AddPatternTempo(fromTick, restoreBpm);
+                highestGeneratedBpm = Math.Max(highestGeneratedBpm, effectiveBpm);
+                return;
+            }
+
+            // The intended motion is a slowdown immediately after the note, followed
+            // by the configured High Speed near the next note.
+            var highTicks = Math.Min(highDurationTicks, Math.Max(1, spanTicks - 1));
+            var slowTicks = spanTicks - highTicks;
+            var highSeconds = highTicks / ticksPerBeat * 60.0 / _editorPatternHighBpm;
+            var slowSeconds = spanSeconds - highSeconds;
+            if (slowTicks > 0 && slowSeconds > 0)
+            {
+                var slowBpm = slowTicks / ticksPerBeat * 60.0 / slowSeconds;
+                if (double.IsFinite(slowBpm) && slowBpm >= 1.0 && slowBpm < _editorPatternHighBpm)
+                {
+                    AddPatternTempo(fromTick, slowBpm);
+                    AddPatternTempo(fromTick + slowTicks, _editorPatternHighBpm);
+                    highestGeneratedBpm = Math.Max(highestGeneratedBpm, _editorPatternHighBpm);
+                    return;
+                }
+            }
+
+            // Some remapped intervals cannot fit both phases at the requested High
+            // Speed. Use the exact average BPM instead of changing either hit time.
+            // In Equal mode this is deliberately uncapped for denser source intervals:
+            // snapping them to the larger visual gap can require a higher BPM.
+            AddPatternTempo(fromTick, effectiveBpm);
+            highestGeneratedBpm = Math.Max(highestGeneratedBpm, effectiveBpm);
+            if (denseEqualSpacing && effectiveBpm > _editorPatternHighBpm + 0.01)
+                uncappedIntervals++;
+        }
+
+        try
+        {
+            // Establish the underlying chart BPM at the generator boundary. Later
+            // adaptive intervals can then remain event-free unless a reset is needed.
+            AddPatternTempo(outputStartTick, restoreBpm);
+            var firstAnchor = mappedAnchors[0];
+            var firstPrefixTicks = firstAnchor.OutputTick - outputStartTick;
+            if (firstPrefixTicks > 0)
+                AddTempoProfile(outputStartTick, firstAnchor.OutputTick, originSeconds, firstAnchor.Seconds, applyEffect: false);
+
+            for (var index = 0; index + 1 < mappedAnchors.Count; index++)
+            {
+                var current = mappedAnchors[index];
+                var next = mappedAnchors[index + 1];
+                var originalGap = next.SourceTick - current.SourceTick;
+                var outputGap = next.OutputTick - current.OutputTick;
+                var shouldStutter = _editorPatternEqualSpacing || originalGap > gapTicks;
+                AddTempoProfile(current.OutputTick, next.OutputTick, current.Seconds, next.Seconds,
+                    shouldStutter, denseEqualSpacing: _editorPatternEqualSpacing && originalGap < gapTicks);
+            }
+
+            var lastAnchor = mappedAnchors[^1];
+            if (mappedEndTick > lastAnchor.OutputTick)
+                AddTempoProfile(lastAnchor.OutputTick, mappedEndTick, lastAnchor.Seconds, requestedEndSeconds,
+                    applyEffect: _editorPatternEqualSpacing || sourceEndTick - lastAnchor.SourceTick > gapTicks);
+            AddPatternTempo(mappedEndTick, restoreBpm);
+        }
+        catch (InvalidOperationException exception)
+        {
+            _statusMessage = "Note-Driven generation cancelled: " + exception.Message;
+            // The chart has already been mutated. Restore the snapshot before returning.
+            RestoreEditorChartSnapshot(undoSnapshot);
+            RefreshAfterEditorMutation();
+            return;
+        }
+
+        ChartEvent groupEvent;
+        if (editingGroup is not null)
+        {
+            groupEvent = editingGroup;
+            groupEvent.Tick = outputStartTick;
+            groupEvent.Track = 30;
+            groupEvent.RawType = 1;
+            groupEvent.Attr = 20;
+            groupEvent.Duration = (int)outputDurationLong;
+            groupEvent.NoteType = NoteType.Single;
+            groupEvent.Kind = "Note";
+        }
+        else
+        {
+            var groupTrack = _chart.FindTrack(30);
+            if (groupTrack is null)
+            {
+                groupTrack = new ChartTrack { TrackIndex = 30 };
+                _chart.Tracks.Add(groupTrack);
+            }
+            groupEvent = new ChartEvent
+            {
+                Tick = outputStartTick,
+                Track = 30,
+                Attr = 20,
+                RawType = 1,
+                TypeIndex = -1,
+                Duration = (int)outputDurationLong,
+                NoteType = NoteType.Single,
+                EventIndex = groupTrack.Events.Count == 0 ? 0 : groupTrack.Events.Max(ev => ev.EventIndex) + 1,
+                Kind = "Note"
+            };
+            groupTrack.Events.Add(groupEvent);
+            _chart.Events.Add(groupEvent);
+        }
+
+        // A next generator at this endpoint owns its start tempo. Keep this
+        // generator's restore BPM as a disabled backup, just like existing groups.
+        if (groupStartingAtNewEnd is not null && createdTempoEvents.TryGetValue(mappedEndTick, out var endingTempo))
+        {
+            endingTempo.RawType = 30;
+            endingTempo.Kind = "DisabledTempo";
+            endingTempo.TypeIndex = -1;
+        }
+
+        var groupTrackForMetadata = _chart.FindTrack(30)!;
+        void AddPatternMetadata(int attr, uint storedValue)
+        {
+            var safeValue = unchecked((int)storedValue);
+            var metadata = new ChartEvent
+            {
+                Tick = outputStartTick,
+                Track = 30,
+                Attr = attr,
+                RawType = 1,
+                TypeIndex = -1,
+                EventIndex = groupTrackForMetadata.Events.Count == 0 ? 0 : groupTrackForMetadata.Events.Max(ev => ev.EventIndex) + 1,
+                Duration = 1,
+                Velocity = (safeValue >> 8) & 0xFF,
+                Pan = safeValue & 0xFF,
+                NoteType = NoteType.Single,
+                Kind = "Note"
+            };
+            groupTrackForMetadata.Events.Add(metadata);
+            _chart.Events.Add(metadata);
+        }
+        var highBpmBits = unchecked((uint)BitConverter.SingleToInt32Bits((float)_editorPatternHighBpm));
+        var restoreBpmBits = unchecked((uint)BitConverter.SingleToInt32Bits((float)restoreBpm));
+        AddPatternMetadata(21, (uint)gapTicks);
+        AddPatternMetadata(22, highBpmBits & 0xFFFF);
+        AddPatternMetadata(23, highBpmBits >> 16);
+        AddPatternMetadata(24, unchecked((uint)highDurationTicks) & 0xFFFF);
+        AddPatternMetadata(25, unchecked((uint)highDurationTicks) >> 16);
+        AddPatternMetadata(26, _editorPatternEqualSpacing ? 1u : 0u);
+        AddPatternMetadata(27, restoreBpmBits & 0xFFFF);
+        AddPatternMetadata(28, restoreBpmBits >> 16);
+        AddPatternMetadata(29, unchecked((uint)sourceEndTick) & 0xFFFF);
+        AddPatternMetadata(30, unchecked((uint)sourceEndTick) >> 16);
+        AddPatternMetadata(31, unchecked((uint)sourceOriginTick) & 0xFFFF);
+        AddPatternMetadata(32, unchecked((uint)sourceOriginTick) >> 16);
+        AddPatternMetadata(33, _editorPatternIncludeHoldEnds ? 1u : 0u);
+
+        RebuildChartTempoEventsFromTracks();
+        if (_editorAutoAdjustBpm && timelinePoints.Count > 0)
+        {
+            AutoAdjustEditorTimelineAfterStutterMutation(
+                Math.Max(0, currentSourceRangeEnd), timelinePoints, mappedEndTick);
+            // A following tempo point or generator may have moved onto our mapped
+            // endpoint. In that case it owns the active BPM; preserve our restore
+            // BPM as the group's disabled endpoint backup.
+            if (createdTempoEvents.TryGetValue(mappedEndTick, out var adjustedEndingTempo) &&
+                _chart.Tracks.SelectMany(track => track.Events).Any(ev =>
+                    ev.RawType == 3 && ev.Tick == mappedEndTick && !ReferenceEquals(ev, adjustedEndingTempo)))
+            {
+                adjustedEndingTempo.RawType = 30;
+                adjustedEndingTempo.Kind = "DisabledTempo";
+                adjustedEndingTempo.TypeIndex = -1;
+            }
+        }
+        CommitEditorUndoSnapshot(undoSnapshot);
+        _editorStutterEditingGroup = groupEvent;
+        _editorStutterStartTick = outputStartTick;
+        _editorStutterEndTick = mappedEndTick;
+        _editorStutterStartPlacementPending = false;
+        _editorStutterEndPlacementPending = false;
+        _editorSelectedTempoEvent = _chart.Tracks.SelectMany(track => track.Events)
+            .Where(ev => ev.RawType == 3 && ev.Tick == outputStartTick)
+            .OrderBy(ev => ev.EventIndex)
+            .FirstOrDefault();
+        _editorStutterInputField = EditorStutterInputField.None;
+        _editorStutterInputReplaceOnNextKey = false;
+        _editorStutterInputText = string.Empty;
+        _selectedEventKey = null;
+        _selectedBeatTick = outputStartTick;
+        _selectedBeatTrack = null;
+        _editorSelectedLinkRoot = null;
+        _editorSelectedHoldEnd = false;
+        ClearEditorMultiSelection();
+        RefreshAfterEditorMutation();
+        _editorHoverCacheValid = false;
+
+        var spacingLabel = _editorPatternEqualSpacing ? "Equal" : "Adaptive";
+        var overflowLabel = uncappedIntervals > 0
+            ? $"; dense-section speed raised to {highestGeneratedBpm:0.##} BPM ({uncappedIntervals} interval(s))"
+            : string.Empty;
+        var autoLabel = _editorAutoAdjustBpm
+            ? "later event times auto-adjusted"
+            : "later event ticks unchanged";
+        _statusMessage = $"Note-Driven { (editingGroup is null ? "generated" : "updated") }: {spacingLabel} spacing, {FormatEditorBeatFraction(_editorPatternGapBeats)} gap, {_editorPatternHighBpm:0.##} BPM for {_editorPatternHighTimeBeats:0.####} beats{overflowLabel}; ticks {outputStartTick}–{mappedEndTick}; hit times preserved inside the selected range; {autoLabel}.";
     }
 
     private void GenerateEditorStutter()
     {
+        if (_editorStutterPattern)
+        {
+            GenerateEditorPatternStutter();
+            return;
+        }
         if (!_chartEditorMode || _chart is null || _tempo is null)
         {
             _statusMessage = "Tempo generation is available only while editing a chart.";
@@ -9194,6 +10001,11 @@ public sealed partial class Playfield
             editingGroup = null;
             _editorStutterEditingGroup = null;
         }
+        if (editingGroup is not null && editingGroup.Attr == 20)
+        {
+            _statusMessage = "This is a Note-Driven group. Delete it to restore the original note grid before switching to Pulse, Alternate, or Ramp.";
+            return;
+        }
         if (editingGroup is not null && IsEditorStutterEndingTempoOverridden(editingGroup))
         {
             _statusMessage = "This generator has an overriding tempo at its ending tick. Delete that override before editing the generator, so its saved ending tempo stays attached to the group.";
@@ -9214,7 +10026,7 @@ public sealed partial class Playfield
         var startTick = Math.Max(0, _editorStutterStartTick);
         if (_editorStutterEndTick <= startTick)
         {
-            _statusMessage = "Click SET END TICK, then choose a later tick before generating the pattern.";
+            _statusMessage = "Click SET END TICK, then choose a later tick before generating the tempo effect.";
             return;
         }
         var durationTicksDouble = _editorStutterEndTick - startTick;
@@ -9922,6 +10734,167 @@ public sealed partial class Playfield
         }
     }
 
+    private void DeleteEditorPatternStutterGroup(ChartEvent group)
+    {
+        if (_chart is null || _tempo is null)
+        {
+            _statusMessage = "No chart is open.";
+            return;
+        }
+
+        var oldTempo = _tempo;
+        var startTick = group.Tick;
+        var endTick = GetEditorStutterEndTick(group);
+        var baseBpm = GetEditorStutterBaseBpm(group);
+        var ticksPerBeat = oldTempo.TicksPerBeat;
+        var sourceOrigin = GetEditorPatternMetadataUInt(
+            FindEditorPatternMetadata(group, 31), FindEditorPatternMetadata(group, 32));
+        var sourceEnd = GetEditorPatternMetadataUInt(
+            FindEditorPatternMetadata(group, 29), FindEditorPatternMetadata(group, 30));
+        if (sourceOrigin > int.MaxValue || sourceEnd > int.MaxValue || sourceEnd <= sourceOrigin ||
+            !double.IsFinite(baseBpm) || baseBpm < 1.0 || !double.IsFinite(ticksPerBeat) || ticksPerBeat <= 0)
+        {
+            _statusMessage = "Cannot delete this Note-Driven group safely: its saved source timing metadata is missing or invalid.";
+            return;
+        }
+
+        var sourceOriginTick = (int)sourceOrigin;
+        var sourceEndTick = (int)sourceEnd;
+        var originSeconds = oldTempo.TickToSeconds(startTick);
+        int RestoreSourceTick(int currentTick)
+        {
+            var seconds = oldTempo.TickToSeconds(currentTick);
+            var sourceTick = sourceOriginTick + (seconds - originSeconds) * baseBpm * ticksPerBeat / 60.0;
+            return (int)Math.Clamp(Math.Round(sourceTick, MidpointRounding.AwayFromZero), 0.0, int.MaxValue);
+        }
+
+        var patternNotes = _chart.Tracks.SelectMany(track => track.Events).Distinct()
+            .Where(ev => ev.RawType == 1 && ev.Kind == "Note" && ev.Track is >= 0 and <= 15 &&
+                ev.NoteType != NoteType.End && ev.Tick >= startTick && ev.Tick <= endTick)
+            .ToList();
+        var patternNoteSet = patternNotes.ToHashSet();
+        var groupTempoEvents = GetEditorStutterTempoEvents(group, includeEnd: true).ToList();
+        var groupTempoSet = groupTempoEvents.ToHashSet();
+        var metadataEvents = GetEditorPatternMetadataEvents(group);
+
+        var previousEndingGroup = GetEditorStutterGroups().FirstOrDefault(candidate =>
+            !ReferenceEquals(candidate, group) && GetEditorStutterEndTick(candidate) == startTick);
+        var previousDisabledEnding = previousEndingGroup is null
+            ? null
+            : FindEditorDisabledTempoEndingEvent(previousEndingGroup);
+        var removesSharedBoundaryStart = groupTempoEvents.Any(ev => ev.Tick == startTick && ev.RawType == 3);
+
+        var futureGroups = GetEditorStutterGroups()
+            .Where(candidate => !ReferenceEquals(candidate, group) && candidate.Tick >= endTick)
+            .Select(candidate => (
+                Group: candidate,
+                Metadata: candidate.Attr == 20
+                    ? GetEditorPatternMetadataEvents(candidate)
+                    : candidate.Attr == 3
+                        ? GetEditorRampMetadataEvents(candidate)
+                        : new List<ChartEvent>()))
+            .ToList();
+
+        var timelinePoints = _editorAutoAdjustBpm
+            ? CaptureEditorTimelinePoints(oldTempo, Math.Max(0, endTick), group)
+                .Where(point => !groupTempoSet.Contains(point.Event) && !patternNoteSet.Contains(point.Event) &&
+                    !metadataEvents.Contains(point.Event))
+                .ToList()
+            : new List<EditorTimelinePoint>();
+        var undoSnapshot = CaptureEditorChartSnapshot();
+
+        // Reconstruct the original note grid from the exact old playback times.
+        // A Note-Driven group's source region has one constant restore BPM, so the
+        // inverse tick mapping is deterministic (with nearest-tick rounding).
+        foreach (var ev in patternNotes)
+        {
+            var oldEndTick = ev.Duration > 6 ? ev.EndTick : ev.Tick;
+            var restoredStart = RestoreSourceTick(ev.Tick);
+            var restoredEnd = ev.Duration > 6 ? RestoreSourceTick(oldEndTick) : restoredStart;
+            ev.Tick = restoredStart;
+            if (ev.Duration > 6)
+                ev.Duration = Math.Max(1, restoredEnd - restoredStart);
+        }
+
+        foreach (var endEvent in _chart.Tracks.SelectMany(track => track.Events).Distinct()
+                     .Where(ev => ev.RawType == 1 && ev.Kind == "Note" && ev.Track is >= 0 and <= 15 &&
+                         ev.NoteType == NoteType.End && ev.Tick >= startTick && ev.Tick <= endTick))
+            endEvent.Tick = RestoreSourceTick(endEvent.Tick);
+
+        var presentEvents = _chart.Tracks.SelectMany(track => track.Events).ToHashSet();
+        foreach (var link in _chart.Links)
+        {
+            if (presentEvents.Contains(link.Head) && presentEvents.Contains(link.Tail))
+                link.Head.Duration = Math.Max(6, link.Tail.Tick - link.Head.Tick);
+        }
+
+        foreach (var tempoEvent in groupTempoEvents)
+        {
+            if (tempoEvent.Tick == 0)
+            {
+                tempoEvent.Value = (float)baseBpm;
+                continue;
+            }
+            foreach (var track in _chart.Tracks)
+                track.Events.Remove(tempoEvent);
+            _chart.Events.Remove(tempoEvent);
+        }
+        foreach (var metadataEvent in metadataEvents)
+        {
+            foreach (var track in _chart.Tracks)
+                track.Events.Remove(metadataEvent);
+            _chart.Events.Remove(metadataEvent);
+        }
+        RemoveEditorDisabledTempoEndingEvent(group);
+        foreach (var track in _chart.Tracks)
+            track.Events.Remove(group);
+        _chart.Events.Remove(group);
+
+        if (removesSharedBoundaryStart && previousDisabledEnding is not null)
+        {
+            previousDisabledEnding.RawType = 3;
+            previousDisabledEnding.Kind = "Tempo";
+            previousDisabledEnding.TypeIndex = -1;
+        }
+
+        if (startTick == 0)
+        {
+            _chart.InitialTempo = baseBpm;
+            foreach (var tempoEvent in _chart.Tracks.SelectMany(track => track.Events)
+                         .Where(ev => ev.RawType == 3 && ev.Tick == 0))
+                tempoEvent.Value = (float)baseBpm;
+        }
+
+        RebuildChartTempoEventsFromTracks();
+        if (_editorAutoAdjustBpm && timelinePoints.Count > 0)
+        {
+            AutoAdjustEditorTimelineAfterStutterMutation(Math.Max(0, endTick), timelinePoints, sourceEndTick);
+            // Track-30 generator settings are attached to their marker tick. Move
+            // those metadata notes whenever a following generator marker is moved.
+            foreach (var (futureGroup, futureMetadata) in futureGroups)
+            {
+                foreach (var metadataEvent in futureMetadata)
+                    metadataEvent.Tick = futureGroup.Tick;
+            }
+        }
+
+        RebuildChartTempoEventsFromTracks();
+        CommitEditorUndoSnapshot(undoSnapshot);
+        _editorStutterEditingGroup = null;
+        _editorSelectedTempoEvent = null;
+        _editorStutterStartTick = -1;
+        _editorStutterEndTick = -1;
+        _editorStutterStartPlacementPending = false;
+        _editorStutterEndPlacementPending = false;
+        _editorSelectedLinkRoot = null;
+        _selectedEventKey = null;
+        _selectedBeatTick = null;
+        _selectedBeatTrack = null;
+        RefreshAfterEditorMutation();
+        _editorHoverCacheValid = false;
+        _statusMessage = $"Deleted Note-Driven group at tick {startTick}–{endTick}; original note spacing restored and hit times preserved inside the group; {(_editorAutoAdjustBpm ? "later events auto-adjusted" : "later event ticks unchanged")}.";
+    }
+
     private void DeleteEditorStutterGroup()
     {
         if (_chart is null || _tempo is null)
@@ -9933,6 +10906,11 @@ public sealed partial class Playfield
         if (group is null || !GetEditorStutterGroups().Contains(group))
         {
             _statusMessage = "Select a tempo change inside a generator group first.";
+            return;
+        }
+        if (group.Attr == 20)
+        {
+            DeleteEditorPatternStutterGroup(group);
             return;
         }
 
@@ -10043,11 +11021,14 @@ public sealed partial class Playfield
             return;
         }
         var snapshot = CaptureEditorChartSnapshot();
-        foreach (var rampMetadataEvent in GetEditorRampMetadataEvents(group))
+        var groupMetadataEvents = group.Attr == 20
+            ? GetEditorPatternMetadataEvents(group)
+            : GetEditorRampMetadataEvents(group);
+        foreach (var metadataEvent in groupMetadataEvents)
         {
             foreach (var track in _chart.Tracks)
-                track.Events.Remove(rampMetadataEvent);
-            _chart.Events.Remove(rampMetadataEvent);
+                track.Events.Remove(metadataEvent);
+            _chart.Events.Remove(metadataEvent);
         }
         RemoveEditorDisabledTempoEndingEvent(group);
         foreach (var track in _chart.Tracks)
@@ -10063,7 +11044,7 @@ public sealed partial class Playfield
         CommitEditorUndoSnapshot(snapshot);
         RefreshAfterEditorMutation();
         _editorHoverCacheValid = false;
-        _statusMessage = $"Ungrouped {(group.Attr == 3 ? "ramp" : "stutter")} changes at tick {startTick}; the BPM points are now ordinary tempo changers.";
+        _statusMessage = $"Ungrouped {(group.Attr == 20 ? "Note-Driven" : group.Attr == 3 ? "ramp" : "stutter")} changes at tick {startTick}; the BPM points are now ordinary tempo changers.";
     }
 
     private void FlattenEditorBpmChanges()
@@ -10114,6 +11095,8 @@ public sealed partial class Playfield
         removedSet.UnionWith(stutterGroups);
         foreach (var rampGroup in stutterGroups.Where(group => group.Attr == 3))
             removedSet.UnionWith(GetEditorRampMetadataEvents(rampGroup));
+        foreach (var patternGroup in stutterGroups.Where(group => group.Attr == 20))
+            removedSet.UnionWith(GetEditorPatternMetadataEvents(patternGroup));
         var linkEdges = _chart.Links
             .Select(link => (Head: link.Head, Tail: link.Tail))
             .ToList();

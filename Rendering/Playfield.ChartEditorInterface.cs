@@ -307,7 +307,16 @@ public sealed partial class Playfield
         if (index == 1) return _editorStutterEndPlacementPending ? "TAP LANE" :
             _editorStutterStartTick >= 0 && _editorStutterEndTick > _editorStutterStartTick
                 ? _editorStutterEndTick.ToString(CultureInfo.InvariantCulture) : "PICK END";
-        if (index == 2) return _editorStutterRamp ? "RAMP" : _editorStutterAlternate ? "ALTERNATE" : "PULSE";
+        if (index == 2) return GetEditorStutterGeneratorTypeLabel();
+        if (_editorStutterPattern)
+        {
+            if (index == 3) return FormatEditorStutterInput(EditorStutterInputField.PatternGapBeats, _editorPatternGapBeats);
+            if (index == 4) return FormatEditorStutterInput(EditorStutterInputField.PatternHighBpm, _editorPatternHighBpm);
+            if (index == 5) return FormatEditorStutterInput(EditorStutterInputField.PatternHighTimeBeats, _editorPatternHighTimeBeats);
+            if (index == 6) return _editorPatternEqualSpacing ? "EQUAL" : "ADAPTIVE";
+            if (index == 7) return _editorPatternIncludeHoldEnds ? "ON" : "OFF";
+            if (index == 8) return _editorAutoAdjustBpm ? "AUTO ADJUST: ON" : "AUTO ADJUST: OFF";
+        }
         if (index == 3) return FormatEditorStutterInput(_editorStutterRamp ? EditorStutterInputField.RampStartBpm : EditorStutterInputField.SlowBpm,
             _editorStutterRamp ? _editorRampStartBpm : _editorStutterSlowBpm);
         if (index == 4) return _editorStutterRamp
@@ -422,11 +431,13 @@ public sealed partial class Playfield
             !_editorStutterStartPlacementPending && !_editorStutterEndPlacementPending)
         {
             stutterPatterns.Add(EditorUiItem("stutter_pattern_pulse", "PULSE", "editor.stutter.pattern", "pulse",
-                !_editorStutterAlternate && !_editorStutterRamp, toggle: true));
+                !_editorStutterAlternate && !_editorStutterRamp && !_editorStutterPattern, toggle: true));
             stutterPatterns.Add(EditorUiItem("stutter_pattern_alternate", "ALTERNATE", "editor.stutter.pattern", "alternate",
                 _editorStutterAlternate && !_editorStutterRamp, toggle: true));
             stutterPatterns.Add(EditorUiItem("stutter_pattern_ramp", "RAMP", "editor.stutter.pattern", "ramp",
                 _editorStutterRamp, toggle: true));
+            stutterPatterns.Add(EditorUiItem("stutter_pattern_note_driven", "NOTE-DRIVEN", "editor.stutter.pattern", "note-driven",
+                _editorStutterPattern, toggle: true));
         }
         for (var i = 0; i < GetEditorMenuChildCount(); i++)
         {
@@ -440,15 +451,17 @@ public sealed partial class Playfield
                            (_editorMenuSection == EditorMenuSection.Tools && i == 8 && _editorAutoMergeLinks) ||
                            (_editorMenuSection == EditorMenuSection.Select && i == 1 && _editorSelectXSelected) ||
                            (_editorMenuSection == EditorMenuSection.Stutter &&
-                            ((i == 6 && _editorStutterRamp && _editorAutoAdjustBpm) ||
-                             (i == 7 && !_editorStutterRamp && _editorStutterBalanced) ||
+                            ((i == 6 && (_editorStutterPattern ? _editorPatternEqualSpacing : _editorStutterRamp && _editorAutoAdjustBpm)) ||
+                             (i == 7 && (_editorStutterPattern ? _editorPatternIncludeHoldEnds : !_editorStutterRamp && _editorStutterBalanced)) ||
                              (i == 8 && !_editorStutterRamp && _editorAutoAdjustBpm)));
             var toggle = (_editorMenuSection == EditorMenuSection.Notes && i < 6) ||
                          (_editorMenuSection == EditorMenuSection.Bpm && i == 1) ||
                          (_editorMenuSection == EditorMenuSection.Tools && i == 8) ||
                          (_editorMenuSection == EditorMenuSection.Select && i == 1) ||
                          (_editorMenuSection == EditorMenuSection.Stutter &&
-                          ((i == 6 && _editorStutterRamp) || (i is 7 or 8 && !_editorStutterRamp)));
+                          ((i == 6 && (_editorStutterRamp || _editorStutterPattern)) ||
+                           (i == 7 && (_editorStutterPattern || !_editorStutterRamp)) ||
+                           (i == 8 && !_editorStutterRamp)));
             var child = EditorUiItem($"child_{i}", GetEditorLuaChildLabel(i), "editor.child", i,
                 selected: selected,
                 enabled: enabled,
@@ -928,6 +941,11 @@ public sealed partial class Playfield
             ["children"] = children,
             ["control_labels"] = childLabels,
             ["stutter_patterns"] = stutterPatterns,
+            ["stutter_pattern_current"] = GetEditorStutterGeneratorTypeLabel(),
+            ["stutter_pattern_dropdown_open"] = _editorStutterPatternDropdownOpen,
+            ["stutter_pattern_toggle"] = EditorUiItem("stutter_pattern_dropdown",
+                GetEditorStutterGeneratorTypeLabel(), "editor.stutter.pattern", "toggle",
+                _editorStutterPatternDropdownOpen, toggle: true),
             ["note_groups"] = BuildEditorNoteGroupMenuItems(),
             ["note_group_actions"] = BuildEditorNoteGroupActions(),
             ["note_groups_scroll"] = _editorNoteGroupsScroll.Position,
@@ -1145,7 +1163,7 @@ public sealed partial class Playfield
         EditorMenuSection.Bpm => "TEMPO CONTROLS",
         EditorMenuSection.Stutter when _editorStutterStartPlacementPending => "PICK START",
         EditorMenuSection.Stutter when _editorStutterEndPlacementPending => "PICK END",
-        EditorMenuSection.Stutter => _editorStutterRamp ? "TEMPO GENERATOR · RAMP" : _editorStutterAlternate ? "TEMPO GENERATOR · ALTERNATE" : "TEMPO GENERATOR · PULSE",
+        EditorMenuSection.Stutter => $"TEMPO GENERATOR · {GetEditorStutterGeneratorTypeLabel()}",
         EditorMenuSection.Select => "SELECT OPTIONS",
         EditorMenuSection.NoteGroups => "NOTE GROUPS",
         EditorMenuSection.Duration => "DURATION",
@@ -1157,6 +1175,8 @@ public sealed partial class Playfield
         if (action is null) return false;
         var name = action.Name;
         var value = action.Value;
+        if (_editorStutterPatternDropdownOpen && name != "editor.stutter.pattern")
+            _editorStutterPatternDropdownOpen = false;
         if (_editorVisualizerEditingField is not null &&
             !(name == "editor.visualizer.edit_value" &&
               string.Equals(value as string, _editorVisualizerEditingField, StringComparison.Ordinal)))
@@ -1223,29 +1243,19 @@ public sealed partial class Playfield
                 var childIndex = Number();
                 return LegacyClickFromUi(GetEditorMenuChildBounds(childIndex, width, height), $"child_{childIndex}");
             case "editor.stutter.pattern":
+                if (string.Equals(value as string, "toggle", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_editorStutterInputField != EditorStutterInputField.None && !TryCommitEditorStutterInput())
+                        return true;
+                    _editorStutterInputField = EditorStutterInputField.None;
+                    _editorStutterInputReplaceOnNextKey = false;
+                    _editorStutterInputText = string.Empty;
+                    _editorStutterPatternDropdownOpen = !_editorStutterPatternDropdownOpen;
+                    return true;
+                }
                 if (_editorStutterInputField != EditorStutterInputField.None && !TryCommitEditorStutterInput())
                     return true;
-                _editorStutterInputField = EditorStutterInputField.None;
-                _editorStutterInputReplaceOnNextKey = false;
-                _editorStutterInputText = string.Empty;
-                if (string.Equals(value as string, "pulse", StringComparison.OrdinalIgnoreCase))
-                {
-                    _editorStutterAlternate = false;
-                    _editorStutterRamp = false;
-                    _statusMessage = "Pattern set to Pulse: fast BPM pulses over slow BPM gaps; no separate Slow Time is used.";
-                }
-                else if (string.Equals(value as string, "alternate", StringComparison.OrdinalIgnoreCase))
-                {
-                    _editorStutterAlternate = true;
-                    _editorStutterRamp = false;
-                    _statusMessage = "Pattern set to Alternate: Fast and Slow BPM alternate for beat-based phase lengths.";
-                }
-                else if (string.Equals(value as string, "ramp", StringComparison.OrdinalIgnoreCase))
-                {
-                    _editorStutterAlternate = false;
-                    _editorStutterRamp = true;
-                    _statusMessage = "Pattern set to Ramp: Start BPM changes linearly to Target BPM.";
-                }
+                SetEditorStutterGeneratorType(value as string ?? string.Empty);
                 return true;
             case "editor.panel_connector":
                 ToggleEditorPanelsConnectorTool(); return true;
@@ -1685,6 +1695,7 @@ public sealed partial class Playfield
         {
             _editorStutterStartPlacementPending = false;
             _editorStutterEndPlacementPending = false;
+            _editorStutterPatternDropdownOpen = false;
         }
         _editorMenuSection = EditorMenuSection.None;
         _editorSelectLineDragging = false;

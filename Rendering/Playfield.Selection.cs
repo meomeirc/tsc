@@ -1299,8 +1299,7 @@ public sealed partial class Playfield
                     _editorStutterStartTick = snappedTick;
                     _editorStutterStartPlacementPending = false;
                     var chartStartBpm = GetEditorRampStartBpmForDisplay();
-                    if (double.IsFinite(chartStartBpm) && chartStartBpm >= 1.0 && chartStartBpm <= float.MaxValue)
-                        _editorRampStartBpm = chartStartBpm;
+                    ApplyEditorTempoGeneratorBpmDefaults(chartStartBpm);
                     if (priorDuration > 0 && priorDuration <= ushort.MaxValue && snappedTick <= int.MaxValue - priorDuration)
                     {
                         _editorStutterEndTick = snappedTick + priorDuration;
@@ -2503,12 +2502,12 @@ public sealed partial class Playfield
             0 => "START TICK",
             1 => "END TICK",
             2 => "PATTERN",
-            3 => _editorStutterRamp ? "START BPM" : "SLOW BPM",
-            4 => _editorStutterRamp ? "TARGET BPM" : _editorStutterAlternate ? "SLOW TIME (BEATS)" : "PULSE INTERVAL (BEATS)",
-            5 => _editorStutterRamp ? "RESOLUTION" : "FAST BPM",
-            6 => _editorStutterRamp ? "AUTO ADJUST" : "FAST TIME (BEATS)",
-            7 => _editorStutterRamp ? "MOVE UP" : "TIMING MODE",
-            8 => _editorStutterRamp ? "MOVE DOWN" : "AUTO ADJUST",
+            3 => _editorStutterPattern ? "GAP (BEATS)" : _editorStutterRamp ? "START BPM" : "SLOW BPM",
+            4 => _editorStutterPattern ? "HIGH SPEED (BPM)" : _editorStutterRamp ? "TARGET BPM" : _editorStutterAlternate ? "SLOW TIME (BEATS)" : "PULSE INTERVAL (BEATS)",
+            5 => _editorStutterPattern ? "HIGH-SPEED DURATION" : _editorStutterRamp ? "RESOLUTION" : "FAST BPM",
+            6 => _editorStutterPattern ? "SPACING MODE" : _editorStutterRamp ? "AUTO ADJUST" : "FAST TIME (BEATS)",
+            7 => _editorStutterPattern ? "INCLUDE HOLD-END" : _editorStutterRamp ? "MOVE UP" : "TIMING MODE",
+            8 => _editorStutterPattern ? "AUTO ADJUST" : _editorStutterRamp ? "MOVE DOWN" : "AUTO ADJUST",
             _ => string.Empty
         },
         _ => string.Empty
@@ -2613,7 +2612,7 @@ public sealed partial class Playfield
                 return new Rectangle(contentX, buttonY, contentWidth, childHeight);
             }
 
-            // Every pattern shares the same three-button action row at the bottom.
+            // Every generator shares the same three-button action row at the bottom.
             // Ramp uses the row above it for MOVE UP / MOVE DOWN.
             if (childIndex is 0 or 1)
                 return Cell(0, childIndex, 2);
@@ -2678,6 +2677,9 @@ public sealed partial class Playfield
     {
         field = childIndex switch
         {
+            3 when _editorStutterPattern => EditorStutterInputField.PatternGapBeats,
+            4 when _editorStutterPattern => EditorStutterInputField.PatternHighBpm,
+            5 when _editorStutterPattern => EditorStutterInputField.PatternHighTimeBeats,
             3 => _editorStutterRamp ? EditorStutterInputField.RampStartBpm : EditorStutterInputField.SlowBpm,
             4 => _editorStutterRamp ? EditorStutterInputField.RampTargetBpm :
                 _editorStutterAlternate ? EditorStutterInputField.SlowTimeBeats : EditorStutterInputField.PulseIntervalBeats,
@@ -2734,20 +2736,22 @@ public sealed partial class Playfield
         return GetEditorTextCaretIndexFromMouse(fieldId, value, pixel.X, textLeft, availableWidth, scale, font);
     }
 
-    private Rectangle[] GetEditorStutterPatternButtonBounds(Rectangle rowBounds)
+    private Rectangle[] GetEditorStutterPatternDropdownOptionBounds(
+        Rectangle anchorBounds, int virtualWidth, int virtualHeight)
     {
         var unit = _projection.ScalePixels(1f);
-        var gap = Math.Max(1, (int)MathF.Round(6f * unit));
-        var segmentWidth = Math.Max(1, (rowBounds.Width - gap * 2) / 3);
-        var result = new Rectangle[3];
+        var gap = Math.Max(1, (int)MathF.Round(3f * unit));
+        var height = Math.Max(1, (int)MathF.Round(34f * unit));
+        var width = Math.Min(anchorBounds.Width, Math.Max(1, (int)MathF.Round(210f * unit)));
+        var totalHeight = height * 4 + gap * 3;
+        var x = anchorBounds.Right - width;
+        var y = anchorBounds.Bottom + gap;
+        var panel = GetEditorMenuPanelBounds(virtualWidth, virtualHeight);
+        if (y + totalHeight > panel.Bottom - gap)
+            y = Math.Max(panel.Top + gap, anchorBounds.Top - totalHeight - gap);
+        var result = new Rectangle[4];
         for (var i = 0; i < result.Length; i++)
-        {
-            var x = rowBounds.X + i * (segmentWidth + gap);
-            var width = i == result.Length - 1
-                ? Math.Max(1, rowBounds.Right - x)
-                : segmentWidth;
-            result[i] = new Rectangle(x, rowBounds.Y, width, rowBounds.Height);
-        }
+            result[i] = new Rectangle(x, y + i * (height + gap), width, height);
         return result;
     }
 
@@ -4196,6 +4200,45 @@ public sealed partial class Playfield
         return false;
     }
 
+    private string GetEditorStutterGeneratorTypeLabel()
+        => _editorStutterPattern ? "NOTE-DRIVEN" : _editorStutterRamp ? "RAMP" :
+            _editorStutterAlternate ? "ALTERNATE" : "PULSE";
+
+    private void ApplyEditorTempoGeneratorBpmDefaults(double songBpm)
+    {
+        if (!double.IsFinite(songBpm) || songBpm <= 0.0)
+            return;
+
+        // Tempo events are stored as floats. Keep the 1.5x ramp target finite while
+        // retaining the requested ratios for every valid chart BPM.
+        var baseBpm = Math.Clamp(songBpm, 1.0, (double)float.MaxValue / 1.5);
+        _editorStutterSlowBpm = baseBpm * 0.5;
+        _editorStutterFastBpm = baseBpm;
+        _editorRampStartBpm = baseBpm;
+        _editorRampTargetBpm = baseBpm * 1.5;
+        _editorPatternHighBpm = baseBpm;
+    }
+
+    private void SetEditorStutterGeneratorType(string type)
+    {
+        _editorStutterPattern = string.Equals(type, "note-driven", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(type, "pattern", StringComparison.OrdinalIgnoreCase);
+        _editorStutterAlternate = string.Equals(type, "alternate", StringComparison.OrdinalIgnoreCase);
+        _editorStutterRamp = string.Equals(type, "ramp", StringComparison.OrdinalIgnoreCase);
+        _editorStutterPatternDropdownOpen = false;
+        _editorStutterInputField = EditorStutterInputField.None;
+        _editorStutterInputReplaceOnNextKey = false;
+        _editorStutterInputText = string.Empty;
+
+        _statusMessage = GetEditorStutterGeneratorTypeLabel() switch
+        {
+            "PULSE" => "Pattern set to Pulse: fast BPM pulses over slow BPM gaps; no separate Slow Time is used.",
+            "ALTERNATE" => "Pattern set to Alternate: Fast and Slow BPM alternate for beat-based phase lengths.",
+            "RAMP" => "Pattern set to Ramp: Start BPM changes linearly to Target BPM.",
+            _ => "Pattern set to Note-Driven: note positions drive tempo changes while preserving hit times."
+        };
+    }
+
     private void OpenEditorTempoGenerator()
     {
         _editorMenuSection = EditorMenuSection.Stutter;
@@ -4207,18 +4250,25 @@ public sealed partial class Playfield
         _editorConnectorMode = false;
         _editorStutterInputField = EditorStutterInputField.None;
         _editorStutterEditingGroup = null;
+        _editorStutterPattern = false;
+        _editorStutterAlternate = false;
+        _editorStutterRamp = false;
+        _editorStutterPatternDropdownOpen = false;
         _editorStutterStartTick = -1;
         _editorStutterEndTick = -1;
         _editorStutterStartPlacementPending = false;
         _editorStutterEndPlacementPending = false;
-        _statusMessage = "Tempo generator: choose Pulse, Alternate, or Ramp, set the start/end ticks, then generate.";
+        var defaultTempoTick = _selectedBeatTick ?? _tempo?.SecondsToTick(_playSeconds) ?? 0;
+        var defaultSongBpm = _tempo?.BpmAt(defaultTempoTick) ?? GetEditorInitialChartBpm();
+        ApplyEditorTempoGeneratorBpmDefaults(defaultSongBpm);
+        _statusMessage = "Tempo generator: choose a pattern, set the start/end ticks, then generate.";
     }
 
     private void HandleEditorStutterKeybind(string action)
     {
         var needsGeneratorSetup = action is "editor_stutter_set_start" or "editor_stutter_set_end" or
             "editor_stutter_pattern_pulse" or "editor_stutter_pattern_alternate" or
-            "editor_stutter_pattern_ramp" or "editor_stutter_toggle_timing_mode";
+            "editor_stutter_pattern_ramp" or "editor_stutter_pattern_pattern" or "editor_stutter_toggle_timing_mode";
         if (needsGeneratorSetup && _editorMenuSection != EditorMenuSection.Stutter)
             OpenEditorTempoGenerator();
 
@@ -4248,24 +4298,21 @@ public sealed partial class Playfield
                     : "End placement cancelled.";
                 break;
             case "editor_stutter_pattern_pulse":
-                _editorStutterAlternate = false;
-                _editorStutterRamp = false;
-                _statusMessage = "Pattern set to Pulse: fast BPM pulses over slow BPM gaps; no separate Slow Time is used.";
+                SetEditorStutterGeneratorType("pulse");
                 break;
             case "editor_stutter_pattern_alternate":
-                _editorStutterAlternate = true;
-                _editorStutterRamp = false;
-                _statusMessage = "Pattern set to Alternate: Fast and Slow BPM alternate for beat-based phase lengths.";
+                SetEditorStutterGeneratorType("alternate");
                 break;
             case "editor_stutter_pattern_ramp":
-                _editorStutterAlternate = false;
-                _editorStutterRamp = true;
-                _statusMessage = "Pattern set to Ramp: Start BPM changes linearly to Target BPM.";
+                SetEditorStutterGeneratorType("ramp");
+                break;
+            case "editor_stutter_pattern_pattern":
+                SetEditorStutterGeneratorType("note-driven");
                 break;
             case "editor_stutter_toggle_timing_mode":
-                if (_editorStutterRamp)
+                if (_editorStutterRamp || _editorStutterPattern)
                 {
-                    _statusMessage = "Timing mode applies to Pulse and Alternate patterns, not Ramp.";
+                    _statusMessage = "Timing mode applies to Pulse and Alternate patterns only.";
                     break;
                 }
                 _editorStutterBalanced = !_editorStutterBalanced;
@@ -4457,6 +4504,7 @@ public sealed partial class Playfield
         if (KeybindSettings.IsPressed("editor_stutter_pattern_pulse")) { HandleEditorStutterKeybind("editor_stutter_pattern_pulse"); return true; }
         if (KeybindSettings.IsPressed("editor_stutter_pattern_alternate")) { HandleEditorStutterKeybind("editor_stutter_pattern_alternate"); return true; }
         if (KeybindSettings.IsPressed("editor_stutter_pattern_ramp")) { HandleEditorStutterKeybind("editor_stutter_pattern_ramp"); return true; }
+        if (KeybindSettings.IsPressed("editor_stutter_pattern_pattern")) { HandleEditorStutterKeybind("editor_stutter_pattern_pattern"); return true; }
         if (KeybindSettings.IsPressed("editor_stutter_toggle_timing_mode")) { HandleEditorStutterKeybind("editor_stutter_toggle_timing_mode"); return true; }
         if (KeybindSettings.IsPressed("editor_stutter_toggle_auto_adjust")) { HandleEditorStutterKeybind("editor_stutter_toggle_auto_adjust"); return true; }
         if (KeybindSettings.IsPressed("editor_stutter_ramp_move_up")) { HandleEditorStutterKeybind("editor_stutter_ramp_move_up"); return true; }
@@ -4909,6 +4957,22 @@ public sealed partial class Playfield
     private bool TryHandleChartEditorToolbarClick(Vector2 point, int virtualWidth, int virtualHeight)
     {
         var pixel = new Microsoft.Xna.Framework.Point((int)MathF.Round(point.X), (int)MathF.Round(point.Y));
+
+        if (_editorMenuSection == EditorMenuSection.Stutter && _editorStutterPatternDropdownOpen)
+        {
+            var optionBounds = GetEditorStutterPatternDropdownOptionBounds(
+                GetEditorMenuChildBounds(2, virtualWidth, virtualHeight), virtualWidth, virtualHeight);
+            var optionTypes = new[] { "pulse", "alternate", "ramp", "note-driven" };
+            for (var optionIndex = 0; optionIndex < optionBounds.Length; optionIndex++)
+            {
+                if (!optionBounds[optionIndex].Contains(pixel))
+                    continue;
+                SetEditorStutterGeneratorType(optionTypes[optionIndex]);
+                return true;
+            }
+            if (!GetEditorMenuChildBounds(2, virtualWidth, virtualHeight).Contains(pixel))
+                _editorStutterPatternDropdownOpen = false;
+        }
 
         // A click on the floating formatter belongs to the active text field even
         // though it is outside the field rectangle. Handle it before blur commits.
@@ -5399,41 +5463,22 @@ public sealed partial class Playfield
                                     : "End placement cancelled.";
                                 break;
                             case 2:
-                            {
-                                var patternButtons = GetEditorStutterPatternButtonBounds(
-                                    GetEditorMenuChildBounds(childIndex, virtualWidth, virtualHeight));
-                                if (patternButtons[0].Contains(pixel))
-                                {
-                                    _editorStutterAlternate = false;
-                                    _editorStutterRamp = false;
-                                    _statusMessage = "Pattern set to Pulse: fast BPM pulses over slow BPM gaps; no separate Slow Time is used.";
-                                }
-                                else if (patternButtons[1].Contains(pixel))
-                                {
-                                    _editorStutterAlternate = true;
-                                    _editorStutterRamp = false;
-                                    _statusMessage = "Pattern set to Alternate: Fast and Slow BPM alternate for beat-based phase lengths.";
-                                }
-                                else if (patternButtons[2].Contains(pixel))
-                                {
-                                    _editorStutterAlternate = false;
-                                    _editorStutterRamp = true;
-                                    _statusMessage = "Pattern set to Ramp: Start BPM changes linearly to Target BPM.";
-                                }
+                                _editorStutterPatternDropdownOpen = !_editorStutterPatternDropdownOpen;
                                 break;
-                            }
                             case 3:
-                                FocusOrPlaceEditorStutterCaret(_editorStutterRamp ? EditorStutterInputField.RampStartBpm : EditorStutterInputField.SlowBpm, childBounds, pixel, _projection.ScalePixels(1f));
+                                FocusOrPlaceEditorStutterCaret(_editorStutterPattern ? EditorStutterInputField.PatternGapBeats :
+                                    _editorStutterRamp ? EditorStutterInputField.RampStartBpm : EditorStutterInputField.SlowBpm, childBounds, pixel, _projection.ScalePixels(1f));
                                 break;
                             case 4:
-                                FocusOrPlaceEditorStutterCaret(_editorStutterRamp
-                                    ? EditorStutterInputField.RampTargetBpm
-                                    : _editorStutterAlternate
-                                        ? EditorStutterInputField.SlowTimeBeats
-                                        : EditorStutterInputField.PulseIntervalBeats, childBounds, pixel, _projection.ScalePixels(1f));
+                                FocusOrPlaceEditorStutterCaret(_editorStutterPattern ? EditorStutterInputField.PatternHighBpm :
+                                    _editorStutterRamp ? EditorStutterInputField.RampTargetBpm :
+                                        _editorStutterAlternate ? EditorStutterInputField.SlowTimeBeats : EditorStutterInputField.PulseIntervalBeats,
+                                    childBounds, pixel, _projection.ScalePixels(1f));
                                 break;
                             case 5:
-                                if (_editorStutterRamp)
+                                if (_editorStutterPattern)
+                                    FocusOrPlaceEditorStutterCaret(EditorStutterInputField.PatternHighTimeBeats, childBounds, pixel, _projection.ScalePixels(1f));
+                                else if (_editorStutterRamp)
                                 {
                                     _editorRampResolutionIndex = (_editorRampResolutionIndex + 1) % EditorRampResolutionBeats.Length;
                                     _statusMessage = $"Ramp sample resolution set to {EditorRampResolutionLabels[_editorRampResolutionIndex]}. Tempo lines stay on this grid; BPM changes linearly.";
@@ -5442,7 +5487,14 @@ public sealed partial class Playfield
                                     FocusOrPlaceEditorStutterCaret(EditorStutterInputField.FastBpm, childBounds, pixel, _projection.ScalePixels(1f));
                                 break;
                             case 6:
-                                if (_editorStutterRamp)
+                                if (_editorStutterPattern)
+                                {
+                                    _editorPatternEqualSpacing = !_editorPatternEqualSpacing;
+                                    _statusMessage = _editorPatternEqualSpacing
+                                        ? "Equal spacing ON: every note interval uses the configured gap; dense sections may exceed the entered High Speed."
+                                        : "Adaptive spacing ON: original intervals at or below the gap stay naturally dense.";
+                                }
+                                else if (_editorStutterRamp)
                                 {
                                     _editorAutoAdjustBpm = !_editorAutoAdjustBpm;
                                     _statusMessage = _editorAutoAdjustBpm
@@ -5453,7 +5505,14 @@ public sealed partial class Playfield
                                     FocusOrPlaceEditorStutterCaret(EditorStutterInputField.FastTimeBeats, childBounds, pixel, _projection.ScalePixels(1f));
                                 break;
                             case 7:
-                                if (_editorStutterRamp)
+                                if (_editorStutterPattern)
+                                {
+                                    _editorPatternIncludeHoldEnds = !_editorPatternIncludeHoldEnds;
+                                    _statusMessage = _editorPatternIncludeHoldEnds
+                                        ? "Include Hold-End ON: hold endpoints are treated as note positions when generating the pattern."
+                                        : "Include Hold-End OFF: only authored note positions drive the pattern.";
+                                }
+                                else if (_editorStutterRamp)
                                     MoveEditorChartAfterRampEnd(1);
                                 else
                                 {
@@ -5464,7 +5523,14 @@ public sealed partial class Playfield
                                 }
                                 break;
                             case 8:
-                                if (_editorStutterRamp)
+                                if (_editorStutterPattern)
+                                {
+                                    _editorAutoAdjustBpm = !_editorAutoAdjustBpm;
+                                    _statusMessage = _editorAutoAdjustBpm
+                                        ? "BPM auto adjust ON: later events keep their playback times."
+                                        : "BPM auto adjust OFF: later event ticks stay where they are.";
+                                }
+                                else if (_editorStutterRamp)
                                     MoveEditorChartAfterRampEnd(-1);
                                 else
                                 {
@@ -5953,19 +6019,65 @@ public sealed partial class Playfield
         }
 
         var snapTicks = Math.Max(1, (int)Math.Round(GetEditorSnapTicks(), MidpointRounding.AwayFromZero));
-        var changes = new List<(ChartEvent Event, int Tick)>();
+        int SnapTick(int tick)
+        {
+            var snappedTick = (long)Math.Round(tick / (double)snapTicks,
+                MidpointRounding.AwayFromZero) * snapTicks;
+            return (int)Math.Clamp(snappedTick, 0L, int.MaxValue);
+        }
+
+        // Capture link-chain membership before changing any ticks. The link graph
+        // is keyed by each point's original tick, so it must not be queried again
+        // after the points have moved. Every chain point is already in `selected`
+        // through expandLinkFamilies; these snapshots let us update the authored
+        // segment durations to match the newly snapped point positions afterward.
+        var affectedChains = selected
+            .Where(ev => ev.NoteType is NoteType.LinkHead or NoteType.LinkTail)
+            .Select(GetEditorLinkRoot)
+            .Where(root => root is not null && root.NoteType == NoteType.LinkHead)
+            .Cast<ChartEvent>()
+            .Distinct()
+            .Select(GetEditorLinkChainNodes)
+            .Select(nodes => nodes.ToList())
+            .ToList();
+
+        var changes = new List<(ChartEvent Event, int Tick, int Duration)>();
         foreach (var ev in selected)
         {
-            var snappedTick = (long)Math.Round(ev.Tick / (double)snapTicks,
-                MidpointRounding.AwayFromZero) * snapTicks;
-            var targetTick = (int)Math.Clamp(snappedTick, 0L, int.MaxValue);
-            if (targetTick != ev.Tick)
-                changes.Add((ev, targetTick));
+            var targetTick = SnapTick(ev.Tick);
+            var targetDuration = ev.Duration;
+
+            // Ordinary holds own an explicit duration endpoint. Link points only
+            // own an explicit endpoint when they are terminal; otherwise their
+            // visible endpoint is the next link point, which is snapped as a note
+            // head and synchronized with this segment below.
+            var hasExplicitHoldEnd = ev.IsHoldNote ||
+                ((ev.NoteType is NoteType.LinkHead or NoteType.LinkTail) &&
+                 GetEditorNextLinkPoint(ev) is null);
+            if (hasExplicitHoldEnd && ev.Duration > 6)
+            {
+                var snappedEndTick = SnapTick(ev.EndTick);
+                if ((long)snappedEndTick - targetTick < 7)
+                {
+                    // Keep a genuine hold as a hold, and keep its endpoint on the
+                    // selected grid. A hold shorter than seven ticks cannot be
+                    // represented as a hold, so extend to the first grid point at
+                    // least seven ticks after its snapped head.
+                    var minimumGridSpan = ((7L + snapTicks - 1) / snapTicks) * snapTicks;
+                    var minimumEnd = (long)targetTick + minimumGridSpan;
+                    snappedEndTick = (int)Math.Min(int.MaxValue, minimumEnd);
+                }
+
+                targetDuration = snappedEndTick - targetTick;
+            }
+
+            if (targetTick != ev.Tick || targetDuration != ev.Duration)
+                changes.Add((ev, targetTick, targetDuration));
         }
 
         if (changes.Count == 0)
         {
-            _statusMessage = $"All {selected.Count} selected note(s) are already on the 1/{_editorSnapDivisor} beat grid.";
+            _statusMessage = $"All {selected.Count} selected note(s) and hold-end(s) are already on the 1/{_editorSnapDivisor} beat grid.";
             return;
         }
 
@@ -5974,11 +6086,13 @@ public sealed partial class Playfield
             : null;
         selectedAnchor ??= selected[0];
 
-        // Capture the affected events before changing their ticks. The snapshot
-        // automatically expands to a full chart snapshot for note-group edits;
-        // otherwise it remains a compact event delta. Link/twin dependencies are
-        // rebuilt by the normal editor refresh after the batch mutation.
-        var changedEvents = changes.Select(change => change.Event).ToArray();
+        // Include every point in an affected link chain. Even a point whose own
+        // tick was already snapped can have its duration changed when its next
+        // point moves, and that duration must be part of the same undo operation.
+        var changedEvents = changes.Select(change => change.Event)
+            .Concat(affectedChains.SelectMany(nodes => nodes))
+            .Distinct()
+            .ToArray();
         var undoSnapshot = CaptureEditorNoteEditSnapshot(
             changedEvents,
             changedEvents.Select(ev => ev.Track),
@@ -5986,9 +6100,25 @@ public sealed partial class Playfield
             rebuildLinkGraph: true);
 
         foreach (var change in changes)
+        {
             change.Event.Tick = change.Tick;
-        MarkEditorMultiSelectionChanged();
+            change.Event.Duration = change.Duration;
+        }
 
+        // Keep each link segment's stored duration aligned with its next point.
+        // The terminal point retains its explicitly snapped hold-end duration, if
+        // it has one; Sync only rewrites non-terminal segment durations.
+        foreach (var nodes in affectedChains)
+        {
+            for (var i = 0; i + 1 < nodes.Count; i++)
+            {
+                var current = nodes[i];
+                var next = nodes[i + 1];
+                current.Duration = Math.Max(6, next.Tick - current.Tick);
+            }
+        }
+
+        MarkEditorMultiSelectionChanged();
         CommitEditorUndoSnapshot(undoSnapshot);
         RefreshAfterEditorNoteSnapshot(undoSnapshot, rebuildTwinPairing: true, rebuildLinkGraph: true);
 
@@ -5997,7 +6127,7 @@ public sealed partial class Playfield
         _selectedEventKey = KeyOf(selectedAnchor);
         _editorSelectedLinkRoot = GetEditorLinkRoot(selectedAnchor);
         _editorHoverCacheValid = false;
-        _statusMessage = $"Snapped {changes.Count} of {selected.Count} selected note(s) to the 1/{_editorSnapDivisor} beat grid.";
+        _statusMessage = $"Snapped {changes.Count} of {selected.Count} selected note(s), including hold ends, to the 1/{_editorSnapDivisor} beat grid.";
     }
 
     private static bool IsPlayableEditorTrack(int track) => track is >= 0 and <= 15;

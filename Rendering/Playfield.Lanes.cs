@@ -651,7 +651,7 @@ public sealed partial class Playfield
 
             if (endingGroup is not null)
             {
-                var endLabel = FontSafeText(_font, endingGroup.Attr == 3 ? "RAMP END" : "STUTTER END");
+                var endLabel = FontSafeText(_font, endingGroup.Attr == 3 ? "RAMP END" : endingGroup.Attr == 20 ? "PATTERN END" : "STUTTER END");
                 var endPosition = new Vector2(groupNameX, labelPosition.Y);
                 UnicodeTextRenderer.DrawString(_spriteBatch, _font, endLabel,
                     new Vector2(endPosition.X + 1f, endPosition.Y + 1f), new Color(0, 0, 0, 180));

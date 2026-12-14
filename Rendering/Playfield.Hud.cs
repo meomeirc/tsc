@@ -698,11 +698,7 @@ public sealed partial class Playfield
                     EditorMenuSection.SuperFlick => "SUPERFLICK TARGET",
                     EditorMenuSection.Stutter when _editorStutterStartPlacementPending => "PICK START",
                     EditorMenuSection.Stutter when _editorStutterEndPlacementPending => "PICK END",
-                    EditorMenuSection.Stutter => _editorStutterRamp
-                        ? "TEMPO GENERATOR  ·  RAMP"
-                        : _editorStutterAlternate
-                            ? "TEMPO GENERATOR  ·  ALTERNATE"
-                            : "TEMPO GENERATOR  ·  PULSE",
+                    EditorMenuSection.Stutter => $"TEMPO GENERATOR  ·  {GetEditorStutterGeneratorTypeLabel()}",
                     EditorMenuSection.Select => "SELECT OPTIONS",
                     EditorMenuSection.NoteGroups => "NOTE GROUPS",
                     EditorMenuSection.Duration => "DURATION",
@@ -975,25 +971,15 @@ public sealed partial class Playfield
                                         new Color(196, 181, 253));
                                     break;
                                 case 2:
-                                {
-                                    var patternButtons = GetEditorStutterPatternButtonBounds(bounds);
-                                    var patternLabels = new[] { "PULSE", "ALTERNATE", "RAMP" };
-                                    for (var patternIndex = 0; patternIndex < patternButtons.Length; patternIndex++)
-                                    {
-                                        var selected = patternIndex switch
-                                        {
-                                            0 => !_editorStutterAlternate && !_editorStutterRamp,
-                                            1 => _editorStutterAlternate && !_editorStutterRamp,
-                                            _ => _editorStutterRamp
-                                        };
-                                        DrawControlButton(patternButtons[patternIndex], patternLabels[patternIndex],
-                                            selected ? new Color(65, 48, 99, 248) : new Color(28, 28, 30, 242),
-                                            selected ? new Color(196, 181, 253) : new Color(100, 100, 102));
-                                    }
+                                    DrawControlButton(bounds, GetEditorStutterGeneratorTypeLabel(),
+                                        _editorStutterPatternDropdownOpen ? new Color(65, 48, 99, 248) : new Color(28, 28, 30, 242),
+                                        _editorStutterPatternDropdownOpen ? new Color(196, 181, 253) : new Color(148, 163, 184));
                                     break;
-                                }
                                 case 3:
-                                    if (_editorStutterRamp)
+                                    if (_editorStutterPattern)
+                                        DrawEditorNumericTextField(bounds, FormatEditorStutterInput(EditorStutterInputField.PatternGapBeats, _editorPatternGapBeats),
+                                            _editorStutterInputField == EditorStutterInputField.PatternGapBeats, Active, _editorStutterInputCaretIndex, unit);
+                                    else if (_editorStutterRamp)
                                         DrawEditorNumericTextField(bounds, FormatEditorStutterInput(EditorStutterInputField.RampStartBpm, _editorRampStartBpm),
                                             _editorStutterInputField == EditorStutterInputField.RampStartBpm, Active, _editorStutterInputCaretIndex, unit);
                                     else
@@ -1001,7 +987,10 @@ public sealed partial class Playfield
                                             _editorStutterInputField == EditorStutterInputField.SlowBpm, Active, _editorStutterInputCaretIndex, unit);
                                     break;
                                 case 4:
-                                    if (_editorStutterRamp)
+                                    if (_editorStutterPattern)
+                                        DrawEditorNumericTextField(bounds, FormatEditorStutterInput(EditorStutterInputField.PatternHighBpm, _editorPatternHighBpm),
+                                            _editorStutterInputField == EditorStutterInputField.PatternHighBpm, Active, _editorStutterInputCaretIndex, unit);
+                                    else if (_editorStutterRamp)
                                         DrawEditorNumericTextField(bounds, FormatEditorStutterInput(EditorStutterInputField.RampTargetBpm, _editorRampTargetBpm),
                                             _editorStutterInputField == EditorStutterInputField.RampTargetBpm, Active, _editorStutterInputCaretIndex, unit);
                                     else if (_editorStutterAlternate)
@@ -1012,7 +1001,10 @@ public sealed partial class Playfield
                                             _editorStutterInputField == EditorStutterInputField.PulseIntervalBeats, Active, _editorStutterInputCaretIndex, unit);
                                     break;
                                 case 5:
-                                    if (_editorStutterRamp)
+                                    if (_editorStutterPattern)
+                                        DrawEditorNumericTextField(bounds, FormatEditorStutterInput(EditorStutterInputField.PatternHighTimeBeats, _editorPatternHighTimeBeats),
+                                            _editorStutterInputField == EditorStutterInputField.PatternHighTimeBeats, Active, _editorStutterInputCaretIndex, unit);
+                                    else if (_editorStutterRamp)
                                         DrawControlButton(bounds, EditorRampResolutionLabels[Math.Clamp(_editorRampResolutionIndex, 0, EditorRampResolutionLabels.Length - 1)],
                                             new Color(28, 28, 30, 242), new Color(196, 181, 253));
                                     else
@@ -1020,7 +1012,11 @@ public sealed partial class Playfield
                                             _editorStutterInputField == EditorStutterInputField.FastBpm, Active, _editorStutterInputCaretIndex, unit);
                                     break;
                                 case 6:
-                                    if (_editorStutterRamp)
+                                    if (_editorStutterPattern)
+                                        DrawControlButton(bounds, _editorPatternEqualSpacing ? "EQUAL" : "ADAPTIVE",
+                                            _editorPatternEqualSpacing ? new Color(58, 58, 60, 245) : new Color(28, 28, 30, 242),
+                                            _editorPatternEqualSpacing ? new Color(52, 211, 153) : new Color(125, 125, 127));
+                                    else if (_editorStutterRamp)
                                         DrawControlButton(bounds, _editorAutoAdjustBpm ? "ON" : "OFF",
                                             _editorAutoAdjustBpm ? new Color(58, 58, 60, 245) : new Color(28, 28, 30, 242),
                                             _editorAutoAdjustBpm ? new Color(52, 211, 153) : new Color(125, 125, 127));
@@ -1029,7 +1025,11 @@ public sealed partial class Playfield
                                             _editorStutterInputField == EditorStutterInputField.FastTimeBeats, Active, _editorStutterInputCaretIndex, unit);
                                     break;
                                 case 7:
-                                    if (_editorStutterRamp)
+                                    if (_editorStutterPattern)
+                                        DrawControlButton(bounds, _editorPatternIncludeHoldEnds ? "ON" : "OFF",
+                                            _editorPatternIncludeHoldEnds ? new Color(58, 58, 60, 245) : new Color(28, 28, 30, 242),
+                                            _editorPatternIncludeHoldEnds ? new Color(52, 211, 153) : new Color(125, 125, 127));
+                                    else if (_editorStutterRamp)
                                     {
                                         var canMove = IsEditorStutterEditingRampValid();
                                         DrawControlButton(bounds, "MOVE UP",
@@ -1076,6 +1076,21 @@ public sealed partial class Playfield
                         }
                     }
                 }
+            }
+        }
+
+        if (_editorMenuSection == EditorMenuSection.Stutter && _editorStutterPatternDropdownOpen &&
+            !_editorStutterStartPlacementPending && !_editorStutterEndPlacementPending)
+        {
+            var optionBounds = GetEditorStutterPatternDropdownOptionBounds(
+                GetEditorMenuChildBounds(2, virtualWidth, virtualHeight), virtualWidth, virtualHeight);
+            var optionTypes = new[] { "PULSE", "ALTERNATE", "RAMP", "NOTE-DRIVEN" };
+            for (var optionIndex = 0; optionIndex < optionBounds.Length; optionIndex++)
+            {
+                var selected = string.Equals(GetEditorStutterGeneratorTypeLabel(), optionTypes[optionIndex], StringComparison.Ordinal);
+                DrawControlButton(optionBounds[optionIndex], optionTypes[optionIndex],
+                    selected ? new Color(65, 48, 99, 252) : new Color(28, 28, 30, 250),
+                    selected ? new Color(196, 181, 253) : new Color(148, 163, 184));
             }
         }
 
@@ -2460,7 +2475,7 @@ public sealed partial class Playfield
         {
             ("SOURCE FILE", source),
             ("EVENTS", stats.EventCount.ToString("N0", CultureInfo.InvariantCulture)),
-            ("COMBO DISTRIBUTION", "INTENDED ROUTE ONLY"),
+            ("COMBO DISTRIBUTION", $"TOTAL {stats.ComboTotal:N0} (INTENDED ROUTE ONLY)"),
             ("BANKS", "1K / 2K / 3K"),
             ("NOTES", FormatEditorMetaBankValue(stats.Notes)),
             ("TAP", FormatEditorMetaBankValue(stats.Taps)),
@@ -3092,14 +3107,16 @@ public sealed partial class Playfield
             ("SUPERFLICK", stats.ComboSuperFlicks, new Color(255, 77, 184))
         };
         var total = Math.Max(0, stats.ComboTotal);
-        var tag = FontSafeText(font, "INTENDED ROUTE ONLY");
-        var tagScale = GetEditorDefaultFontScale(tag, 24f * unit);
-        var tagSize = UnicodeTextRenderer.MeasureString(font, tag) * tagScale;
+        var formattedTotal = total.ToString("N0", CultureInfo.InvariantCulture);
+        var tag = $"TOTAL {formattedTotal} (INTENDED ROUTE ONLY)";
         var headerBandHeight = 30f * unit;
+        var tagFit = FitChartEditorText(tag, 24f * unit,
+            Math.Max(1f, bounds.Width - 18f * unit), Math.Max(1f, headerBandHeight - 4f * unit));
+        var tagSize = tagFit.Measured * tagFit.Scale;
         var tagTop = bounds.Y + (headerBandHeight - tagSize.Y) * 0.5f;
-        UnicodeTextRenderer.DrawString(_spriteBatch, font, tag,
+        UnicodeTextRenderer.DrawString(_spriteBatch, tagFit.Font, tagFit.Text,
             new Vector2(bounds.Right - 9f * unit - tagSize.X, tagTop),
-            ui.MutedTextColor, 0f, Vector2.Zero, tagScale, SpriteEffects.None, 0f);
+            ui.MutedTextColor, 0f, Vector2.Zero, tagFit.Scale, SpriteEffects.None, 0f);
 
         var bar = new Rectangle(bounds.X + (int)MathF.Round(9f * unit),
             bounds.Y + (int)MathF.Round(headerBandHeight),
