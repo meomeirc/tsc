@@ -1,5 +1,11 @@
 hi hello for bugs and feedbacks ping me (@phogis)
 
+# 0.0.71
+
+- added note-driven pattern to tempo generator
+- added total combo for the intended route in stats tab
+- changed SNAP NOTES to also snap hold-end
+
 # 0.0.70
 
 - reworked new chart creation flow
