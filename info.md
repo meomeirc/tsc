@@ -1,5 +1,10 @@
 hi hello for bugs and feedbacks ping me (@phogis)
 
+# 0.0.72
+
+- added full tsts send for lan test as required by tstr 1.2.0. use legacy mode for lan testing on 1.1.0
+- added song background video support and the option for preview visualizer to use the video clip
+
 # 0.0.71
 
 - added note-driven pattern to tempo generator
