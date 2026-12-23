@@ -522,8 +522,9 @@ local function drawToolbar(state, screenWidth, x, stripY, width, layer)
         local rowGap = 5 * ACTIVE_SCALE
         local rowInset = 6 * ACTIVE_SCALE
         local rowH = rowInset + rowLabelH + rowLabelGap + childH
+        local captionRows = state.stutter_pattern == true and 6 or 5
         local menuH = #children > 0
-            and (menuPadding * 2 + menuHeaderH + headerGap * 2 + rowH * 5 + rowGap * 5 + childH)
+            and (menuPadding * 2 + menuHeaderH + headerGap * 2 + rowH * captionRows + rowGap * captionRows + childH)
             or 56 * ACTIVE_SCALE
         local menuY = menuTopForHeight(menuH)
         panel("editor_toolbar_menu", menuX, menuY, menuWidth, menuH,
@@ -551,15 +552,17 @@ local function drawToolbar(state, screenWidth, x, stripY, width, layer)
         local function drawCaptionedChild(index, x, y, w)
             local caption = captionByValue[index]
             local item = childByValue[index]
-            if not item or tostring(item.label or "") == "" then return end
+            if not item then return end
+            local isInput = (state.stutter_ramp == true and (index == 3 or index == 4)) or
+                (state.stutter_pattern == true and (index == 3 or index == 4 or index == 5)) or
+                (state.stutter_ramp ~= true and state.stutter_pattern ~= true and index >= 3 and index <= 6)
+            if tostring(item.label or "") == "" and not isInput then return end
             if caption and caption ~= "" then
                 label(caption, x + 2 * ACTIVE_SCALE, y + rowInset,
                     fontSize("small"), C.muted, nil, (layer or 4) + 3)
             end
-            local variant = item and string.sub(tostring(item.label or ""), 1, 6) == "CANCEL" and "warning" or nil
-            local isInput = (state.stutter_ramp == true and (index == 3 or index == 4)) or
-                (state.stutter_ramp ~= true and index >= 3 and index <= 6)
-            if isInput and item then
+            local variant = string.sub(tostring(item.label or ""), 1, 6) == "CANCEL" and "warning" or nil
+            if isInput then
                 local focused = state.stutter_input_focused == true and
                     tonumber(state.stutter_input_child) == index
                 drawTextField(item.id, item.label, "editor.child", item.value,
@@ -614,11 +617,17 @@ local function drawToolbar(state, screenWidth, x, stripY, width, layer)
             end
         end
 
-        local actionY = firstRowY + 5 * (rowH + rowGap)
+        if state.stutter_pattern == true then
+            local startHighY = firstRowY + 5 * (rowH + rowGap)
+            drawCaptionedChild(9, innerX, startHighY, innerW)
+        end
+
+        local actionRow = state.stutter_pattern == true and 6 or 5
+        local actionY = firstRowY + actionRow * (rowH + rowGap)
         local actionGap = 5 * ACTIVE_SCALE
         local actionW = (innerW - actionGap * 2) / 3
-        for i, index in ipairs({ 9, 10, 11 }) do
-            local variant = index == 9 and "success" or index == 10 and "danger" or nil
+        for i, index in ipairs({ 10, 11, 12 }) do
+            local variant = index == 10 and "success" or index == 11 and "danger" or nil
             button(childByValue[index], innerX + (i - 1) * (actionW + actionGap), actionY,
                 actionW, childH, { layer = (layer or 4) + 4, text_size = fontSize("body"),
                     variant = variant })
@@ -1751,6 +1760,7 @@ local function drawMeta(state, w, h, layer)
         local labelLayer = (layer or 100) + 4
         local testButtonY = contentBottom - 38 * scale - 8 * scale
         local adbEnabled = state.meta_test_adb_enabled == true
+        local legacyEnabled = state.meta_test_legacy_enabled == true
         local textY = contentTop + 2 * scale
 
         local function drawWrappedValue(value, size, color, font, lineHeight, drawLayer)
@@ -1772,11 +1782,20 @@ local function drawMeta(state, w, h, layer)
 
         label("LOCAL TEST", textX, contentTop + 2 * scale, fontSize("body"), C.text, nil, labelLayer + 1)
         local adbControlY = contentTop + 28 * scale
+        local modeGap = 8 * scale
+        local modeButtonWidth = math.max(1, (textWidth - modeGap) / 2)
         UI.draw_button({ id = "editor_lan_adb_toggle", x = textX, y = adbControlY,
-            width = math.max(1, panelW - padding * 2), height = 34 * scale,
+            width = modeButtonWidth, height = 34 * scale,
             label = adbEnabled and "USE ADB: ON" or "USE ADB: OFF",
             action = "editor.lan_test.adb.toggle", enabled = state.meta_test_busy ~= true,
             variant = adbEnabled and "primary" or "secondary",
+            font = F.medium, text_size = fontSize("small"), layer = bodyLayer + 2 })
+        UI.draw_button({ id = "editor_lan_legacy_toggle", x = textX + modeButtonWidth + modeGap, y = adbControlY,
+            width = modeButtonWidth, height = 34 * scale,
+            label = legacyEnabled and "LEGACY: ON" or "LEGACY: OFF",
+            action = "editor.lan_test.legacy.toggle",
+            enabled = state.meta_test_busy ~= true and state.meta_test_running ~= true,
+            variant = legacyEnabled and "primary" or "secondary",
             font = F.medium, text_size = fontSize("small"), layer = bodyLayer + 2 })
         textY = adbControlY + 40 * scale
 
@@ -1885,8 +1904,8 @@ local function drawMeta(state, w, h, layer)
                 variant = "success", font = F.medium, text_size = fontSize("body"), layer = (layer or 100) + 7 })
         end
     elseif state.meta_category == "MEDIA" then
-        -- Keep music import first, add a session-safe baked-volume slider beneath it,
-        -- then move preview/artwork down so all media controls remain in one view.
+        -- Keep music and preview controls first. VIDEO is intentionally omitted
+        -- from its old metadata row and is presented below the album cards.
         if rows[1] then drawMetaRow(rows[1], contentTop) end
 
         local innerWidth = math.max(1, panelW - padding * 2)
@@ -1923,7 +1942,9 @@ local function drawMeta(state, w, h, layer)
                 release_action = "editor.meta.music_volume.apply" })
         end
 
-        if rows[2] then drawMetaRow(rows[2], contentTop + rowPitch + volumeBlockHeight) end
+        -- rows[2] is the legacy VIDEO row. Its action now lives beneath the album
+        -- artwork so the media workflow reads MUSIC → PREVIEW → ALBUM → VIDEO.
+        if rows[3] then drawMetaRow(rows[3], contentTop + rowPitch + volumeBlockHeight) end
 
         local exportVideoY = contentTop + 2 * rowPitch + volumeBlockHeight
         UI.draw_button({ id = "editor_meta_visualizer_settings",
@@ -1936,13 +1957,14 @@ local function drawMeta(state, w, h, layer)
             font = F.medium, text_size = fontSize("small"),
             layer = (layer or 100) + 7 })
 
-        local album = rows[3]
-        local albumBig = rows[4]
+        local album = rows[4]
+        local albumBig = rows[5]
         local hasBigAlbum = albumBig ~= nil
         local cardGap = hasBigAlbum and (16 * scale) or 0
         local cardWidth = hasBigAlbum and math.max(1, (innerWidth - cardGap) / 2) or innerWidth
         local cardTop = exportVideoY + 42 * scale
-        local cardHeight = math.max(1, contentBottom - cardTop)
+        local videoBlockHeight = 80 * scale
+        local cardHeight = math.max(1, contentBottom - cardTop - videoBlockHeight)
 
         local function drawAlbumCard(item, cardX, cardW, buttonId, action)
             if not item then return end
@@ -1976,13 +1998,42 @@ local function drawMeta(state, w, h, layer)
                 })
             else
                 local hasArtwork = tostring(item.value or ""):find("change", 1, true) ~= nil
-                draw.text(hasArtwork and "IMAGE PREVIEW UNAVAILABLE" or "NO IMAGE SET", {
-                    parent = frameId,
-                    x = frameSize * 0.5,
-                    y = frameSize * 0.5,
-                    size = fontSize("small"), color = C.muted,
-                    font = F.regular, anchor = "center", layer = (layer or 100) + 5,
-                })
+                local placeholder = hasArtwork and "IMAGE PREVIEW UNAVAILABLE" or "NO IMAGE SET"
+                -- Wrap the complete message into centered lines. Avoid a scissor
+                -- clip here: every line is already measured to fit inside the frame,
+                -- and clipping was making the placeholder look like it was cropped.
+                local placeholderWidth = math.max(1, frameSize - edge * 2 - 16 * scale)
+                local placeholderHeight = math.max(1, frameSize - edge * 2 - 12 * scale)
+                local placeholderSize = fontSize("small")
+                local placeholderLineHeight = placeholderSize * 1.2
+                local placeholderLines = wrapMeasuredText(placeholder, placeholderWidth,
+                    placeholderSize, F.regular)
+                local function placeholderLinesFit()
+                    for _, line in ipairs(placeholderLines) do
+                        if draw.measure_text(line, { font = F.regular, size = placeholderSize }) > placeholderWidth then
+                            return false
+                        end
+                    end
+                    return true
+                end
+                while (#placeholderLines * placeholderLineHeight > placeholderHeight or not placeholderLinesFit()) and
+                    placeholderSize > 8 * scale do
+                    placeholderSize = math.max(8 * scale, placeholderSize * 0.9)
+                    placeholderLineHeight = placeholderSize * 1.2
+                    placeholderLines = wrapMeasuredText(placeholder, placeholderWidth,
+                        placeholderSize, F.regular)
+                end
+                local firstLineY = frameSize * 0.5 - (#placeholderLines - 1) * placeholderLineHeight * 0.5
+                for lineIndex, line in ipairs(placeholderLines) do
+                    draw.text(line, {
+                        parent = frameId,
+                        x = frameSize * 0.5,
+                        y = firstLineY + (lineIndex - 1) * placeholderLineHeight,
+                        size = placeholderSize, color = C.muted,
+                        font = F.regular, anchor = "center",
+                        layer = (layer or 100) + 5,
+                    })
+                end
             end
             draw.rect({ parent = frameId, x = 0, y = 0, width = frameSize, height = edge,
                 color = C.accent, layer = (layer or 100) + 6 })
@@ -2000,14 +2051,51 @@ local function drawMeta(state, w, h, layer)
                 label = tostring(item.value or ""):find("change", 1, true) and "CHANGE IMAGE" or "SET IMAGE",
                 action = action, font = F.medium, text_size = fontSize("small"),
                 layer = (layer or 100) + 7 })
+            return frameY + frameSize + 42 * scale
         end
 
+        local albumBottom = cardTop
         if hasBigAlbum then
-            drawAlbumCard(album, x + padding, cardWidth, "editor_meta_album", "editor.meta.media_album")
-            drawAlbumCard(albumBig, x + padding + cardWidth + cardGap, cardWidth,
-                "editor_meta_album_big", "editor.meta.media_album_big")
+            albumBottom = math.max(
+                drawAlbumCard(album, x + padding, cardWidth, "editor_meta_album", "editor.meta.media_album") or cardTop,
+                drawAlbumCard(albumBig, x + padding + cardWidth + cardGap, cardWidth,
+                    "editor_meta_album_big", "editor.meta.media_album_big") or cardTop)
         else
-            drawAlbumCard(album, x + padding, innerWidth, "editor_meta_album", "editor.meta.media_album")
+            albumBottom = drawAlbumCard(album, x + padding, innerWidth,
+                "editor_meta_album", "editor.meta.media_album") or cardTop
+        end
+
+        local videoTop = albumBottom + 10 * scale
+        label("BACKGROUND VIDEO", x + padding, videoTop, fontSize("small"), C.muted,
+            nil, (layer or 100) + 4, F.medium, contentClip)
+        draw.text(state.meta_video_available == true and "A background video is attached to this song"
+                or "No background video selected", {
+            x = x + padding, y = videoTop + 19 * scale,
+            size = fontSize("small"), color = C.muted, font = F.regular,
+            anchor = "top-left", clip = contentClip, layer = (layer or 100) + 5,
+        })
+        if state.meta_video_available == true then
+            local videoButtonGap = 8 * scale
+            local videoButtonWidth = math.max(1, (innerWidth - videoButtonGap) * 0.5)
+            UI.draw_button({ id = "editor_meta_background_video_import",
+                x = x + padding, y = videoTop + 39 * scale,
+                width = videoButtonWidth, height = 34 * scale,
+                label = "CHANGE VIDEO", action = "editor.meta.media_video",
+                variant = "secondary", accent = true, font = F.medium,
+                text_size = fontSize("small"), clip = contentClip, layer = (layer or 100) + 8 })
+            UI.draw_button({ id = "editor_meta_background_video_remove",
+                x = x + padding + videoButtonWidth + videoButtonGap, y = videoTop + 39 * scale,
+                width = videoButtonWidth, height = 34 * scale,
+                label = "REMOVE VIDEO", action = "editor.meta.media_video_remove",
+                variant = "danger", accent = false, font = F.medium,
+                text_size = fontSize("small"), clip = contentClip, layer = (layer or 100) + 8 })
+        else
+            UI.draw_button({ id = "editor_meta_background_video_import",
+                x = x + padding, y = videoTop + 39 * scale,
+                width = innerWidth, height = 34 * scale,
+                label = "IMPORT VIDEO", action = "editor.meta.media_video",
+                variant = "primary", accent = true, font = F.medium,
+                text_size = fontSize("small"), clip = contentClip, layer = (layer or 100) + 8 })
         end
     else
         for index = 1, #rows do
@@ -2753,19 +2841,31 @@ local function drawVisualizerSettings(state, w, h, layer)
     local scale = ACTIVE_SCALE
     local base = layer or 210
     local panelW = math.min(1060 * scale, w - 40 * scale)
-    local panelH = math.min(740 * scale, h - 40 * scale)
+    local panelH = math.min(860 * scale, h - 40 * scale)
     panelW = math.max(1, panelW)
     panelH = math.max(1, panelH)
     local x = (w - panelW) * 0.5
     local y = (h - panelH) * 0.5
     local padding = 28 * scale
-    local previewSize = math.max(1, math.min(360 * scale, panelH - 176 * scale, panelW * 0.36))
+    local hasBackgroundVideo = state.visualizer_background_video_available == true
+    local fitBackgroundVideo = state.visualizer_fit_background_video == true
+    local previewVerticalReserve = hasBackgroundVideo and 370 * scale or 176 * scale
+    local previewSize = math.max(1, math.min(360 * scale,
+        panelH - previewVerticalReserve, panelW * 0.36))
     local previewX = x + padding
     local previewY = y + 88 * scale
     local controlsX = previewX + previewSize + 34 * scale
     local controlsW = math.max(1, x + panelW - padding - controlsX)
     local controlTop = y + 82 * scale
-    local rowHeight = 66 * scale
+    -- Video-only controls are placed after IMAGE PULSE. Scale their row pitch
+    -- to the available modal height so the added fit/dimmer controls never
+    -- collide with the FFT, blend, color, or footer sections.
+    local videoControlRows = hasBackgroundVideo and (fitBackgroundVideo and 5 or 4) or 0
+    local settingsRowCountForLayout = 6 + videoControlRows
+    local rowHeight = hasBackgroundVideo
+        and math.max(34 * scale, math.min(44 * scale,
+            (panelH - 300 * scale) / math.max(1, settingsRowCountForLayout)))
+        or 66 * scale
 
     -- A high-priority full-screen shield keeps clicks away from the chart and
     -- metadata controls. The modal's own controls are registered above it.
@@ -2786,32 +2886,83 @@ local function drawVisualizerSettings(state, w, h, layer)
         color = C.muted, font = F.regular, anchor = "top-left", layer = base + 3,
     })
 
-    -- Artwork and live spectrum preview. C# supplies the current FFT bands;
-    -- Lua owns the composition, sizing, and skin colors.
-    -- Match the exported video: artwork is shown at full brightness on black
-    -- letterbox/pillarbox space, with no preview-only darkening layer.
+    -- C# supplies the current chart-time-synchronized background video and
+    -- current FFT bands; Lua composes the video, optional first-frame artwork,
+    -- bars, and all preview UI into the same square frame as the export.
     draw.rect({ x = previewX, y = previewY, width = previewSize, height = previewSize,
         color = { r = 0, g = 0, b = 0, a = 255 }, layer = base + 3 })
+    local previewClip = { left = previewX, top = previewY,
+        right = previewX + previewSize, bottom = previewY + previewSize }
+    local useBackgroundVideo = state.visualizer_use_background_video == true
+        and state.visualizer_background_video_available == true
+    local fitVideoToFrame = useBackgroundVideo and fitBackgroundVideo
+    local backgroundVideo = useBackgroundVideo and game.background_video or nil
     local artwork = game.album
-    if artwork ~= nil then
+    local showAlbum = not useBackgroundVideo or state.visualizer_show_album_image_on_first_frame ~= false
+    local imagePulseScale = math.max(1, num(state.visualizer_preview_image_scale, 1))
+
+    -- In fit mode the pulsing album artwork fills the square behind the video.
+    -- The dimmer is applied between the artwork and the fitted video itself.
+    if fitVideoToFrame and artwork ~= nil then
         local sourceW = math.max(1, num(artwork.width, previewSize))
         local sourceH = math.max(1, num(artwork.height, previewSize))
-        local fit = math.min(previewSize / sourceW, previewSize / sourceH)
-        local imagePulseScale = math.max(1, num(state.visualizer_preview_image_scale, 1))
-        local imageW = sourceW * fit * imagePulseScale
-        local imageH = sourceH * fit * imagePulseScale
-        local previewClip = { left = previewX, top = previewY,
-            right = previewX + previewSize, bottom = previewY + previewSize }
+        local fill = math.max(previewSize / sourceW, previewSize / sourceH) * imagePulseScale
+        local imageW = sourceW * fill
+        local imageH = sourceH * fill
         draw.sprite(artwork, {
             x = previewX + (previewSize - imageW) * 0.5,
             y = previewY + (previewSize - imageH) * 0.5,
             width = imageW, height = imageH, alpha = 1.0, clip = previewClip,
             anchor = "top-left", layer = base + 4,
         })
-    else
+        local dimmerAlpha = clamp(num(state.visualizer_background_dimmer, 50), 0, 100) / 100
+        if dimmerAlpha > 0.001 then
+            draw.rect({ x = previewX, y = previewY, width = previewSize, height = previewSize,
+                color = { r = 0, g = 0, b = 0, a = math.floor(dimmerAlpha * 255 + 0.5) },
+                layer = base + 5 })
+        end
+    end
+
+    if backgroundVideo ~= nil then
+        local sourceW = math.max(1, num(backgroundVideo.width, previewSize))
+        local sourceH = math.max(1, num(backgroundVideo.height, previewSize))
+        local scaleVideo = fitVideoToFrame
+            and math.min(previewSize / sourceW, previewSize / sourceH)
+            or math.max(previewSize / sourceW, previewSize / sourceH)
+        local videoW = sourceW * scaleVideo
+        local videoH = sourceH * scaleVideo
+        draw.sprite(backgroundVideo, {
+            x = previewX + (previewSize - videoW) * 0.5,
+            y = previewY + (previewSize - videoH) * 0.5,
+            width = videoW, height = videoH, alpha = 1.0, clip = previewClip,
+            anchor = "top-left", layer = base + 6,
+        })
+    end
+
+    if artwork ~= nil and showAlbum then
+        local sourceW = math.max(1, num(artwork.width, previewSize))
+        local sourceH = math.max(1, num(artwork.height, previewSize))
+        local fit = math.min(previewSize / sourceW, previewSize / sourceH)
+        local imageW = sourceW * fit * imagePulseScale
+        local imageH = sourceH * fit * imagePulseScale
+        local imageAlpha = 1.0
+        if useBackgroundVideo then
+            local fadeSeconds = clamp(num(state.visualizer_album_image_fade_time_ms, 1500), 100, 10000) / 1000
+            local elapsed = math.max(0, num(state.visualizer_preview_video_clip_elapsed, 0))
+            imageAlpha = clamp(1 - elapsed / fadeSeconds, 0, 1)
+        end
+        if imageAlpha > 0.001 then
+            draw.sprite(artwork, {
+                x = previewX + (previewSize - imageW) * 0.5,
+                y = previewY + (previewSize - imageH) * 0.5,
+                width = imageW, height = imageH, alpha = imageAlpha, clip = previewClip,
+                anchor = "top-left", layer = base + 7,
+            })
+        end
+    elseif not useBackgroundVideo and artwork == nil then
         draw.text("NO ALBUM ART", { x = previewX + previewSize * 0.5,
             y = previewY + previewSize * 0.5, size = fontSize("body"),
-            color = C.muted, font = F.medium, anchor = "center", layer = base + 4 })
+            color = C.muted, font = F.medium, anchor = "center", layer = base + 7 })
     end
     local bands = state.visualizer_preview_bands or {}
     local count = math.min(#bands, math.max(0, num(state.visualizer_bar_count, 45)))
@@ -2844,14 +2995,14 @@ local function drawVisualizerSettings(state, w, h, layer)
                 local barW = math.max(1, nextX - barX - gapPx)
                 draw.rect({ x = barX, y = previewY + previewSize - barHeight,
                     width = barW, height = barHeight, color = barColor,
-                    blend = barBlend, layer = base + 6 })
+                    blend = barBlend, layer = base + 8 })
             end
         end
     else
         draw.text("IMPORT SONG AUDIO TO PREVIEW", {
             x = previewX + previewSize * 0.5, y = previewY + previewSize * 0.5,
             size = fontSize("small"), color = C.muted, font = F.regular,
-            anchor = "center", layer = base + 7,
+            anchor = "center", layer = base + 9,
         })
     end
     UI.draw_button({ id = "editor_visualizer_modal_play_audio", x = previewX,
@@ -2869,7 +3020,8 @@ local function drawVisualizerSettings(state, w, h, layer)
         anchor = "top-left", layer = base + 10,
     })
 
-    local function drawVisualizerSlider(id, caption, value, minimum, maximum, suffix, index)
+
+    local function drawVisualizerSlider(id, caption, value, minimum, maximum, suffix, index, step)
         local rowY = controlTop + index * rowHeight
         local editing = tostring(state.visualizer_editing_field or "") == id
         local fieldText = editing and tostring(state.visualizer_editing_text or "")
@@ -2880,8 +3032,8 @@ local function drawVisualizerSettings(state, w, h, layer)
         local fieldGap = 12 * scale
         local trackW = math.max(1, controlsW - fieldW - fieldGap)
         local fieldX = controlsX + controlsW - fieldW
-        local fieldY = rowY + 9 * scale
-        local fieldH = 34 * scale
+        local fieldY = rowY + (hasBackgroundVideo and 6 or 9) * scale
+        local fieldH = (hasBackgroundVideo and 30 or 34) * scale
         UI.draw_input({
             id = "editor_visualizer_modal_" .. id .. "_value",
             x = fieldX, y = fieldY, width = fieldW, height = fieldH,
@@ -2928,7 +3080,7 @@ local function drawVisualizerSettings(state, w, h, layer)
         end
 
         local trackX = controlsX
-        local trackY = rowY + 30 * scale
+        local trackY = rowY + (hasBackgroundVideo and 28 or 30) * scale
         local trackH = 7 * scale
         local ratio = clamp((num(value, minimum) - minimum) / math.max(1, maximum - minimum), 0, 1)
         draw.rect({ x = trackX, y = trackY, width = trackW, height = trackH,
@@ -2940,13 +3092,53 @@ local function drawVisualizerSettings(state, w, h, layer)
         local thumbW = 14 * scale
         local thumbX = clamp(trackX + trackW * ratio - thumbW * 0.5,
             trackX, trackX + trackW - thumbW)
-        draw.rect({ x = thumbX, y = trackY - 7 * scale, width = thumbW,
-            height = 21 * scale, color = C.text, layer = base + 7 })
-        ui.slider({ id = "editor_visualizer_modal_" .. id .. "_slider", x = trackX, y = rowY + 20 * scale,
-            width = trackW, height = 28 * scale,
-            min = minimum, max = maximum, step = 1,
+        local thumbTop = trackY - (hasBackgroundVideo and 5 or 7) * scale
+        draw.rect({ x = thumbX, y = thumbTop, width = thumbW,
+            height = (hasBackgroundVideo and 17 or 21) * scale, color = C.text, layer = base + 7 })
+        ui.slider({ id = "editor_visualizer_modal_" .. id .. "_slider", x = trackX, y = rowY + (hasBackgroundVideo and 17 or 20) * scale,
+            width = trackW, height = (hasBackgroundVideo and 26 or 28) * scale,
+            min = minimum, max = maximum, value = num(value, minimum), step = step or 1,
             action = "editor.visualizer." .. id .. ".change",
             release_action = "editor.visualizer.save" })
+    end
+
+    local function drawVisualizerToggle(id, caption, enabled, index)
+        local rowY = controlTop + index * rowHeight
+        -- Keep the caption in the same left-side label area as the slider rows,
+        -- leaving the numeric-value column clear for the ON/OFF field.
+        local fieldW = math.min(160 * scale, math.max(112 * scale, controlsW * 0.28))
+        local fieldGap = 12 * scale
+        local fieldX = controlsX + controlsW - fieldW
+        local captionClip = {
+            left = controlsX, top = rowY,
+            right = math.max(controlsX + 1, fieldX - fieldGap),
+            bottom = rowY + rowHeight - 2 * scale,
+        }
+        -- Unlike slider captions, this row has no track beneath it. Center its
+        -- label against the ON/OFF field rather than using the slider caption's
+        -- top-aligned position.
+        local fieldY = rowY + (hasBackgroundVideo and 6 or 9) * scale
+        local fieldH = (hasBackgroundVideo and 30 or 34) * scale
+        local captionSize = fontSize("small")
+        local captionY = fieldY + math.max(0, (fieldH - captionSize) * 0.5)
+        label(caption, controlsX, captionY, captionSize, C.muted, nil,
+            base + 4, F.medium, captionClip)
+
+        -- Use the same flat field treatment as the slider's numeric input. The
+        -- slider track is omitted and its value field becomes an ON/OFF button.
+        UI.draw_button({
+            id = "editor_visualizer_modal_" .. id,
+            x = fieldX, y = fieldY, width = fieldW, height = fieldH,
+            label = enabled and "ON" or "OFF",
+            action = "editor.visualizer." .. id,
+            value = not enabled,
+            background_color = enabled and C.selected or C.button,
+            text_color = C.text,
+            accent = false,
+            variant = "secondary",
+            font = F.medium, text_size = fontSize("small"),
+            hit_test_priority = 820, layer = base + 8,
+        })
     end
 
     drawVisualizerSlider("gain", "GAIN", state.visualizer_gain, 1, 48, "x", 0)
@@ -2956,7 +3148,25 @@ local function drawVisualizerSettings(state, w, h, layer)
     drawVisualizerSlider("gap", "BAR GAP", state.visualizer_gap, 0, 6, " px", 4)
     drawVisualizerSlider("image_pulse", "IMAGE PULSE", state.visualizer_image_pulse, 0, 100, "%", 5)
 
-    local fftY = controlTop + 6 * rowHeight + 2 * scale
+    local settingsRowCount = 6
+    if hasBackgroundVideo then
+        drawVisualizerToggle("use_background_video", "USE BACKGROUND VIDEO",
+            state.visualizer_use_background_video == true, 6)
+        drawVisualizerToggle("show_album_image_on_first_frame", "SHOW ALBUM IMAGE ON FIRST FRAME",
+            state.visualizer_show_album_image_on_first_frame ~= false, 7)
+        drawVisualizerSlider("album_fade", "ALBUM IMAGE FADE TIME",
+            state.visualizer_album_image_fade_time_ms, 100, 10000, " ms", 8, 100)
+        drawVisualizerToggle("fit_background_video", "FIT VIDEO TO FRAME",
+            state.visualizer_fit_background_video == true, 9)
+        settingsRowCount = 10
+        if state.visualizer_fit_background_video == true then
+            drawVisualizerSlider("background_dimmer", "BACKGROUND DIMMER",
+                state.visualizer_background_dimmer, 0, 100, "%", 10, 5)
+            settingsRowCount = 11
+        end
+    end
+
+    local fftY = controlTop + settingsRowCount * rowHeight + 2 * scale
     label("FFT WINDOW", controlsX, fftY, fontSize("small"), C.muted, nil, base + 4, F.medium)
     local fftGap = 8 * scale
     local fftW = math.max(1, (controlsW - fftGap * 2) / 3)
@@ -2970,7 +3180,7 @@ local function drawVisualizerSettings(state, w, h, layer)
             text_size = fontSize("small"), hit_test_priority = 700, layer = base + 8 })
     end
 
-    local blendY = fftY + 66 * scale
+    local blendY = fftY + (hasBackgroundVideo and 58 or 66) * scale
     label("BAR BLENDING", controlsX, blendY, fontSize("small"), C.muted, nil, base + 4, F.medium)
     local blendModes = {
         { id = "normal", label = "NORMAL" },
@@ -2990,6 +3200,9 @@ local function drawVisualizerSettings(state, w, h, layer)
             hit_test_priority = 700, layer = base + 8 })
     end
 
+    -- BAR BLENDING buttons occupy blendY + 22 .. blendY + 54.
+    -- Keep BAR COLOR below that row in both layouts; the old video-specific
+    -- +46 offset put the label underneath the buttons' higher draw layer.
     label("BAR COLOR", controlsX, blendY + 58 * scale, fontSize("small"), C.muted, nil, base + 4, F.medium)
     local colorOptions = state.visualizer_color_options or {}
     local currentColor = tostring(state.visualizer_color or "#F87171")
@@ -3029,6 +3242,127 @@ local function drawVisualizerSettings(state, w, h, layer)
         y = footerY, width = buttonW, height = buttonH, label = "CLOSE",
         action = "editor.visualizer.close", variant = "primary", font = F.medium,
         text_size = fontSize("small"), hit_test_priority = 700, layer = base + 8 })
+end
+
+local function drawBackgroundVideoImportSettings(state, w, h, layer)
+    if state.background_video_import_settings_open ~= true then return end
+
+    local scale = ACTIVE_SCALE
+    local base = layer or 230
+    local panelW = math.max(1, math.min(760 * scale, w - 40 * scale))
+    local panelH = math.max(1, math.min(420 * scale, h - 40 * scale))
+    local x = (w - panelW) * 0.5
+    local y = (h - panelH) * 0.5
+    local padding = 28 * scale
+    local quality = clamp(num(state.background_video_import_quality, 65), 0, 100)
+    local outputFormat = tostring(state.background_video_import_format or "webm"):lower() == "mp4" and "mp4" or "webm"
+
+    -- Match the preview visualizer modal: a dimming shield, accented panel,
+    -- clearly separated settings area, and a fixed footer for the final action.
+    ui.button({ id = "editor_background_video_import_backdrop", x = 0, y = 0,
+        width = w, height = h, action = "editor.background_video_import.block" })
+    draw.rect({ x = 0, y = 0, width = w, height = h,
+        color = { r = 0, g = 0, b = 0, a = 205 }, layer = base })
+    UI.draw_panel({ id = "editor_background_video_import_panel", x = x, y = y,
+        width = panelW, height = panelH, color = C.panel, alpha = 0.99, layer = base + 1 })
+    draw.rect({ x = x, y = y, width = panelW, height = 3 * scale,
+        color = C.accent, layer = base + 2 })
+
+    draw.text("IMPORT BACKGROUND VIDEO", {
+        x = x + padding, y = y + 25 * scale, size = fontSize("heading"),
+        color = C.text, font = F.medium, anchor = "top-left", layer = base + 3,
+    })
+    draw.text("Choose the output format and compression quality.", {
+        x = x + padding, y = y + 56 * scale, size = fontSize("small"),
+        color = C.muted, font = F.regular, anchor = "top-left", layer = base + 3,
+    })
+
+    local infoY = y + 112 * scale
+    draw.rect({ x = x + padding, y = infoY, width = panelW - padding * 2,
+        height = 78 * scale, color = C.button, layer = base + 4 })
+    local formatButtonW = 72 * scale
+    local formatButtonH = 28 * scale
+    local formatGap = 7 * scale
+    local formatX = x + panelW - padding - formatButtonW * 2 - formatGap
+    draw.text("OUTPUT FORMAT", {
+        x = formatX, y = infoY + 8 * scale, size = fontSize("small"),
+        color = C.muted, font = F.medium, anchor = "top-left", layer = base + 5,
+    })
+    UI.draw_button({ id = "editor_background_video_import_format_webm",
+        x = formatX, y = infoY + 34 * scale, width = formatButtonW, height = formatButtonH,
+        label = "WEBM", action = "editor.background_video_import.format", value = "webm",
+        selected = outputFormat == "webm", variant = outputFormat == "webm" and "primary" or "secondary",
+        font = F.medium, text_size = fontSize("small"), hit_test_priority = 770, layer = base + 7 })
+    UI.draw_button({ id = "editor_background_video_import_format_mp4",
+        x = formatX + formatButtonW + formatGap, y = infoY + 34 * scale,
+        width = formatButtonW, height = formatButtonH, label = "MP4",
+        action = "editor.background_video_import.format", value = "mp4",
+        selected = outputFormat == "mp4", variant = outputFormat == "mp4" and "primary" or "secondary",
+        font = F.medium, text_size = fontSize("small"), hit_test_priority = 770, layer = base + 7 })
+    draw.text(fittedMeasuredText(tostring(state.background_video_import_file_name or "Selected video"),
+            formatX - x - padding - 28 * scale, fontSize("body"), F.medium), {
+        x = x + padding + 14 * scale, y = infoY + 14 * scale,
+        size = fontSize("body"), color = C.text, font = F.medium,
+        anchor = "top-left", layer = base + 5,
+    })
+    draw.text(outputFormat == "mp4"
+            and "H.264 / MP4  ·  60 FPS  ·  MAX 1080P  ·  AUDIO REMOVED"
+            or "VP9 / WEBM  ·  60 FPS  ·  MAX 1080P  ·  AUDIO REMOVED", {
+        x = x + padding + 14 * scale, y = infoY + 48 * scale,
+        size = fontSize("small"), color = C.muted, font = F.regular,
+        anchor = "top-left", layer = base + 5,
+    })
+
+    local qualityY = infoY + 112 * scale
+    label("VIDEO QUALITY", x + padding, qualityY, fontSize("small"), C.muted,
+        nil, base + 4, F.medium)
+    draw.text(tostring(math.floor(quality + 0.5)) .. "%", {
+        x = x + panelW - padding, y = qualityY,
+        size = fontSize("body"), color = C.text, font = F.medium,
+        anchor = "right", layer = base + 5,
+    })
+
+    local trackX = x + padding
+    local trackW = math.max(1, panelW - padding * 2)
+    local trackY = qualityY + 36 * scale
+    local trackH = 7 * scale
+    local ratio = quality / 100
+    draw.rect({ x = trackX, y = trackY, width = trackW, height = trackH,
+        color = C.hover, layer = base + 5 })
+    if ratio > 0 then
+        draw.rect({ x = trackX, y = trackY, width = trackW * ratio, height = trackH,
+            color = C.accent, layer = base + 6 })
+    end
+    local thumbW = 14 * scale
+    local thumbX = clamp(trackX + trackW * ratio - thumbW * 0.5,
+        trackX, trackX + trackW - thumbW)
+    draw.rect({ x = thumbX, y = trackY - 7 * scale, width = thumbW,
+        height = 21 * scale, color = C.text, layer = base + 7 })
+    ui.slider({ id = "editor_background_video_import_quality_slider",
+        x = trackX, y = trackY - 10 * scale, width = trackW, height = 28 * scale,
+        min = 0, max = 100, step = 1, value = quality,
+        action = "editor.background_video_import.quality.change",
+        release_action = "editor.background_video_import.quality.apply" })
+    draw.text("Higher quality preserves more detail and creates a larger file.", {
+        x = x + padding, y = trackY + 26 * scale, size = fontSize("small"),
+        color = C.muted, font = F.regular, anchor = "top-left", layer = base + 5,
+    })
+
+    local footerY = y + panelH - 54 * scale
+    local buttonH = 36 * scale
+    local cancelW = 116 * scale
+    local importW = 156 * scale
+    UI.draw_button({ id = "editor_background_video_import_confirm",
+        x = x + padding, y = footerY, width = importW, height = buttonH,
+        label = "IMPORT VIDEO", action = "editor.background_video_import.confirm",
+        variant = "primary", font = F.medium, text_size = fontSize("small"),
+        hit_test_priority = 760, layer = base + 8 })
+    UI.draw_button({ id = "editor_background_video_import_cancel",
+        x = x + panelW - padding - cancelW, y = footerY,
+        width = cancelW, height = buttonH, label = "CANCEL",
+        action = "editor.background_video_import.cancel", variant = "secondary",
+        font = F.medium, text_size = fontSize("small"),
+        hit_test_priority = 760, layer = base + 8 })
 end
 
 function init() end
@@ -3187,6 +3521,7 @@ function render()
     drawDeleteDifficultyPopup(s, w, h, 170)
     drawCreateDifficultyPopup(s, w, h, 180)
     drawVisualizerSettings(s, w, h, 210)
+    drawBackgroundVideoImportSettings(s, w, h, 230)
 end
 
 -- Retained only for the built-in C# emergency renderer. Normal chart editor

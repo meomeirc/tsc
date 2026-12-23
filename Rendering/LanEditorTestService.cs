@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -32,6 +33,18 @@ internal static class LanGameResourceOpus
             throw new InvalidDataException("Game resource size must be between 47 bytes and 100 MiB.");
         ValidateOggOpus(Transform(resourceBytes));
     }
+
+    public static byte[] DecodeGameResource(ReadOnlySpan<byte> resourceBytes)
+    {
+        if (resourceBytes.Length is < 47 or > MaxInputBytes)
+            throw new InvalidDataException("Game resource size must be between 47 bytes and 100 MiB.");
+        var decoded = Transform(resourceBytes);
+        ValidateOggOpus(decoded);
+        return decoded;
+    }
+
+    public static void ValidateOggOpusData(ReadOnlySpan<byte> oggBytes)
+        => ValidateOggOpus(oggBytes);
 
     private static byte[] Transform(ReadOnlySpan<byte> data)
     {
@@ -171,6 +184,14 @@ internal static class LanGameResourceOpus
     }
 }
 
+
+internal sealed record LanEditorTestMetadataPayload(
+    string Title,
+    string Artist,
+    double Bpm,
+    byte[] Cover,
+    string? ScPasscode,
+    byte[]? Preview);
 
 internal static class LanEditorTestMetadataPacket
 {
@@ -312,6 +333,30 @@ internal static class LanEditorTestMetadataPacket
         var title = StrictUtf8.GetString(packet.Slice(titleStart, titleLength));
         var artist = StrictUtf8.GetString(packet.Slice(artistStart, artistLength));
         return Encode(songId, title, artist, bpm, packet.Slice(imageStart, imageLength));
+    }
+
+    public static LanEditorTestMetadataPayload Decode(ReadOnlySpan<byte> packet)
+    {
+        Validate(packet);
+        var version2 = packet[..8].SequenceEqual("TSTMETA2"u8);
+        var headerBytes = version2 ? HeaderV2Bytes : HeaderV1Bytes;
+        var bpm = BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(packet.Slice(12, 8)));
+        var titleLength = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(20, 4)));
+        var artistLength = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(24, 4)));
+        var imageLength = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(28, 4)));
+        var previewLength = version2 ? checked((int)BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(32, 4))) : 0;
+        var passcodeLength = version2 ? checked((int)BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(36, 4))) : 0;
+        var titleStart = headerBytes;
+        var artistStart = checked(titleStart + titleLength);
+        var imageStart = checked(artistStart + artistLength);
+        var passcodeStart = checked(imageStart + imageLength);
+        var previewStart = checked(passcodeStart + passcodeLength);
+        var title = StrictUtf8.GetString(packet.Slice(titleStart, titleLength));
+        var artist = StrictUtf8.GetString(packet.Slice(artistStart, artistLength));
+        var cover = packet.Slice(imageStart, imageLength).ToArray();
+        var passcode = passcodeLength > 0 ? Encoding.ASCII.GetString(packet.Slice(passcodeStart, passcodeLength)) : null;
+        var preview = version2 ? packet.Slice(previewStart, previewLength).ToArray() : null;
+        return new LanEditorTestMetadataPayload(title, artist, bpm, cover, passcode, preview);
     }
 
     private static void ValidateCommon(
@@ -502,6 +547,9 @@ internal sealed class LanEditorTestService : IDisposable
     private const int DefaultPort = 8765;
     private const int MaxMusicBytes = 100 * 1024 * 1024;
     private const int MaxChartBytes = 8 * 1024 * 1024;
+    private const int MaxTstsPackageBytes = 32 * 1024 * 1024;
+    private const long MaxTstsUnpackedBytes = 128L * 1024 * 1024;
+    private const int MaxTstsArchiveEntries = 128;
     private const int MaxJudgmentsBytes = 1024 * 1024;
     private const int MaxMetadataPacketBytes = 40 + 2 * 1024 + LanEditorTestMetadataPacket.MaxImageBytes + LanEditorTestMetadataPacket.MaxPreviewBytes;
     private const int MaxActiveClients = 32;
@@ -525,15 +573,19 @@ internal sealed class LanEditorTestService : IDisposable
     private static readonly Regex AvailabilityPathPattern = new(@"\A/tst-editor/v1/songs/(999999[123])/(easy|normal|hard|expert|sc)/availability\z", RegexOptions.Compiled);
     private static readonly Regex MetadataPathPattern = new(@"\A/tst-editor/v([12])/songs/(999999[123])/metadata\z", RegexOptions.Compiled);
     private static readonly Regex ResourcePathPattern = new(@"\A/tst-editor/v1/songs/(999999[123])/(easy|normal|hard|expert|sc)/(chart\.ares|music\.opus)\z", RegexOptions.Compiled);
+    private static readonly Regex PackagePathPattern = new(@"\A/tst-editor/v1/songs/(999999[123])/(easy|normal|hard|expert|sc)/([0-9a-f]{64})\.tsts\z", RegexOptions.Compiled);
 
     private readonly object _sync = new();
     private readonly object _musicCacheSync = new();
     private readonly string _audioDirectory;
     private readonly string _chartDirectory;
+    private readonly string? _packagePath;
+    private readonly string? _packageMetadataPath;
     private readonly int _port;
     private readonly bool _adbOnly;
     private readonly Action<string> _log;
     private readonly Dictionary<(string Peer, string PlayId), PlaySnapshot> _snapshots = new();
+    private readonly Dictionary<(string Peer, string PlayId), PackagePlaySnapshot> _packageSnapshots = new();
     private readonly Dictionary<(string Peer, string PlayId), long> _retired = new();
     private readonly Dictionary<(string Peer, string PlayId), HashSet<string>> _served = new();
     private readonly ConcurrentDictionary<int, TcpClient> _clients = new();
@@ -541,6 +593,7 @@ internal sealed class LanEditorTestService : IDisposable
     private readonly SemaphoreSlim _clientSlots = new(MaxActiveClients, MaxActiveClients);
     private int _nextClientId;
     private PreparedPackage? _current;
+    private PreparedTstsPackage? _currentTsts;
     private byte[]? _cachedMusicDigest;
     private byte[]? _cachedMusic;
     private string _message = "Preparing LAN test exports";
@@ -551,10 +604,14 @@ internal sealed class LanEditorTestService : IDisposable
     private Task? _udpTask;
     private Task? _monitorTask;
 
-    public LanEditorTestService(string audioDirectory, string chartDirectory, int port, bool adbOnly, Action<string> log)
+    public LanEditorTestService(
+        string audioDirectory, string chartDirectory, int port, bool adbOnly, Action<string> log,
+        string? packagePath = null)
     {
         _audioDirectory = Path.GetFullPath(audioDirectory);
         _chartDirectory = Path.GetFullPath(chartDirectory);
+        _packagePath = string.IsNullOrWhiteSpace(packagePath) ? null : Path.GetFullPath(packagePath);
+        _packageMetadataPath = _packagePath is null ? null : Path.Combine(Path.GetDirectoryName(_packagePath)!, "metadata.bin");
         _port = port > 0 ? port : DefaultPort;
         _adbOnly = adbOnly;
         _log = log ?? (_ => { });
@@ -601,7 +658,9 @@ internal sealed class LanEditorTestService : IDisposable
                 _monitorTask = Task.Run(() => MonitorLoopAsync(shutdown.Token));
             }
 
-            _log("Chart fallback: OFF (exact difficulty only)");
+            _log(_packagePath is null
+                ? "Transfer mode: LEGACY (separate chart.ares + music.opus)"
+                : "Transfer mode: complete .tsts package (exact difficulty only)");
             _log(_adbOnly
                 ? $"Editor service listening on loopback TCP {_port} (ADB only; LAN disabled)"
                 : $"Editor service listening on TCP {_port} + LAN discovery");
@@ -760,6 +819,9 @@ internal sealed class LanEditorTestService : IDisposable
 
     private bool RefreshDataCore(out string message)
     {
+        if (_packagePath is not null)
+            return RefreshTstsPackageCore(out message);
+
         try
         {
             var selected = SelectFiles();
@@ -802,6 +864,201 @@ internal sealed class LanEditorTestService : IDisposable
                 _log(message);
             return false;
         }
+    }
+
+    private bool RefreshTstsPackageCore(out string message)
+    {
+        try
+        {
+            var packagePath = _packagePath!;
+            var directory = Path.GetDirectoryName(packagePath)!;
+            if (File.Exists(Path.Combine(directory, ".lan-test-writing")))
+                throw new InvalidOperationException("LAN test data is being refreshed; retry shortly.");
+
+            var identity = GetTstsPackageIdentity(packagePath);
+            lock (_sync)
+            {
+                Prune(Environment.TickCount64);
+                if (_currentTsts is not null && string.Equals(_currentTsts.Identity, identity, StringComparison.Ordinal))
+                {
+                    message = _message;
+                    return true;
+                }
+                _currentTsts = null;
+            }
+
+            var prepared = LoadTstsPackage(packagePath, identity);
+            message = $"Ready: {Path.GetFileName(packagePath)}; charts: {string.Join(", ", Difficulties.Where(prepared.Charts.Contains))}";
+            bool changed;
+            lock (_sync)
+            {
+                _currentTsts = prepared;
+                changed = !string.Equals(message, _message, StringComparison.Ordinal);
+                _message = message;
+            }
+            if (changed)
+                _log(message);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException or SocketException)
+        {
+            message = "Not ready: " + ex.Message;
+            bool changed;
+            lock (_sync)
+            {
+                _currentTsts = null;
+                changed = !string.Equals(message, _message, StringComparison.Ordinal);
+                _message = message;
+            }
+            if (changed)
+                _log(message);
+            return false;
+        }
+    }
+
+    private string GetTstsPackageIdentity(string path)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists || info.Length is <= 0 or > MaxTstsPackageBytes)
+            throw new InvalidDataException($"The .tsts package must be between 1 byte and {MaxTstsPackageBytes / (1024 * 1024)} MiB.");
+        var identity = Path.GetFullPath(path) + "\0" + info.Length.ToString(CultureInfo.InvariantCulture) + "\0" +
+                       info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture) + "\0" +
+                       info.CreationTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+        if (_packageMetadataPath is null)
+            return identity;
+        var metadata = new FileInfo(_packageMetadataPath);
+        return metadata.Exists
+            ? identity + "\0metadata\0" + metadata.Length.ToString(CultureInfo.InvariantCulture) + "\0" +
+              metadata.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture) + "\0" +
+              metadata.CreationTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture)
+            : identity + "\0metadata-missing";
+    }
+
+    private PreparedTstsPackage LoadTstsPackage(string path, string beforeIdentity)
+    {
+        var packageBytes = File.ReadAllBytes(path);
+        if (packageBytes.Length is <= 0 or > MaxTstsPackageBytes)
+            throw new InvalidDataException("The .tsts package exceeds the 32 MiB client limit.");
+        if (!string.Equals(GetTstsPackageIdentity(path), beforeIdentity, StringComparison.Ordinal))
+            throw new InvalidDataException("Package changed while reading; wait for the export to finish.");
+
+        var charts = new HashSet<string>(StringComparer.Ordinal);
+        var judgments = new Dictionary<string, JudgmentWindow>(StringComparer.Ordinal);
+        double? bpm = null;
+        using (var memory = new MemoryStream(packageBytes, writable: false))
+        using (var archive = new ZipArchive(memory, ZipArchiveMode.Read, leaveOpen: false))
+        {
+            if (archive.Entries.Count > MaxTstsArchiveEntries || archive.Entries.Sum(entry => entry.Length) > MaxTstsUnpackedBytes)
+                throw new InvalidDataException("The .tsts archive exceeds 128 entries or 128 MiB uncompressed.");
+
+            var entries = new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal);
+            foreach (var entry in archive.Entries)
+            {
+                var name = entry.FullName;
+                var normalized = name.TrimEnd('/');
+                if (string.IsNullOrWhiteSpace(name) || name.Contains('\\') || name.Contains(':') ||
+                    name.StartsWith("/", StringComparison.Ordinal) ||
+                    normalized.Split('/').Any(part => part is "" or "." or "..") ||
+                    ((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
+                    throw new InvalidDataException("The .tsts archive contains an unsafe entry: " + name);
+                if (!entries.TryAdd(normalized, entry))
+                    throw new InvalidDataException("The .tsts archive contains a duplicate entry: " + normalized);
+            }
+
+            if (!entries.TryGetValue("song.json", out var songJsonEntry))
+                throw new InvalidDataException("The .tsts package is missing root song.json.");
+            if (!entries.TryGetValue("song.opus", out var musicEntry))
+                throw new InvalidDataException("The .tsts package is missing song.opus.");
+            var songJsonBytes = ReadTstsEntry(songJsonEntry, 1024 * 1024);
+            using (var document = JsonDocument.Parse(songJsonBytes))
+            {
+                if (document.RootElement.ValueKind != JsonValueKind.Object)
+                    throw new InvalidDataException("song.json must contain an object.");
+                if (document.RootElement.TryGetProperty("bpm", out var bpmElement) &&
+                    bpmElement.ValueKind == JsonValueKind.Number && bpmElement.TryGetDouble(out var parsedBpm) &&
+                    double.IsFinite(parsedBpm) && parsedBpm is > 0 and <= 10000)
+                    bpm = parsedBpm;
+
+                if (document.RootElement.TryGetProperty("judgment_windows_ms", out var profilesElement))
+                {
+                    if (profilesElement.ValueKind != JsonValueKind.Object)
+                        throw new InvalidDataException("judgment_windows_ms must be an object.");
+                    foreach (var difficultyProperty in profilesElement.EnumerateObject())
+                    {
+                        var difficulty = difficultyProperty.Name;
+                        if (!Difficulties.Contains(difficulty, StringComparer.Ordinal))
+                            throw new InvalidDataException("Unknown judgment difficulty: " + difficulty);
+                        var profile = difficultyProperty.Value;
+                        if (profile.ValueKind != JsonValueKind.Object ||
+                            !profile.TryGetProperty("perfect_plus", out var plusElement) || !plusElement.TryGetInt32(out var plus) ||
+                            !profile.TryGetProperty("perfect", out var perfectElement) || !perfectElement.TryGetInt32(out var perfect) ||
+                            !profile.TryGetProperty("good", out var goodElement) || !goodElement.TryGetInt32(out var good))
+                            throw new InvalidDataException($"{difficulty}: judgment windows must be integer perfect_plus, perfect and good values.");
+                        if (plus < 1 || plus > perfect || perfect > good)
+                            throw new InvalidDataException($"{difficulty}: require 1 <= Perfect+ <= Perfect <= Good.");
+                        judgments[difficulty] = new JudgmentWindow(plus, perfect, good);
+                    }
+                }
+            }
+
+            var music = ReadTstsEntry(musicEntry, MaxMusicBytes);
+            if (music.AsSpan().StartsWith("OggS"u8))
+                LanGameResourceOpus.ValidateOggOpusData(music);
+            else
+                LanGameResourceOpus.ValidateGameResource(music);
+
+            foreach (var difficulty in Difficulties)
+            {
+                if (!entries.TryGetValue($"charts/{difficulty}.ares", out var chartEntry))
+                    continue;
+                var chartBytes = ReadTstsEntry(chartEntry, MaxChartBytes);
+                if (chartBytes.Length < 16)
+                    throw new InvalidDataException($"charts/{difficulty}.ares is too short.");
+                charts.Add(difficulty);
+            }
+            if (charts.Count == 0)
+                throw new InvalidDataException("The .tsts package contains no charts/easy.ares, normal.ares, hard.ares, expert.ares or sc.ares.");
+        }
+
+        byte[]? metadataPacket = null;
+        if (_packageMetadataPath is not null && File.Exists(_packageMetadataPath))
+        {
+            try
+            {
+                var candidate = ReadExport(_packageMetadataPath, MaxMetadataPacketBytes);
+                LanEditorTestMetadataPacket.Validate(candidate);
+                metadataPacket = candidate;
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+            {
+                _log("Live difficulty-screen metadata unavailable: " + ex.Message);
+            }
+        }
+        if (!string.Equals(GetTstsPackageIdentity(path), beforeIdentity, StringComparison.Ordinal))
+            throw new InvalidDataException("Package changed while reading; wait for the export to finish.");
+        return new PreparedTstsPackage(beforeIdentity, packageBytes, Convert.ToHexString(SHA256.HashData(packageBytes)).ToLowerInvariant(),
+            charts, judgments, bpm, metadataPacket);
+    }
+
+    private static byte[] ReadTstsEntry(ZipArchiveEntry entry, int maximum)
+    {
+        if (entry.Length is <= 0 || entry.Length > maximum)
+            throw new InvalidDataException($"Invalid size for {entry.FullName}; maximum {maximum:N0} bytes.");
+        using var source = entry.Open();
+        using var output = new MemoryStream(checked((int)entry.Length));
+        var buffer = new byte[64 * 1024];
+        while (true)
+        {
+            var read = source.Read(buffer, 0, buffer.Length);
+            if (read <= 0)
+                break;
+            if (output.Length + read > maximum)
+                throw new InvalidDataException("Oversized package entry: " + entry.FullName);
+            output.Write(buffer, 0, read);
+        }
+        if (output.Length != entry.Length)
+            throw new InvalidDataException("Incomplete package entry: " + entry.FullName);
+        return output.ToArray();
     }
 
     private SelectedFiles SelectFiles()
@@ -1064,7 +1321,8 @@ internal sealed class LanEditorTestService : IDisposable
 
             var availability = AvailabilityPathPattern.Match(path);
             var resourceMatch = ResourcePathPattern.Match(path);
-            var routeMatch = availability.Success ? availability : resourceMatch;
+            var packageMatch = PackagePathPattern.Match(path);
+            var routeMatch = availability.Success ? availability : resourceMatch.Success ? resourceMatch : packageMatch;
             if (!routeMatch.Success || query.Count != 1 || !query.TryGetValue("play", out var playValues) ||
                 playValues.Count != 1 || !PlayIdPattern.IsMatch(playValues[0]))
                 throw new LanRequestException(400, "Expected a LAN resource and one 16-digit hexadecimal play ID");
@@ -1081,7 +1339,10 @@ internal sealed class LanEditorTestService : IDisposable
                 }
                 else
                 {
-                    var body = JsonSerializer.SerializeToUtf8Bytes(Reserve(peer, playId, song, difficulty));
+                    var reservation = _packagePath is null
+                        ? Reserve(peer, playId, song, difficulty)
+                        : ReserveTstsPackage(peer, playId, song, difficulty);
+                    var body = JsonSerializer.SerializeToUtf8Bytes(reservation);
                     if (!Reply(stream, 200, "OK", body, "application/json"))
                         Release(peer, playId, song, difficulty);
                 }
@@ -1090,6 +1351,17 @@ internal sealed class LanEditorTestService : IDisposable
 
             if (release)
                 throw new LanRequestException(404, "Only availability reservations can be released");
+            if (packageMatch.Success)
+            {
+                if (_packagePath is null)
+                    throw new LanRequestException(404, "Complete .tsts package transfer is disabled in LEGACY mode");
+                var checksum = routeMatch.Groups[3].Value;
+                var package = GetTstsPackage(peer, playId, song, difficulty, checksum);
+                Reply(stream, 200, "OK", package, "application/zip");
+                return;
+            }
+            if (_packagePath is not null)
+                throw new LanRequestException(404, "Separate chart/music downloads are disabled; request the complete .tsts package");
             var resource = routeMatch.Groups[3].Value;
             var response = GetResource(peer, playId, song, difficulty, resource);
             if (Reply(stream, 200, "OK", response.Body, "application/octet-stream", response.Windows))
@@ -1217,7 +1489,8 @@ internal sealed class LanEditorTestService : IDisposable
             throw new LanRequestException(404, "Unknown Local Test song ID");
         lock (_sync)
         {
-            if (_current?.MetadataPacket is not { Length: > 0 } packet)
+            var packet = _packagePath is null ? _current?.MetadataPacket : _currentTsts?.MetadataPacket;
+            if (packet is not { Length: > 0 })
                 throw new LanRequestException(404, "Complete live metadata is unavailable");
             try
             {
@@ -1295,14 +1568,92 @@ internal sealed class LanEditorTestService : IDisposable
         }
     }
 
+    private Dictionary<string, object> ReserveTstsPackage(string peer, string playId, int song, string difficulty)
+    {
+        if (song is not (9999991 or 9999992 or 9999993) || !Difficulties.Contains(difficulty, StringComparer.Ordinal))
+            throw new LanRequestException(404, "Unknown LAN song or difficulty");
+        var key = (peer, playId);
+        lock (_sync)
+        {
+            var now = Environment.TickCount64;
+            Prune(now);
+            if (_retired.ContainsKey(key))
+                throw new LanRequestException(410, "Play expired; start a new test play");
+            if (_packageSnapshots.TryGetValue(key, out var existing))
+            {
+                if (existing.SongId != song || !string.Equals(existing.Difficulty, difficulty, StringComparison.Ordinal))
+                    throw new LanRequestException(409, "Play ID is already bound to another song or difficulty");
+                return BuildTstsReservation(playId, song, difficulty, existing);
+            }
+
+            if (_currentTsts is null)
+                throw new LanRequestException(503, "Package is not ready; check the server console");
+            if (!_currentTsts.Charts.Contains(difficulty))
+                throw new LanRequestException(404, $"No {difficulty} chart in the current .tsts package");
+            if (_packageSnapshots.Count >= MaxActivePlays)
+                throw new LanRequestException(503, "Too many active test downloads");
+
+            var snapshot = new PackagePlaySnapshot(_currentTsts, song, difficulty, now);
+            _packageSnapshots[key] = snapshot;
+            return BuildTstsReservation(playId, song, difficulty, snapshot);
+        }
+    }
+
+    private static Dictionary<string, object> BuildTstsReservation(
+        string playId, int song, string difficulty, PackagePlaySnapshot snapshot)
+    {
+        var result = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["protocol"] = "TST-EDITOR/1",
+            ["play"] = playId,
+            ["song_id"] = song,
+            ["difficulty"] = difficulty,
+            ["resolved_difficulty"] = difficulty,
+            ["package_sha256"] = snapshot.Package.Sha256,
+            ["expires_in_seconds"] = Math.Max(0, (int)((ReservedPlayLifetimeMs -
+                Math.Max(0, Environment.TickCount64 - snapshot.CreatedAtMs)) / 1000))
+        };
+        if (snapshot.Package.Bpm.HasValue)
+            result["bpm"] = snapshot.Package.Bpm.Value;
+        if (snapshot.Package.Judgments.TryGetValue(difficulty, out var windows))
+            result["judgment_windows_ms"] = new Dictionary<string, int>(StringComparer.Ordinal)
+            {
+                ["perfect_plus"] = windows.PerfectPlus,
+                ["perfect"] = windows.Perfect,
+                ["good"] = windows.Good
+            };
+        return result;
+    }
+
+    private byte[] GetTstsPackage(string peer, string playId, int song, string difficulty, string checksum)
+    {
+        var key = (peer, playId);
+        lock (_sync)
+        {
+            Prune(Environment.TickCount64);
+            if (_retired.ContainsKey(key))
+                throw new LanRequestException(410, "Play expired; start a new test play");
+            if (!_packageSnapshots.TryGetValue(key, out var snapshot))
+                throw new LanRequestException(410, "Package reservation expired; start a new test play");
+            if (snapshot.SongId != song || !string.Equals(snapshot.Difficulty, difficulty, StringComparison.Ordinal) ||
+                !string.Equals(snapshot.Package.Sha256, checksum, StringComparison.Ordinal))
+                throw new LanRequestException(409, "Play ID is bound to another package revision or chart");
+            return snapshot.Package.Archive;
+        }
+    }
+
     private void Release(string peer, string playId, int song, string difficulty)
     {
         var key = (peer, playId);
         lock (_sync)
         {
+            if (_packageSnapshots.TryGetValue(key, out var packageSnapshot) &&
+                (packageSnapshot.SongId != song || !string.Equals(packageSnapshot.Difficulty, difficulty, StringComparison.Ordinal)))
+                throw new LanRequestException(409, "Play ID is bound to another chart");
             if (_snapshots.TryGetValue(key, out var snapshot) &&
                 (snapshot.SongId != song || !string.Equals(snapshot.RequestedDifficulty, difficulty, StringComparison.Ordinal)))
                 throw new LanRequestException(409, "Play ID is bound to another chart");
+            _packageSnapshots.Remove(key);
             _snapshots.Remove(key);
             _served.Remove(key);
             var now = Environment.TickCount64;
@@ -1332,6 +1683,14 @@ internal sealed class LanEditorTestService : IDisposable
 
     private void Prune(long now)
     {
+        foreach (var pair in _packageSnapshots.ToArray())
+        {
+            if (now - pair.Value.CreatedAtMs > ReservedPlayLifetimeMs)
+            {
+                _packageSnapshots.Remove(pair.Key);
+                Retire(pair.Key, now);
+            }
+        }
         foreach (var pair in _snapshots.ToArray())
         {
             var lifetime = pair.Value.Reserved ? ReservedPlayLifetimeMs : PlayLifetimeMs;
@@ -1374,6 +1733,15 @@ internal sealed class LanEditorTestService : IDisposable
         => address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
 
     private sealed record SelectedFiles(string MusicPath, Dictionary<string, string> ChartPaths, string? JudgmentsPath, string? MetadataPath);
+    private sealed record PreparedTstsPackage(
+        string Identity,
+        byte[] Archive,
+        string Sha256,
+        HashSet<string> Charts,
+        Dictionary<string, JudgmentWindow> Judgments,
+        double? Bpm,
+        byte[]? MetadataPacket);
+    private sealed record PackagePlaySnapshot(PreparedTstsPackage Package, int SongId, string Difficulty, long CreatedAtMs);
     private sealed record PreparedPackage(
         string MusicPath,
         string Identity,

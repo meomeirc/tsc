@@ -32,6 +32,9 @@ internal sealed class EditorRecoveryCheckpointSnapshot
     public int MusicVolumePercent { get; init; } = 100;
     public byte[]? SharedPreviewBytes { get; init; }
     public byte[]? SharedAlbumBytes { get; init; }
+    public byte[]? SharedVideoBytes { get; init; }
+    public string SharedVideoExtension { get; init; } = ".webm";
+    public bool SharedVideoRemoved { get; init; }
     public string? AssetSourceDirectory { get; init; }
     public string? PreviewHint { get; init; }
     public string? AlbumHint { get; init; }
@@ -120,6 +123,14 @@ internal static class EditorRecoveryCheckpointWriter
             snapshot.AlbumHint,
             snapshot.AssetSourceDirectory,
             "cover.webp", "album.png", "album.jpg", "album.jpeg");
+        var requestedVideoName = string.Equals(snapshot.SharedVideoExtension, ".mp4", StringComparison.OrdinalIgnoreCase)
+            ? "video.mp4" : "video.webm";
+        var videoSource = snapshot.SharedVideoRemoved
+            ? null
+            : FindSourceAsset(
+                requestedVideoName,
+                snapshot.AssetSourceDirectory,
+                "video.webm", "video.mp4");
         var previewOutput = Path.Combine(staging, "preview.opus");
         var coverOutput = Path.Combine(staging, "cover.webp");
 
@@ -132,6 +143,13 @@ internal static class EditorRecoveryCheckpointWriter
             CopyOrConvertAsset(coverSource, coverOutput, outputWebp: true);
         if (snapshot.SharedAlbumBytes is { Length: > 0 } albumBytes)
             WriteImportedCover(albumBytes, coverOutput);
+        var videoOutputName = snapshot.SharedVideoBytes is { Length: > 0 }
+            ? "video" + (string.Equals(snapshot.SharedVideoExtension, ".mp4", StringComparison.OrdinalIgnoreCase) ? ".mp4" : ".webm")
+            : videoSource is not null ? Path.GetFileName(videoSource) : "video.webm";
+        if (snapshot.SharedVideoBytes is { Length: > 0 } videoBytes)
+            File.WriteAllBytes(Path.Combine(staging, videoOutputName), videoBytes);
+        else if (videoSource is not null)
+            File.Copy(videoSource, Path.Combine(staging, videoOutputName), overwrite: true);
 
         foreach (var item in snapshot.Charts)
         {

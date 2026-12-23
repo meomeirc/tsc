@@ -83,6 +83,14 @@ public sealed partial class Playfield
     private float _editorVisualizerPreviewImageScale = 1f;
     private long _editorVisualizerPreviewPulseLastTimestamp;
 
+    // Video import is a two-step editor flow: choose a source file, then confirm
+    // the conversion quality in the skin-owned modal before starting FFmpeg.
+    private bool _editorBackgroundVideoImportSettingsOpen;
+    private string? _editorBackgroundVideoImportSourcePath;
+    private string _editorBackgroundVideoImportFileName = string.Empty;
+    private int _editorBackgroundVideoImportQuality = 65;
+    private string _editorBackgroundVideoImportFormat = "webm";
+
     private enum EditorVisualizerSlider
     {
         Gain, BarCount, Height, Opacity, Gap, ImagePulse
@@ -1297,10 +1305,24 @@ public sealed partial class Playfield
 
     private bool CanExportEditorPreviewVideo()
     {
-        if (_audio.IsLoading || _audio.PcmBytes <= 0 ||
-            !HasEditorMediaResource("music") || !HasEditorMediaResource("album"))
+        if (_audio.IsLoading || _audio.PcmBytes <= 0 || !HasEditorMediaResource("music"))
             return false;
+
+        var useBackgroundVideo = GetEditorPreviewVideoVisualizerUseBackgroundVideo();
+        var fitBackgroundVideo = useBackgroundVideo && GetEditorPreviewVideoVisualizerFitBackgroundVideo();
+        var needsAlbum = !useBackgroundVideo || GetEditorPreviewVideoVisualizerShowAlbumImageOnFirstFrame() || fitBackgroundVideo;
+        if (needsAlbum && !HasUsableEditorPreviewAlbum())
+            return false;
+
         return TryReadSavedEditorPreviewVideoRange(out _, out _, out _);
+    }
+
+    private bool HasUsableEditorPreviewAlbum()
+    {
+        if (_editorSharedAlbumBytes is { Length: > 0 })
+            return true;
+        var path = GetEditorArtworkAssetPath("album");
+        return !string.IsNullOrWhiteSpace(path) && File.Exists(path);
     }
 
     private int GetEditorPreviewVideoVisualizerGain()
@@ -1317,6 +1339,37 @@ public sealed partial class Playfield
 
     private int GetEditorPreviewVideoVisualizerImagePulse()
         => Math.Clamp(_skin.GameConfig.PreviewVideoVisualizerImagePulse, 0, 100);
+
+    private string? GetEditorPreviewVideoVisualizerBackgroundVideoPath()
+    {
+        try { return ResolveSongBackgroundVideoPath(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private bool IsEditorPreviewVideoVisualizerBackgroundVideoAvailable()
+    {
+        var path = GetEditorPreviewVideoVisualizerBackgroundVideoPath();
+        return !string.IsNullOrWhiteSpace(path) && File.Exists(path);
+    }
+
+    private bool GetEditorPreviewVideoVisualizerUseBackgroundVideo()
+        => _skin.GameConfig.PreviewVideoVisualizerUseBackgroundVideo &&
+           IsEditorPreviewVideoVisualizerBackgroundVideoAvailable();
+
+    private bool GetEditorPreviewVideoVisualizerShowAlbumImageOnFirstFrame()
+        => _skin.GameConfig.PreviewVideoVisualizerShowAlbumImageOnFirstFrame;
+
+    private int GetEditorPreviewVideoVisualizerAlbumImageFadeTimeMs()
+        => Math.Clamp(_skin.GameConfig.PreviewVideoVisualizerAlbumImageFadeTimeMs, 100, 10000);
+
+    private bool GetEditorPreviewVideoVisualizerFitBackgroundVideo()
+        => _skin.GameConfig.PreviewVideoVisualizerFitBackgroundVideo;
+
+    private int GetEditorPreviewVideoVisualizerBackgroundDimmer()
+        => Math.Clamp(_skin.GameConfig.PreviewVideoVisualizerBackgroundDimmer, 0, 100);
 
     private int GetEditorPreviewVideoVisualizerGap()
         => Math.Clamp(_skin.GameConfig.PreviewVideoVisualizerGap, 0, 6);
@@ -1352,6 +1405,8 @@ public sealed partial class Playfield
             _skin.GameConfig.PreviewVideoVisualizerGap = GetEditorPreviewVideoVisualizerGap();
             _skin.GameConfig.PreviewVideoVisualizerImagePulse = GetEditorPreviewVideoVisualizerImagePulse();
             _skin.GameConfig.PreviewVideoVisualizerFftSize = GetEditorPreviewVideoVisualizerFftSize();
+            _skin.GameConfig.PreviewVideoVisualizerAlbumImageFadeTimeMs = GetEditorPreviewVideoVisualizerAlbumImageFadeTimeMs();
+            _skin.GameConfig.PreviewVideoVisualizerBackgroundDimmer = GetEditorPreviewVideoVisualizerBackgroundDimmer();
             _skin.GameConfig.PreviewVideoVisualizerBlendMode = GetEditorPreviewVideoVisualizerBlendMode();
             _skin.GameConfig.PreviewVideoVisualizerColor =
                 GameConfig.NormalizePreviewVideoVisualizerColor(_skin.GameConfig.PreviewVideoVisualizerColor);
@@ -1384,9 +1439,22 @@ public sealed partial class Playfield
         if (musicBytes is not { Length: > 0 })
             throw new InvalidOperationException("Import the full song audio before exporting a preview video.");
 
-        ReportEditorExportProgress(0.08, "PREPARING PREVIEW VIDEO", "Loading artwork and audio");
-        var albumBytes = GetEditorPreviewVideoAlbumBytes();
-        if (albumBytes is not { Length: > 0 })
+        var useBackgroundVideo = GetEditorPreviewVideoVisualizerUseBackgroundVideo();
+        var backgroundVideoPath = useBackgroundVideo ? GetEditorPreviewVideoVisualizerBackgroundVideoPath() : null;
+        if (string.IsNullOrWhiteSpace(backgroundVideoPath) || !File.Exists(backgroundVideoPath))
+        {
+            useBackgroundVideo = false;
+            backgroundVideoPath = null;
+        }
+        var showAlbumOnFirstFrame = useBackgroundVideo &&
+            GetEditorPreviewVideoVisualizerShowAlbumImageOnFirstFrame();
+        var fitBackgroundVideo = useBackgroundVideo && GetEditorPreviewVideoVisualizerFitBackgroundVideo();
+        var needsAlbumInput = !useBackgroundVideo || showAlbumOnFirstFrame || fitBackgroundVideo;
+
+        ReportEditorExportProgress(0.08, "PREPARING PREVIEW VIDEO",
+            useBackgroundVideo ? "Loading background video and audio" : "Loading artwork and audio");
+        var albumBytes = needsAlbumInput ? GetEditorPreviewVideoAlbumBytes() : null;
+        if (needsAlbumInput && albumBytes is not { Length: > 0 })
             throw new InvalidOperationException("Set an album cover in MEDIA before exporting a preview video.");
 
         if (!TryReadSavedEditorPreviewVideoRange(out var startSeconds, out var endSeconds, out var validationMessage))
@@ -1423,7 +1491,9 @@ public sealed partial class Playfield
         var visualizerGain = GetEditorPreviewVideoVisualizerGain();
         var visualizerFftSize = GetEditorPreviewVideoVisualizerFftSize();
         var imagePulse = GetEditorPreviewVideoVisualizerImagePulse();
-        var pulseZoomExpression = imagePulse > 0
+        var hasAlbumOverlay = !useBackgroundVideo || showAlbumOnFirstFrame;
+        var hasAlbumBackground = useBackgroundVideo && fitBackgroundVideo;
+        var pulseZoomExpression = imagePulse > 0 && (hasAlbumOverlay || hasAlbumBackground)
             ? BuildEditorPreviewVideoImagePulseZoomExpression(startSeconds, clipDuration, fadeSeconds,
                 volumePercent, imagePulse, visualizerGain, visualizerFftSize, frameRate)
             : null;
@@ -1432,11 +1502,76 @@ public sealed partial class Playfield
             $"pad={outputSize}:{outputSize}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1";
         if (!string.IsNullOrWhiteSpace(pulseZoomExpression))
             coverFilter += $",zoompan=z='{pulseZoomExpression}':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={outputSize}x{outputSize}:fps={frameRate}";
+        var coverBackgroundFilter = $"scale={outputSize}:{outputSize}:force_original_aspect_ratio=increase," +
+            $"crop={outputSize}:{outputSize},setsar=1";
+        if (!string.IsNullOrWhiteSpace(pulseZoomExpression))
+            coverBackgroundFilter += $",zoompan=z='{pulseZoomExpression}':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={outputSize}x{outputSize}:fps={frameRate}";
+
+        var temporaryDirectory = Path.Combine(Path.GetTempPath(), "TSC-preview-video-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temporaryDirectory);
+        var artworkExtension = albumBytes is { Length: > 0 }
+            ? DetectEditorArtworkExtension(albumBytes, GetEditorArtworkExtensionHint("album"))
+            : ".img";
+        var albumPath = Path.Combine(temporaryDirectory, "album" + artworkExtension);
+        var musicExtension = (_editorSharedMusicBytes is { Length: > 0 } || _loadedMusicBytes is { Length: > 0 })
+            ? ".opus"
+            : NormalizeEditorAudioSourceExtension(_chart.MusicPath);
+        var musicPath = Path.Combine(temporaryDirectory, "music" + musicExtension);
+        var renderedPath = Path.Combine(temporaryDirectory, "preview.mp4");
+        var filterScriptPath = Path.Combine(temporaryDirectory, "filter.txt");
+
+        var videoBaseFilter = useBackgroundVideo
+            ? $"scale={outputSize}:{outputSize}:force_original_aspect_ratio=increase," +
+              $"crop={outputSize}:{outputSize},setsar=1,fps={frameRate}," +
+              $"tpad=stop_mode=clone:stop_duration={duration},trim=duration={duration},setpts=PTS-STARTPTS"
+            : string.Empty;
+        var fittedVideoFilter = useBackgroundVideo && fitBackgroundVideo
+            ? $"scale={outputSize}:{outputSize}:force_original_aspect_ratio=decrease,setsar=1,format=rgba,fps={frameRate}," +
+              $"tpad=stop_mode=clone:stop_duration={duration},trim=duration={duration},setpts=PTS-STARTPTS"
+            : string.Empty;
+        var fadeAlbumSeconds = (GetEditorPreviewVideoVisualizerAlbumImageFadeTimeMs() / 1000.0)
+            .ToString("0.######", CultureInfo.InvariantCulture);
+        var backgroundDimmerFactor = (1.0 - GetEditorPreviewVideoVisualizerBackgroundDimmer() / 100.0)
+            .ToString("0.######", CultureInfo.InvariantCulture);
         var audioFilter =
             $"[1:a:0]asetpts=PTS-STARTPTS," +
             $"afade=t=in:st=0:d={fade}:curve=tri," +
             $"afade=t=out:st={fadeOut}:d={fade}:curve=tri," +
             $"volume={volume}[previewAudio];";
+
+        // Input zero is the chart-time-seeked background video. Input two is
+        // album artwork whenever it is needed as a first-frame overlay or as
+        // the fill behind a fitted video. Audio and video share the same seek.
+        var hasAlbumVideoInput = useBackgroundVideo && needsAlbumInput;
+        var visualizerBarInputIndex = hasAlbumVideoInput ? 3 : 2;
+        string coverSourceFilter;
+        if (useBackgroundVideo && fitBackgroundVideo)
+        {
+            var albumSource = showAlbumOnFirstFrame
+                ? "[2:v:0]split[albumBackgroundSource][albumOverlaySource];"
+                : "[2:v:0]null[albumBackgroundSource];";
+            coverSourceFilter = albumSource +
+                $"[albumBackgroundSource]{coverBackgroundFilter},format=rgb24," +
+                $"lutrgb=r='val*{backgroundDimmerFactor}':g='val*{backgroundDimmerFactor}':b='val*{backgroundDimmerFactor}'[albumBackground];" +
+                $"[0:v:0]{fittedVideoFilter}[videoFit];" +
+                "[albumBackground][videoFit]overlay=x=(W-w)/2:y=(H-h)/2:format=auto:shortest=1[backgroundFit];" +
+                (showAlbumOnFirstFrame
+                    ? $"[albumOverlaySource]{coverFilter},format=rgba,fade=t=out:st=0:d={fadeAlbumSeconds}:alpha=1[albumFade];" +
+                      "[backgroundFit][albumFade]overlay=x=0:y=0:format=auto:shortest=1[cover];"
+                    : "[backgroundFit]null[cover];");
+        }
+        else if (useBackgroundVideo)
+        {
+            coverSourceFilter = $"[0:v:0]{videoBaseFilter}[background];" +
+                (showAlbumOnFirstFrame
+                    ? $"[2:v:0]{coverFilter},format=rgba,fade=t=out:st=0:d={fadeAlbumSeconds}:alpha=1[albumFade];" +
+                      "[background][albumFade]overlay=x=0:y=0:format=auto:shortest=1[cover];"
+                    : "[background]null[cover];");
+        }
+        else
+        {
+            coverSourceFilter = $"[0:v:0]{coverFilter}[cover];";
+        }
 
         string filter;
         if (visualizerBlendMode == "normal")
@@ -1447,19 +1582,14 @@ public sealed partial class Playfield
             // blend mode. RGBA + geq + overlay is substantially faster here.
             var visualizerAlpha = (visualizerOpacity / 100.0)
                 .ToString("0.###", CultureInfo.InvariantCulture);
-            filter = audioFilter +
-                $"[2:v:0]format=rgba,geq=r='{visualizerColor.R}':g='{visualizerColor.G}':b='{visualizerColor.B}':a='r(X,Y)*{visualizerAlpha}'[bars];" +
-                $"[0:v:0]{coverFilter}[cover];" +
+            filter = audioFilter + coverSourceFilter +
+                $"[{visualizerBarInputIndex}:v:0]format=rgba,geq=r='{visualizerColor.R}':g='{visualizerColor.G}':b='{visualizerColor.B}':a='r(X,Y)*{visualizerAlpha}'[bars];" +
                 $"[cover][bars]overlay=x=0:y={visualizerTop}:format=auto:shortest=1,format=yuv420p[video]";
         }
         else
         {
-            // Additive and Multiply use per-channel expressions, but only over
-            // the bar strip. Do not pad the grayscale mask to the full 720x720
-            // frame or convert the entire artwork to gbrp just to blend a short
-            // strip at the bottom. Crop the cover first, blend 720xbarHeight,
-            // then overlay that opaque strip back onto the original cover.
-            // In GBRP, c0=G, c1=B, and c2=R.
+            // Blend only over the bar strip; avoid padding the grayscale mask
+            // to the full 720x720 frame or converting the entire cover to GBRP.
             var blendOpacity = visualizerOpacity / 100.0;
             var greenBlendExpression = BuildEditorPreviewVideoVisualizerBlendExpression(
                 visualizerBlendMode, visualizerColor.G, blendOpacity);
@@ -1467,43 +1597,41 @@ public sealed partial class Playfield
                 visualizerBlendMode, visualizerColor.B, blendOpacity);
             var redBlendExpression = BuildEditorPreviewVideoVisualizerBlendExpression(
                 visualizerBlendMode, visualizerColor.R, blendOpacity);
-            filter = audioFilter +
-                $"[0:v:0]{coverFilter},split[cover][coverForBlend];" +
+            filter = audioFilter + coverSourceFilter +
+                "[cover]split[coverForOutput][coverForBlend];" +
                 $"[coverForBlend]crop={outputSize}:{visualizerHeight}:0:{visualizerTop},format=gbrp[coverStrip];" +
-                $"[2:v:0]format=gray,format=gbrp[barMask];" +
+                $"[{visualizerBarInputIndex}:v:0]format=gray,format=gbrp[barMask];" +
                 $"[coverStrip][barMask]blend=shortest=1:" +
                 $"c0_expr='{greenBlendExpression}':" +
                 $"c1_expr='{blueBlendExpression}':" +
                 $"c2_expr='{redBlendExpression}'[barStrip];" +
-                $"[cover][barStrip]overlay=x=0:y={visualizerTop}:format=auto:shortest=1,format=yuv420p[video]";
+                $"[coverForOutput][barStrip]overlay=x=0:y={visualizerTop}:format=auto:shortest=1,format=yuv420p[video]";
         }
 
-        var temporaryDirectory = Path.Combine(Path.GetTempPath(), "TSC-preview-video-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(temporaryDirectory);
-        var artworkExtension = DetectEditorArtworkExtension(albumBytes, GetEditorArtworkExtensionHint("album"));
-        var albumPath = Path.Combine(temporaryDirectory, "album" + artworkExtension);
-        var musicExtension = (_editorSharedMusicBytes is { Length: > 0 } || _loadedMusicBytes is { Length: > 0 })
-            ? ".opus"
-            : NormalizeEditorAudioSourceExtension(_chart.MusicPath);
-        var musicPath = Path.Combine(temporaryDirectory, "music" + musicExtension);
-        var renderedPath = Path.Combine(temporaryDirectory, "preview.mp4");
-        var filterScriptPath = Path.Combine(temporaryDirectory, "filter.txt");
         try
         {
-            File.WriteAllBytes(albumPath, albumBytes);
+            if (albumBytes is { Length: > 0 })
+                File.WriteAllBytes(albumPath, albumBytes);
             File.WriteAllBytes(musicPath, musicBytes);
             File.WriteAllText(filterScriptPath, filter, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
-            ReportEditorExportProgress(0.22, "RENDERING VISUALIZER", "Preparing video frames");
-            RunEditorPreviewFfmpegWithVisualizerFrames(ffmpeg, new[]
+            var ffmpegArguments = new List<string>
             {
-                "-hide_banner", "-loglevel", "error", "-y",
-                "-loop", "1", "-framerate", frameRate.ToString(CultureInfo.InvariantCulture), "-i", albumPath,
-                // Input-side accurate seeking makes the exported audio begin at
-                // the selected preview timestamp, rather than merely trimming
-                // a decoded stream whose timestamps may start at zero.
-                "-ss", start,
-                "-i", musicPath,
+                "-hide_banner", "-loglevel", "error", "-y"
+            };
+            if (useBackgroundVideo)
+            {
+                ffmpegArguments.AddRange(new[] { "-ss", start, "-i", backgroundVideoPath! });
+            }
+            else
+            {
+                ffmpegArguments.AddRange(new[] { "-loop", "1", "-framerate", frameRate.ToString(CultureInfo.InvariantCulture), "-i", albumPath });
+            }
+            ffmpegArguments.AddRange(new[] { "-ss", start, "-i", musicPath });
+            if (useBackgroundVideo && needsAlbumInput)
+                ffmpegArguments.AddRange(new[] { "-loop", "1", "-framerate", frameRate.ToString(CultureInfo.InvariantCulture), "-i", albumPath });
+            ffmpegArguments.AddRange(new[]
+            {
                 "-f", "rawvideo", "-pixel_format", "gray",
                 "-video_size", $"{outputSize}x{visualizerHeight}",
                 "-framerate", frameRate.ToString(CultureInfo.InvariantCulture), "-i", "pipe:0",
@@ -1513,9 +1641,13 @@ public sealed partial class Playfield
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-r", frameRate.ToString(CultureInfo.InvariantCulture),
                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest",
                 renderedPath
-            }, stream => WriteEditorPreviewVideoVisualizerFrames(stream, startSeconds, clipDuration,
-                fadeSeconds, volumePercent, visualizerBarCount, visualizerHeight, visualizerGap,
-                visualizerGain, visualizerFftSize, frameRate));
+            });
+
+            ReportEditorExportProgress(0.22, "RENDERING VISUALIZER", "Preparing video frames");
+            RunEditorPreviewFfmpegWithVisualizerFrames(ffmpeg, ffmpegArguments.ToArray(),
+                stream => WriteEditorPreviewVideoVisualizerFrames(stream, startSeconds, clipDuration,
+                    fadeSeconds, volumePercent, visualizerBarCount, visualizerHeight, visualizerGap,
+                    visualizerGain, visualizerFftSize, frameRate));
 
             ReportEditorExportProgress(0.91, "FINALIZING PREVIEW VIDEO", "Checking encoded video");
             if (!File.Exists(renderedPath) || new FileInfo(renderedPath).Length == 0)
@@ -2653,11 +2785,55 @@ public sealed partial class Playfield
         return new Rectangle(status.Right + gap, status.Y, Math.Max(1, content.Right - status.Right - gap), status.Height);
     }
 
+    private Rectangle GetEditorMediaVideoLabelBounds(int virtualWidth, int virtualHeight)
+    {
+        var content = GetEditorMetaContentBounds(virtualWidth, virtualHeight);
+        var unit = _projection.ScalePixels(1f);
+        var height = Math.Max(1, (int)MathF.Round(22f * unit));
+        var y = content.Bottom - (int)MathF.Round(124f * unit);
+        return new Rectangle(content.X, y, content.Width, height);
+    }
+
+    private Rectangle GetEditorMediaVideoStatusBounds(int virtualWidth, int virtualHeight)
+    {
+        var content = GetEditorMetaContentBounds(virtualWidth, virtualHeight);
+        var unit = _projection.ScalePixels(1f);
+        var label = GetEditorMediaVideoLabelBounds(virtualWidth, virtualHeight);
+        var hasVideo = HasEditorMediaResource("video");
+        var buttonAreaWidth = Math.Max(1, (int)MathF.Round((hasVideo ? 224f : 150f) * unit));
+        var gap = Math.Max(4, (int)MathF.Round(8f * unit));
+        var y = label.Bottom + (int)MathF.Round(2f * unit);
+        var height = Math.Max(1, (int)MathF.Round(32f * unit));
+        return new Rectangle(content.X, y, Math.Max(1, content.Width - buttonAreaWidth - gap), height);
+    }
+
+    private Rectangle GetEditorMediaVideoButtonBounds(int virtualWidth, int virtualHeight)
+    {
+        var status = GetEditorMediaVideoStatusBounds(virtualWidth, virtualHeight);
+        var content = GetEditorMetaContentBounds(virtualWidth, virtualHeight);
+        var unit = _projection.ScalePixels(1f);
+        var gap = Math.Max(4, (int)MathF.Round(8f * unit));
+        var available = Math.Max(1, content.Right - status.Right - gap);
+        var width = HasEditorMediaResource("video") ? Math.Max(1, (available - gap) / 2) : available;
+        return new Rectangle(status.Right + gap, status.Y, width, status.Height);
+    }
+
+    private Rectangle GetEditorMediaVideoRemoveButtonBounds(int virtualWidth, int virtualHeight)
+    {
+        if (!HasEditorMediaResource("video"))
+            return Rectangle.Empty;
+        var change = GetEditorMediaVideoButtonBounds(virtualWidth, virtualHeight);
+        var content = GetEditorMetaContentBounds(virtualWidth, virtualHeight);
+        var gap = Math.Max(4, (int)MathF.Round(8f * _projection.ScalePixels(1f)));
+        return new Rectangle(change.Right + gap, change.Y,
+            Math.Max(1, content.Right - change.Right - gap), change.Height);
+    }
+
     private Rectangle GetEditorMediaPreviewLabelBounds(int virtualWidth, int virtualHeight)
     {
         var content = GetEditorMetaContentBounds(virtualWidth, virtualHeight);
         var unit = _projection.ScalePixels(1f);
-        var y = content.Y + (int)MathF.Round(140f * unit);
+        var y = content.Y + (int)MathF.Round(210f * unit);
         return new Rectangle(content.X, y, content.Width, Math.Max(1, (int)MathF.Round(26f * unit)));
     }
 
@@ -2711,7 +2887,7 @@ public sealed partial class Playfield
     {
         var content = GetEditorMetaContentBounds(virtualWidth, virtualHeight);
         var unit = _projection.ScalePixels(1f);
-        return new Rectangle(content.X, content.Y + (int)MathF.Round(210f * unit), content.Width,
+        return new Rectangle(content.X, content.Y + (int)MathF.Round(289f * unit), content.Width,
             Math.Max(1, (int)MathF.Round(34f * unit)));
     }
 
@@ -2823,14 +2999,18 @@ public sealed partial class Playfield
     {
         var content = GetEditorMetaContentBounds(virtualWidth, virtualHeight);
         var unit = _projection.ScalePixels(1f);
-        var top = content.Y + (int)MathF.Round(254f * unit);
+        var top = content.Y + (int)MathF.Round(331f * unit);
         var gap = Math.Max(8, (int)MathF.Round(16f * unit));
         var supportsAlbumBig = _editorBundleTemplate != ChartBundleTemplate.Tsts;
         var cardWidth = supportsAlbumBig
             ? Math.Max(1, (content.Width - gap) / 2)
             : Math.Max(1, content.Width);
         var x = albumBig ? content.X + cardWidth + gap : content.X;
-        return new Rectangle(x, top, cardWidth, Math.Max(1, content.Bottom - top));
+        // Reserve a shared row beneath both album cards for the song video
+        // import button and its quality control.
+        var videoControlsTop = GetEditorMediaVideoLabelBounds(virtualWidth, virtualHeight).Y;
+        var cardBottom = Math.Min(content.Bottom, videoControlsTop - (int)MathF.Round(8f * unit));
+        return new Rectangle(x, top, cardWidth, Math.Max(1, cardBottom - top));
     }
 
     private Rectangle GetEditorMediaArtworkFrameBounds(bool albumBig, int virtualWidth, int virtualHeight)
@@ -2861,7 +3041,6 @@ public sealed partial class Playfield
 
     private void DrawEditorMediaTab(int virtualWidth, int virtualHeight)
     {
-        var content = GetEditorMetaContentBounds(virtualWidth, virtualHeight);
         var unit = _projection.ScalePixels(1f);
 
         DrawEditorPreviewLabel("MUSIC", GetEditorMediaMusicLabelBounds(virtualWidth, virtualHeight), Muted, unit);
@@ -2895,6 +3074,20 @@ public sealed partial class Playfield
         DrawEditorMediaArtworkCard("album", virtualWidth, virtualHeight, unit);
         if (_editorBundleTemplate != ChartBundleTemplate.Tsts)
             DrawEditorMediaArtworkCard("album_big", virtualWidth, virtualHeight, unit);
+
+        // Background video is deliberately placed below the album artwork so
+        // all media assets read in the same order as the import workflow.
+        DrawEditorPreviewLabel("VIDEO", GetEditorMediaVideoLabelBounds(virtualWidth, virtualHeight), Muted, unit);
+        var videoStatus = HasEditorMediaResource("video") ? "Background video is loaded" : "No background video selected";
+        DrawEditorMetaTextField(GetEditorMediaVideoStatusBounds(virtualWidth, virtualHeight), videoStatus,
+            editing: false, editable: false, new Color(100, 100, 102, 245));
+        var hasBackgroundVideo = HasEditorMediaResource("video");
+        DrawEditorMetaButton(GetEditorMediaVideoButtonBounds(virtualWidth, virtualHeight),
+            hasBackgroundVideo ? "CHANGE" : "IMPORT",
+            new Color(28, 28, 30, 250), Active);
+        if (hasBackgroundVideo)
+            DrawEditorMetaButton(GetEditorMediaVideoRemoveButtonBounds(virtualWidth, virtualHeight), "REMOVE",
+                new Color(58, 27, 30, 250), new Color(248, 113, 113));
     }
 
     private bool CanPreviewEditorVideoVisualizer()
@@ -2987,6 +3180,23 @@ public sealed partial class Playfield
             _editorVisualizerPreviewStartSeconds,
             _editorVisualizerPreviewStartSeconds + _editorVisualizerPreviewDurationSeconds);
     }
+
+    private double GetEditorVisualizerPreviewVideoClipElapsedSeconds()
+    {
+        if (_editorVisualizerPreviewDurationSeconds <= 0 ||
+            _editorVisualizerPreviewPlayer?.IsPlaying != true ||
+            _editorVisualizerPreviewStartTimestamp <= 0)
+            return 0.0;
+
+        var elapsed = (Stopwatch.GetTimestamp() - _editorVisualizerPreviewStartTimestamp) /
+                      (double)Stopwatch.Frequency;
+        if (!double.IsFinite(elapsed) || elapsed < 0)
+            return 0.0;
+        return elapsed % _editorVisualizerPreviewDurationSeconds;
+    }
+
+    private double GetEditorVisualizerPreviewVideoSourceSeconds()
+        => _editorVisualizerPreviewStartSeconds + GetEditorVisualizerPreviewVideoClipElapsedSeconds();
 
     // The active Lua skin draws the settings window, including the live bars.
     // Keep the spectrum calculation here so preview and exported frames continue
@@ -3129,11 +3339,18 @@ public sealed partial class Playfield
             case "opacity": _skin.GameConfig.PreviewVideoVisualizerOpacity = Math.Clamp(rounded, 0, 100); break;
             case "gap": _skin.GameConfig.PreviewVideoVisualizerGap = Math.Clamp(rounded, 0, 6); break;
             case "image_pulse": _skin.GameConfig.PreviewVideoVisualizerImagePulse = Math.Clamp(rounded, 0, 100); break;
+            case "album_fade":
+                _skin.GameConfig.PreviewVideoVisualizerAlbumImageFadeTimeMs =
+                    Math.Clamp((int)Math.Round(rounded / 100.0, MidpointRounding.AwayFromZero) * 100, 100, 10000);
+                break;
+            case "background_dimmer":
+                _skin.GameConfig.PreviewVideoVisualizerBackgroundDimmer = Math.Clamp(rounded, 0, 100);
+                break;
         }
     }
 
     private static bool IsEditorVisualizerNumericField(string? field)
-        => field is "gain" or "bars" or "height" or "opacity" or "gap" or "image_pulse";
+        => field is "gain" or "bars" or "height" or "opacity" or "gap" or "image_pulse" or "album_fade" or "background_dimmer";
 
     private string GetEditorVisualizerNumericFieldValue(string field)
         => field switch
@@ -3144,6 +3361,8 @@ public sealed partial class Playfield
             "opacity" => GetEditorPreviewVideoVisualizerOpacity().ToString(CultureInfo.InvariantCulture),
             "gap" => GetEditorPreviewVideoVisualizerGap().ToString(CultureInfo.InvariantCulture),
             "image_pulse" => GetEditorPreviewVideoVisualizerImagePulse().ToString(CultureInfo.InvariantCulture),
+            "album_fade" => GetEditorPreviewVideoVisualizerAlbumImageFadeTimeMs().ToString(CultureInfo.InvariantCulture),
+            "background_dimmer" => GetEditorPreviewVideoVisualizerBackgroundDimmer().ToString(CultureInfo.InvariantCulture),
             _ => string.Empty
         };
 
@@ -3262,6 +3481,11 @@ public sealed partial class Playfield
         _skin.GameConfig.PreviewVideoVisualizerImagePulse = 0;
         _skin.GameConfig.PreviewVideoVisualizerFftSize = 2048;
         _skin.GameConfig.PreviewVideoVisualizerBlendMode = "normal";
+        _skin.GameConfig.PreviewVideoVisualizerUseBackgroundVideo = false;
+        _skin.GameConfig.PreviewVideoVisualizerShowAlbumImageOnFirstFrame = true;
+        _skin.GameConfig.PreviewVideoVisualizerAlbumImageFadeTimeMs = 1500;
+        _skin.GameConfig.PreviewVideoVisualizerFitBackgroundVideo = false;
+        _skin.GameConfig.PreviewVideoVisualizerBackgroundDimmer = 50;
         _skin.GameConfig.PreviewVideoVisualizerColor = GameConfig.DefaultPreviewVideoVisualizerColor;
         SaveEditorPreviewVideoVisualizerSettings();
     }
@@ -3585,6 +3809,70 @@ public sealed partial class Playfield
             new Color(28, 28, 30, 250), Active);
     }
 
+    private int GetEditorBackgroundVideoQuality()
+        => GameConfig.NormalizeBackgroundVideoQuality(_skin.GameConfig.BackgroundVideoQuality);
+
+    public void OpenEditorBackgroundVideoImportSettings(string sourcePath)
+    {
+        if (!_chartEditorMode || _chart is null)
+            throw new InvalidOperationException("Open Chart Editor before importing a background video.");
+        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+            throw new FileNotFoundException("The selected background video could not be found.", sourcePath);
+
+        _editorBackgroundVideoImportSourcePath = Path.GetFullPath(sourcePath);
+        _editorBackgroundVideoImportFileName = Path.GetFileName(sourcePath);
+        _editorBackgroundVideoImportQuality = GetEditorBackgroundVideoQuality();
+        _editorBackgroundVideoImportFormat = "webm";
+        _editorBackgroundVideoImportSettingsOpen = true;
+    }
+
+    public bool TryGetEditorBackgroundVideoImportRequest(out string sourcePath, out int quality, out string format)
+    {
+        sourcePath = _editorBackgroundVideoImportSourcePath ?? string.Empty;
+        quality = GameConfig.NormalizeBackgroundVideoQuality(_editorBackgroundVideoImportQuality);
+        format = string.Equals(_editorBackgroundVideoImportFormat, "mp4", StringComparison.OrdinalIgnoreCase) ? "mp4" : "webm";
+        return _editorBackgroundVideoImportSettingsOpen &&
+            !string.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath);
+    }
+
+    public void SetEditorBackgroundVideoImportFormat(string? format)
+    {
+        if (!_editorBackgroundVideoImportSettingsOpen)
+            return;
+        _editorBackgroundVideoImportFormat = string.Equals(format, "mp4", StringComparison.OrdinalIgnoreCase) ? "mp4" : "webm";
+    }
+
+    public void SetEditorBackgroundVideoImportQuality(double value)
+    {
+        if (!_editorBackgroundVideoImportSettingsOpen || !double.IsFinite(value))
+            return;
+        _editorBackgroundVideoImportQuality = GameConfig.NormalizeBackgroundVideoQuality(
+            (int)Math.Round(value, MidpointRounding.AwayFromZero));
+    }
+
+    public void SaveEditorBackgroundVideoImportQuality()
+    {
+        var quality = GameConfig.NormalizeBackgroundVideoQuality(_editorBackgroundVideoImportQuality);
+        _skin.GameConfig.BackgroundVideoQuality = quality;
+        try
+        {
+            SkinConfigStore.SaveGameConfig(UserDataPaths.GameConfigPath, _skin.GameConfig);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            _statusMessage = $"Could not save video quality: {ex.Message}";
+        }
+    }
+
+    public void CloseEditorBackgroundVideoImportSettings()
+    {
+        _editorBackgroundVideoImportSettingsOpen = false;
+        _editorBackgroundVideoImportSourcePath = null;
+        _editorBackgroundVideoImportFileName = string.Empty;
+        _editorBackgroundVideoImportQuality = GetEditorBackgroundVideoQuality();
+        _editorBackgroundVideoImportFormat = "webm";
+    }
+
     private void DrawEditorMediaVolumeSlider(Rectangle bounds, float unit, bool enabled)
     {
         if (bounds.Width <= 0 || bounds.Height <= 0)
@@ -3681,6 +3969,60 @@ public sealed partial class Playfield
             Text, unit);
     }
 
+
+    private void DrawEditorPreviewArtworkPlaceholder(string rawText, Rectangle bounds, Color color, float unit)
+    {
+        if (bounds.Width <= 0 || bounds.Height <= 0)
+            return;
+
+        var font = _font;
+        var safeText = FontSafeText(font, rawText);
+        var requestedTextHeight = 18f * unit;
+        const float minimumTextHeight = 9f;
+        var horizontalPadding = 8f * unit;
+        var verticalPadding = 8f * unit;
+        List<string> lines;
+        float textScale;
+        float lineHeight;
+        float lineGap;
+        float blockHeight;
+
+        // Keep every wrapped line visible. If the frame is unusually small,
+        // reduce the type size instead of dropping trailing lines or adding an
+        // ellipsis (the generic HUD label intentionally truncates long text).
+        while (true)
+        {
+            textScale = GetEditorDefaultFontScale(requestedTextHeight);
+            var maxWidth = Math.Max(1f, bounds.Width - horizontalPadding * 2f) / textScale;
+            lines = WrapEditorHudText(font, safeText, maxWidth);
+            lineHeight = Math.Max(1f, requestedTextHeight * 1.12f);
+            lineGap = Math.Max(1f, 2f * unit);
+            blockHeight = lines.Count * lineHeight + Math.Max(0, lines.Count - 1) * lineGap;
+
+            var widestLine = lines.Count == 0 ? 0f : lines.Max(line =>
+                UnicodeTextRenderer.MeasureString(font, line).X * textScale);
+            if (blockHeight <= Math.Max(1f, bounds.Height - verticalPadding * 2f) &&
+                widestLine <= Math.Max(1f, bounds.Width - horizontalPadding * 2f))
+                break;
+
+            if (requestedTextHeight <= minimumTextHeight * unit)
+                break;
+            requestedTextHeight = Math.Max(minimumTextHeight * unit, requestedTextHeight * 0.9f);
+        }
+
+        blockHeight = lines.Count * lineHeight + Math.Max(0, lines.Count - 1) * lineGap;
+        var startY = bounds.Y + (bounds.Height - blockHeight) * 0.5f;
+        for (var index = 0; index < lines.Count; index++)
+        {
+            var line = lines[index];
+            var lineWidth = UnicodeTextRenderer.MeasureString(font, line).X * textScale;
+            var position = new Vector2(bounds.X + (bounds.Width - lineWidth) * 0.5f,
+                startY + index * (lineHeight + lineGap));
+            UnicodeTextRenderer.DrawString(_spriteBatch, font, line, position, color,
+                0f, Vector2.Zero, new Vector2(textScale, textScale), SpriteEffects.None, 0f);
+        }
+    }
+
     private void DrawEditorMediaArtworkCard(string field, int virtualWidth, int virtualHeight, float unit)
     {
         var isBig = string.Equals(field, "album_big", StringComparison.OrdinalIgnoreCase);
@@ -3713,7 +4055,7 @@ public sealed partial class Playfield
             var placeholder = isBig && _editorBundleTemplate == ChartBundleTemplate.Tsts
                 ? "NOT SUPPORTED BY TSTS"
                 : HasEditorMediaResource(field) ? "IMAGE PREVIEW UNAVAILABLE" : "NO IMAGE SET";
-            DrawEditorPreviewLabel(placeholder, frame, Muted, unit);
+            DrawEditorPreviewArtworkPlaceholder(placeholder, frame, Muted, unit);
         }
 
         // Draw the frame last so a full-square image cannot cover its border.

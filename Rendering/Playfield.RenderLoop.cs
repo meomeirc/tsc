@@ -190,13 +190,21 @@ public sealed partial class Playfield
         var allocStart = GC.GetAllocatedBytesForCurrentThread();
         var skinBuildStartTimestamp = Stopwatch.GetTimestamp();
 #endif
+        var useVisualizerBackgroundVideo = _chartEditorMode && _editorVisualizerSettingsOpen &&
+            GetEditorPreviewVideoVisualizerUseBackgroundVideo();
+        double? songBackgroundVideoSeconds = useVisualizerBackgroundVideo
+            ? GetEditorVisualizerPreviewVideoSourceSeconds()
+            : null;
         _skinDrawCommands = _skinRuntime.BuildDrawCommands(
             virtualWidth,
             virtualHeight,
             _font,
             _uiTimeSeconds,
             _playSeconds,
-            _chartEditorMode && _topDownViewEnabled ? "editor" : "gameplay");
+            _chartEditorMode && _topDownViewEnabled ? "editor" : "gameplay",
+            songBackgroundVideoPath: ResolveSongBackgroundVideoPath(),
+            songBackgroundVideoSeconds: songBackgroundVideoSeconds,
+            immediateSongBackgroundVideoSeek: useVisualizerBackgroundVideo);
 #if DEBUG
         _debugSkinBuildMs = ElapsedMilliseconds(skinBuildStartTimestamp);
         _debugAllocSkinBuildBytes += GC.GetAllocatedBytesForCurrentThread() - allocStart;
@@ -465,10 +473,12 @@ public sealed partial class Playfield
             {
                 // Artwork is data supplied by the editor; chartEditorInterface.lua
                 // owns where/how it is rendered and registers the matching hitboxes.
-                if (_chartEditorInterfaceRuntime.IsLoaded && _chartEditorInterfaceRuntime.LastError is null &&
-                    _editorMetaPanelOpen && !_playing &&
-                    string.Equals(_editorMetaCategory, "MEDIA", StringComparison.OrdinalIgnoreCase))
+                if (_chartEditorInterfaceRuntime.IsLoaded && _chartEditorInterfaceRuntime.LastError is null)
                 {
+                    // Keep album artwork attached to the editor UI runtime even while
+                    // the chart is playing or another metadata category is selected.
+                    // The media cards and visualizer modal can both request it, and
+                    // SetEditorMediaArtwork skips unchanged paths/byte references.
                     _chartEditorInterfaceRuntime.SetEditorMediaArtwork(
                         GetEditorArtworkAssetPath("album"),
                         GetEditorArtworkAssetPath("album_big"),
@@ -477,7 +487,11 @@ public sealed partial class Playfield
                 }
                 _chartEditorInterfaceRuntime.UpdateChartEditorInterfaceState(
                     BuildChartEditorInterfaceState(virtualWidth, virtualHeight));
-                var editorCommands = _chartEditorInterfaceRuntime.BuildDrawCommands(virtualWidth, virtualHeight, _font);
+                var editorCommands = _chartEditorInterfaceRuntime.BuildDrawCommands(
+                    virtualWidth, virtualHeight, _font,
+                    externalBackgroundVideo: useVisualizerBackgroundVideo
+                        ? _skinRuntime.CurrentSongBackgroundVideo
+                        : null);
                 RefreshChartEditorInterfaceLayoutForActiveScript();
                 if (_chartEditorInterfaceRuntime.IsLoaded && _chartEditorInterfaceRuntime.LastError is null)
                 {
@@ -820,7 +834,8 @@ public sealed partial class Playfield
                 _skinRuntime.PrepareGameplayAnimationFonts();
                 var commands = _skinRuntime.BuildDrawCommands(
                     width, height, _font, _uiTimeSeconds, _playSeconds,
-                    _chartEditorMode && _topDownViewEnabled ? "editor" : "gameplay");
+                    _chartEditorMode && _topDownViewEnabled ? "editor" : "gameplay",
+                    songBackgroundVideoPath: ResolveSongBackgroundVideoPath());
                 warmed = commands.Count > 0;
                 DrawSkinScriptUiLayers(commands, true, _skinRuntime);
                 DrawSkinScriptUiLayers(commands, false, _skinRuntime, betweenDimAndLane: true);

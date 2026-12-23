@@ -1824,7 +1824,7 @@ public sealed class Game1 : Game
         var successCallback = _editorExportOnSuccess;
         var failureCallback = _editorExportOnFailure;
         var showFailureDialog = failure is not null &&
-            string.Equals(_editorExportErrorDialogTitle, "Preview Video Export", StringComparison.Ordinal);
+            (_editorExportErrorDialogTitle is "Preview Video Export" or "Background Video Import");
 
         // Completion callbacks may commit editor metadata or dirty-state changes.
         // They must run here, on the game thread, never on the worker.
@@ -8115,6 +8115,16 @@ public sealed class Game1 : Game
             HandleImportEditorSongRequested();
             return;
         }
+        if (string.Equals(field, "video", StringComparison.OrdinalIgnoreCase))
+        {
+            HandleImportEditorBackgroundVideoRequested();
+            return;
+        }
+        if (string.Equals(field, "video_import_confirm", StringComparison.OrdinalIgnoreCase))
+        {
+            HandleConfirmEditorBackgroundVideoImportRequested();
+            return;
+        }
 
         var template = _playfield.CurrentEditorBundleTemplate;
         var isBold = template == ChartBundleTemplate.Bold;
@@ -8218,6 +8228,352 @@ public sealed class Game1 : Game
             _playfield?.SetStatusMessage(_errorMessage);
             ShowNativeMessageBox(_errorMessage, "Album Asset", System.Windows.Forms.MessageBoxButtons.OK,
                 System.Windows.Forms.MessageBoxIcon.Error);
+        }
+    }
+
+    private void HandleImportEditorBackgroundVideoRequested()
+    {
+        if (_playfield?.Chart is null || !_chartEditorMode || _editorExportActive)
+            return;
+
+        try
+        {
+            using var dialog = new System.Windows.Forms.OpenFileDialog
+            {
+                Filter = "Video files|*.mp4;*.m4v;*.mov;*.mkv;*.webm;*.avi;*.wmv;*.flv;*.mpg;*.mpeg;*.m2v;*.3gp;*.ts;*.ogv|All files (*.*)|*.*",
+                CheckFileExists = true,
+                Multiselect = false,
+                RestoreDirectory = true,
+                Title = "Import Background Video"
+            };
+            if (ShowNativeDialog(dialog) != System.Windows.Forms.DialogResult.OK || string.IsNullOrWhiteSpace(dialog.FileName))
+                return;
+
+            var inputPath = dialog.FileName;
+            // The optional dependency prompt owns a native window, so resolve it
+            // before opening the quality popup. No conversion starts until the
+            // user confirms the selected quality in the skin UI.
+            if (FindFfmpegExecutable() is null)
+                throw ExternalDependencyPrompts.CreateFfmpegNotFoundException(
+                    "prepare the selected background video for import");
+            _playfield.OpenEditorBackgroundVideoImportSettings(inputPath);
+            _errorMessage = null;
+        }
+        catch (FfmpegNotFoundException ex)
+        {
+            // The dependency prompt has already been shown on the game thread.
+            _errorMessage = $"Could not import background video: {ex.Message}";
+            _playfield?.SetStatusMessage(_errorMessage);
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = $"Could not import background video: {ex.Message}";
+            _playfield?.SetStatusMessage(_errorMessage);
+            ShowNativeMessageBox(_errorMessage, "Import Background Video", System.Windows.Forms.MessageBoxButtons.OK,
+                System.Windows.Forms.MessageBoxIcon.Error);
+        }
+    }
+
+    private void HandleConfirmEditorBackgroundVideoImportRequested()
+    {
+        var playfield = _playfield;
+        if (playfield?.Chart is null || !_chartEditorMode || _editorExportActive ||
+            !playfield.TryGetEditorBackgroundVideoImportRequest(out var inputPath, out var quality, out var outputFormat))
+            return;
+
+        try
+        {
+            var ffmpeg = FindFfmpegExecutable();
+            if (ffmpeg is null)
+                throw ExternalDependencyPrompts.CreateFfmpegNotFoundException(
+                    $"import the selected background video and convert it to {outputFormat.ToUpperInvariant()}");
+
+            if (!File.Exists(inputPath))
+                throw new FileNotFoundException("The selected background video could not be found.", inputPath);
+
+            var inputName = Path.GetFileName(inputPath);
+            playfield.SaveEditorBackgroundVideoImportQuality();
+            playfield.CloseEditorBackgroundVideoImportSettings();
+            byte[]? videoBytes = null;
+            var outputExtension = outputFormat == "mp4" ? ".mp4" : ".webm";
+            StartEditorExport(
+                "IMPORTING BACKGROUND VIDEO",
+                inputName,
+                "Background video imported.",
+                "Could not import background video",
+                "Background Video Import",
+                exportPlayfield =>
+                {
+                    ReportEditorExportProgress(0.08, "ANALYZING SOURCE VIDEO", inputName);
+                    videoBytes = ConvertBackgroundVideo(inputPath, quality, outputFormat, ffmpeg, fraction =>
+                    {
+                        var progress = 0.08 + 0.84 * Math.Clamp(fraction, 0.0, 1.0);
+                        ReportEditorExportProgress(progress, $"CONVERTING TO {outputFormat.ToUpperInvariant()}", inputName);
+                    });
+                    ReportEditorExportProgress(0.94, $"VALIDATING {outputFormat.ToUpperInvariant()}", inputName);
+                },
+                onSuccess: exportPlayfield =>
+                {
+                    if (videoBytes is null || videoBytes.Length == 0)
+                        throw new InvalidDataException($"Video conversion completed without {outputFormat.ToUpperInvariant()} output data.");
+                    exportPlayfield.SetEditorSongVideo(videoBytes, inputPath, outputExtension);
+                });
+            _errorMessage = null;
+        }
+        catch (FfmpegNotFoundException ex)
+        {
+            _errorMessage = $"Could not import background video: {ex.Message}";
+            playfield.SetStatusMessage(_errorMessage);
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = $"Could not import background video: {ex.Message}";
+            playfield.SetStatusMessage(_errorMessage);
+            ShowNativeMessageBox(_errorMessage, "Import Background Video", System.Windows.Forms.MessageBoxButtons.OK,
+                System.Windows.Forms.MessageBoxIcon.Error);
+        }
+    }
+
+    private static byte[] ConvertBackgroundVideo(
+        string inputPath, int requestedQuality, string outputFormat, string ffmpeg, Action<double>? reportProgress = null)
+    {
+        var quality = GameConfig.NormalizeBackgroundVideoQuality(requestedQuality);
+        var isMp4 = string.Equals(outputFormat, "mp4", StringComparison.OrdinalIgnoreCase);
+        var extension = isMp4 ? ".mp4" : ".webm";
+        // The user-facing slider is perceptual rather than a direct CRF control.
+        // Both encoders use a bitrate ceiling, while the format-specific CRF
+        // ranges account for their different compression characteristics.
+        var crf = isMp4
+            ? (int)Math.Round(30.0 - quality * 0.10, MidpointRounding.AwayFromZero)
+            : (int)Math.Round(40.0 - quality * 0.14, MidpointRounding.AwayFromZero);
+        var bitrateKbps = 400 + quality * 14;
+        var maxRateKbps = (int)Math.Ceiling(bitrateKbps * 1.25 / 50.0) * 50;
+        var bufferKbps = maxRateKbps * 2;
+        var threadCount = Math.Clamp(Environment.ProcessorCount - 1, 2, 8);
+        var outputPath = Path.Combine(Path.GetTempPath(), $"tsc_background_video_{Guid.NewGuid():N}{extension}");
+        try
+        {
+            var probedFrameCount = TryProbeVideoInfo(inputPath, ffmpeg, out var durationSeconds);
+            // The output is forced to 60 FPS, so use output-frame count rather
+            // than the source's nb_frames when a duration is available.
+            var totalFrames = durationSeconds > 0
+                ? (long)Math.Ceiling(durationSeconds * 60.0)
+                : probedFrameCount;
+            long durationMicroseconds = durationSeconds > 0
+                ? (long)Math.Round(durationSeconds * 1_000_000.0)
+                : 0;
+            var start = new ProcessStartInfo
+            {
+                FileName = ffmpeg,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            var encoderArguments = new List<string>
+            {
+                "-hide_banner", "-loglevel", "info", "-y", "-i", inputPath,
+                "-map", "0:v:0", "-an", "-sn", "-dn",
+                "-vf", "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=60"
+            };
+            if (isMp4)
+            {
+                encoderArguments.AddRange(new[]
+                {
+                    "-c:v", "libx264", "-preset", "veryfast",
+                    "-crf", crf.ToString(CultureInfo.InvariantCulture),
+                    "-maxrate", $"{maxRateKbps}k", "-bufsize", $"{bufferKbps}k",
+                    "-threads", threadCount.ToString(CultureInfo.InvariantCulture),
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4"
+                });
+            }
+            else
+            {
+                encoderArguments.AddRange(new[]
+                {
+                    "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8",
+                    "-crf", crf.ToString(CultureInfo.InvariantCulture),
+                    "-b:v", $"{bitrateKbps}k", "-maxrate", $"{maxRateKbps}k", "-bufsize", $"{bufferKbps}k",
+                    "-row-mt", "1", "-threads", threadCount.ToString(CultureInfo.InvariantCulture),
+                    "-pix_fmt", "yuv420p", "-f", "webm"
+                });
+            }
+            encoderArguments.AddRange(new[] { "-progress", "pipe:1", "-stats_period", "0.25", "-nostats", outputPath });
+            foreach (var argument in encoderArguments)
+                start.ArgumentList.Add(argument);
+
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start FFmpeg.");
+            var stderrBuilder = new StringBuilder();
+            var stderrTask = Task.Run(() =>
+            {
+                string? line;
+                while ((line = process.StandardError.ReadLine()) is not null)
+                {
+                    if (stderrBuilder.Length < 8000)
+                        stderrBuilder.AppendLine(line);
+
+                    if (durationMicroseconds <= 0)
+                    {
+                        var durationMatch = Regex.Match(line,
+                            @"Duration:\s*(?<duration>\d{2}:\d{2}:\d{2}(?:\.\d+)?)",
+                            RegexOptions.CultureInvariant);
+                        if (durationMatch.Success && TimeSpan.TryParse(durationMatch.Groups["duration"].Value,
+                                CultureInfo.InvariantCulture, out var parsedDuration) && parsedDuration.TotalSeconds > 0)
+                        {
+                            Interlocked.CompareExchange(ref durationMicroseconds,
+                                (long)Math.Round(parsedDuration.TotalSeconds * 1_000_000.0), 0);
+                        }
+                    }
+                }
+            });
+            var progressTask = Task.Run(() =>
+            {
+                string? line;
+                while ((line = process.StandardOutput.ReadLine()) is not null)
+                {
+                    if (line.StartsWith("out_time=", StringComparison.Ordinal) &&
+                        TimeSpan.TryParse(line[9..], CultureInfo.InvariantCulture, out var outTime))
+                    {
+                        var total = Interlocked.Read(ref durationMicroseconds);
+                        if (total > 0)
+                            reportProgress?.Invoke(Math.Clamp(outTime.TotalSeconds * 1_000_000.0 / total, 0.0, 1.0));
+                    }
+                    else if (line.StartsWith("out_time_us=", StringComparison.Ordinal) &&
+                             long.TryParse(line[12..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var outMicroseconds))
+                    {
+                        var total = Interlocked.Read(ref durationMicroseconds);
+                        if (total > 0)
+                            reportProgress?.Invoke(Math.Clamp(outMicroseconds / (double)total, 0.0, 1.0));
+                    }
+                    else if (line.StartsWith("frame=", StringComparison.Ordinal) &&
+                             long.TryParse(line[6..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var encodedFrames))
+                    {
+                        var total = Interlocked.Read(ref totalFrames);
+                        if (total > 0)
+                            reportProgress?.Invoke(Math.Clamp(encodedFrames / (double)total, 0.0, 1.0));
+                    }
+                    else if (string.Equals(line, "progress=end", StringComparison.Ordinal))
+                    {
+                        reportProgress?.Invoke(1.0);
+                    }
+                }
+            });
+            process.WaitForExit();
+            Task.WaitAll(stderrTask, progressTask);
+            var stderr = stderrBuilder.ToString();
+            if (process.ExitCode != 0 || !File.Exists(outputPath) || new FileInfo(outputPath).Length <= 4)
+            {
+                var detail = string.IsNullOrWhiteSpace(stderr) ? $"FFmpeg did not produce an {outputFormat.ToUpperInvariant()} video." : stderr.Trim();
+                if (detail.Length > 1200) detail = detail[..1200];
+                throw new InvalidDataException($"Video conversion failed: {detail}");
+            }
+
+            var bytes = File.ReadAllBytes(outputPath);
+            var validContainer = isMp4
+                ? bytes.Length >= 12 && Encoding.ASCII.GetString(bytes, 4, 4) == "ftyp"
+                : bytes.Length >= 4 && bytes.AsSpan(0, 4).SequenceEqual(new byte[] { 0x1A, 0x45, 0xDF, 0xA3 });
+            if (!validContainer)
+                throw new InvalidDataException($"FFmpeg output did not have a valid {outputFormat.ToUpperInvariant()} container signature.");
+            reportProgress?.Invoke(1.0);
+            return bytes;
+        }
+        finally
+        {
+            try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch { /* best-effort temporary cleanup */ }
+        }
+    }
+
+    private static long TryProbeVideoInfo(string inputPath, string ffmpeg, out double durationSeconds)
+    {
+        durationSeconds = 0.0;
+        var configured = Environment.GetEnvironmentVariable("FFPROBE_PATH");
+        var candidates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            if (File.Exists(configured))
+                candidates.Add(Path.GetFullPath(configured));
+            else if (Directory.Exists(configured))
+                candidates.Add(Path.Combine(configured, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe"));
+        }
+
+        var ffmpegDirectory = Path.GetDirectoryName(Path.GetFullPath(ffmpeg));
+        if (!string.IsNullOrWhiteSpace(ffmpegDirectory))
+            candidates.Add(Path.Combine(ffmpegDirectory, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe"));
+
+        var path = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (var directory in path.Split(Path.PathSeparator,
+                     StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            candidates.Add(Path.Combine(directory, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe"));
+
+        var ffprobe = candidates.FirstOrDefault(File.Exists);
+        if (ffprobe is null)
+            return 0;
+
+        try
+        {
+            var start = new ProcessStartInfo
+            {
+                FileName = ffprobe,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            foreach (var argument in new[]
+            {
+                "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "format=duration:stream=duration,nb_frames,avg_frame_rate,r_frame_rate",
+                "-of", "default=noprint_wrappers=1", inputPath
+            })
+                start.ArgumentList.Add(argument);
+
+            using var process = Process.Start(start);
+            if (process is null)
+                return 0;
+            var output = process.StandardOutput.ReadToEnd();
+            _ = process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            if (process.ExitCode != 0)
+                return 0;
+
+            long frameCount = 0;
+            double frameRate = 0.0;
+            foreach (var line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var separator = line.IndexOf('=');
+                if (separator <= 0 || separator >= line.Length - 1)
+                    continue;
+                var key = line[..separator];
+                var value = line[(separator + 1)..];
+                if (string.Equals(key, "duration", StringComparison.OrdinalIgnoreCase) &&
+                    double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedDuration) &&
+                    double.IsFinite(parsedDuration) && parsedDuration > durationSeconds)
+                    durationSeconds = parsedDuration;
+                else if (string.Equals(key, "nb_frames", StringComparison.OrdinalIgnoreCase) &&
+                         long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedFrames) &&
+                         parsedFrames > frameCount)
+                    frameCount = parsedFrames;
+                else if ((string.Equals(key, "avg_frame_rate", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(key, "r_frame_rate", StringComparison.OrdinalIgnoreCase)) && frameRate <= 0)
+                {
+                    var rateParts = value.Split('/', 2);
+                    if (rateParts.Length == 2 &&
+                        double.TryParse(rateParts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var numerator) &&
+                        double.TryParse(rateParts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var denominator) &&
+                        numerator > 0 && denominator > 0)
+                        frameRate = numerator / denominator;
+                }
+            }
+
+            if (durationSeconds <= 0 && frameCount > 0 && frameRate > 0)
+                durationSeconds = frameCount / frameRate;
+            return frameCount;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or
+                                   System.ComponentModel.Win32Exception or ArgumentException)
+        {
+            durationSeconds = 0.0;
+            return 0;
         }
     }
 

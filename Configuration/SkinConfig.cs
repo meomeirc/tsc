@@ -17,6 +17,13 @@ public sealed class GameConfig
     public string Gauge { get; set; } = "hard";
     public bool Autoplay { get; set; } = false;
 
+    // Song background video conversion quality. Higher values retain more detail
+    // at the cost of larger video assets and Local Test packages.
+    public int BackgroundVideoQuality { get; set; } = 65;
+
+    public static int NormalizeBackgroundVideoQuality(int value)
+        => Math.Clamp(value, 0, 100);
+
     // Optional Android Debug Bridge reverse forwarding for the chart editor's Local Test.
     public bool UseAdb { get; set; } = true;
 
@@ -52,6 +59,11 @@ public sealed class GameConfig
     public int PreviewVideoVisualizerImagePulse { get; set; } = 0;
     public int PreviewVideoVisualizerFftSize { get; set; } = 2048;
     public string PreviewVideoVisualizerBlendMode { get; set; } = "normal";
+    public bool PreviewVideoVisualizerUseBackgroundVideo { get; set; }
+    public bool PreviewVideoVisualizerShowAlbumImageOnFirstFrame { get; set; } = true;
+    public int PreviewVideoVisualizerAlbumImageFadeTimeMs { get; set; } = 1500;
+    public bool PreviewVideoVisualizerFitBackgroundVideo { get; set; }
+    public int PreviewVideoVisualizerBackgroundDimmer { get; set; } = 50;
     // Explicit bar color replaces the former automatic chart-element coloring.
     public string PreviewVideoVisualizerColor { get; set; } = DefaultPreviewVideoVisualizerColor;
 

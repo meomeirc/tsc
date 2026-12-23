@@ -302,7 +302,7 @@ public sealed partial class Playfield
 
     private string GetEditorStutterChildLabel(int index)
     {
-        if (index == 0) return _editorStutterStartPlacementPending ? "TAP LANE" :
+        if (index == 0) return _editorStutterStartPlacementPending ? "TAP TEMPO / LANE" :
             _editorStutterStartTick >= 0 ? _editorStutterStartTick.ToString(CultureInfo.InvariantCulture) : "PICK START";
         if (index == 1) return _editorStutterEndPlacementPending ? "TAP LANE" :
             _editorStutterStartTick >= 0 && _editorStutterEndTick > _editorStutterStartTick
@@ -316,6 +316,7 @@ public sealed partial class Playfield
             if (index == 6) return _editorPatternEqualSpacing ? "EQUAL" : "ADAPTIVE";
             if (index == 7) return _editorPatternIncludeHoldEnds ? "ON" : "OFF";
             if (index == 8) return _editorAutoAdjustBpm ? "AUTO ADJUST: ON" : "AUTO ADJUST: OFF";
+            if (index == 9) return _editorPatternStartHigh ? "ON" : "OFF";
         }
         if (index == 3) return FormatEditorStutterInput(_editorStutterRamp ? EditorStutterInputField.RampStartBpm : EditorStutterInputField.SlowBpm,
             _editorStutterRamp ? _editorRampStartBpm : _editorStutterSlowBpm);
@@ -332,7 +333,7 @@ public sealed partial class Playfield
             : FormatEditorStutterInput(EditorStutterInputField.FastTimeBeats, _editorStutterFastTimeBeats);
         if (index == 7) return _editorStutterRamp ? "MOVE UP" : _editorStutterBalanced ? "BALANCED" : "FREE";
         if (index == 8) return _editorStutterRamp ? "MOVE DOWN" : (_editorAutoAdjustBpm ? "AUTO ADJUST: ON" : "AUTO ADJUST: OFF");
-        return index switch { 9 => "GENERATE", 10 => "DELETE", 11 => "UNGROUP", _ => string.Empty };
+        return index switch { 10 => "GENERATE", 11 => "DELETE", 12 => "UNGROUP", _ => string.Empty };
     }
 
     private Dictionary<string, object?> BuildChartEditorInterfaceState(int width, int height)
@@ -453,7 +454,8 @@ public sealed partial class Playfield
                            (_editorMenuSection == EditorMenuSection.Stutter &&
                             ((i == 6 && (_editorStutterPattern ? _editorPatternEqualSpacing : _editorStutterRamp && _editorAutoAdjustBpm)) ||
                              (i == 7 && (_editorStutterPattern ? _editorPatternIncludeHoldEnds : !_editorStutterRamp && _editorStutterBalanced)) ||
-                             (i == 8 && !_editorStutterRamp && _editorAutoAdjustBpm)));
+                             (i == 8 && !_editorStutterRamp && _editorAutoAdjustBpm) ||
+                             (i == 9 && _editorStutterPattern && _editorPatternStartHigh)));
             var toggle = (_editorMenuSection == EditorMenuSection.Notes && i < 6) ||
                          (_editorMenuSection == EditorMenuSection.Bpm && i == 1) ||
                          (_editorMenuSection == EditorMenuSection.Tools && i == 8) ||
@@ -461,7 +463,8 @@ public sealed partial class Playfield
                          (_editorMenuSection == EditorMenuSection.Stutter &&
                           ((i == 6 && (_editorStutterRamp || _editorStutterPattern)) ||
                            (i == 7 && (_editorStutterPattern || !_editorStutterRamp)) ||
-                           (i == 8 && !_editorStutterRamp)));
+                           (i == 8 && !_editorStutterRamp) ||
+                           (i == 9 && _editorStutterPattern)));
             var child = EditorUiItem($"child_{i}", GetEditorLuaChildLabel(i), "editor.child", i,
                 selected: selected,
                 enabled: enabled,
@@ -580,10 +583,11 @@ public sealed partial class Playfield
                 _editorVisualizerEditingSelectionAnchor), 0, _editorVisualizerEditingText.Length)]);
         var stutterInputChild = _editorStutterInputField switch
         {
-            EditorStutterInputField.RampStartBpm or EditorStutterInputField.SlowBpm => 3,
+            EditorStutterInputField.RampStartBpm or EditorStutterInputField.SlowBpm or
+                EditorStutterInputField.PatternGapBeats => 3,
             EditorStutterInputField.RampTargetBpm or EditorStutterInputField.SlowTimeBeats or
-                EditorStutterInputField.PulseIntervalBeats => 4,
-            EditorStutterInputField.FastBpm => 5,
+                EditorStutterInputField.PulseIntervalBeats or EditorStutterInputField.PatternHighBpm => 4,
+            EditorStutterInputField.FastBpm or EditorStutterInputField.PatternHighTimeBeats => 5,
             EditorStutterInputField.FastTimeBeats => 6,
             _ => -1
         };
@@ -639,7 +643,7 @@ public sealed partial class Playfield
                 {
                     "ELEMENT" or "CUSTOM JUDGEMENT WINDOWS" => "toggle",
                     "DELETE DIFFICULTY" => "danger",
-                    "MUSIC" => "picker",
+                    "MUSIC" or "VIDEO" => "picker",
                     _ => "readonly"
                 };
                 var selected = row.Label switch
@@ -954,7 +958,7 @@ public sealed partial class Playfield
             ["menu_width"] = _editorMenuSection switch
             {
                 EditorMenuSection.Stutter when _editorStutterStartPlacementPending || _editorStutterEndPlacementPending => 300f,
-                EditorMenuSection.Stutter => 540f,
+                EditorMenuSection.Stutter => 620f,
                 EditorMenuSection.Tools => 440f,
                 EditorMenuSection.NoteGroups => 520f,
                 _ => (float)_chartEditorInterfaceLayout.ToolbarWidth
@@ -994,6 +998,7 @@ public sealed partial class Playfield
             ["duration_input_caret_byte_index"] = durationInputCaretByteIndex,
             ["duration_input_anchor_byte_index"] = durationInputAnchorByteIndex,
             ["stutter_ramp"] = _editorStutterRamp,
+            ["stutter_pattern"] = _editorStutterPattern,
             ["stutter_input_focused"] = _editorStutterInputField != EditorStutterInputField.None,
             ["stutter_input_child"] = stutterInputChild,
             ["stutter_input_caret_offset"] = stutterInputMetrics.CaretOffset,
@@ -1028,6 +1033,11 @@ public sealed partial class Playfield
             ["meta_music_audio_available"] = _editorOriginalMusicSourceBytes is { Length: > 0 },
             ["meta_music_volume"] = _editorMusicVolumePercent,
             ["meta_music_volume_pending"] = _editorMusicVolumePendingPercent,
+            ["meta_video_available"] = HasEditorMediaResource("video"),
+            ["background_video_import_settings_open"] = _editorBackgroundVideoImportSettingsOpen,
+            ["background_video_import_file_name"] = _editorBackgroundVideoImportFileName,
+            ["background_video_import_quality"] = _editorBackgroundVideoImportQuality,
+            ["background_video_import_format"] = _editorBackgroundVideoImportFormat,
             ["meta_preview_video_export_enabled"] = CanExportEditorPreviewVideo(),
             ["meta_preview_visualizer_enabled"] = CanPreviewEditorVideoVisualizer(),
             ["visualizer_settings_open"] = _editorVisualizerSettingsOpen,
@@ -1053,6 +1063,13 @@ public sealed partial class Playfield
             ["visualizer_gap"] = GetEditorPreviewVideoVisualizerGap(),
             ["visualizer_image_pulse"] = GetEditorPreviewVideoVisualizerImagePulse(),
             ["visualizer_blend_mode"] = GetEditorPreviewVideoVisualizerBlendMode(),
+            ["visualizer_background_video_available"] = IsEditorPreviewVideoVisualizerBackgroundVideoAvailable(),
+            ["visualizer_use_background_video"] = GetEditorPreviewVideoVisualizerUseBackgroundVideo(),
+            ["visualizer_show_album_image_on_first_frame"] = GetEditorPreviewVideoVisualizerShowAlbumImageOnFirstFrame(),
+            ["visualizer_album_image_fade_time_ms"] = GetEditorPreviewVideoVisualizerAlbumImageFadeTimeMs(),
+            ["visualizer_fit_background_video"] = GetEditorPreviewVideoVisualizerFitBackgroundVideo(),
+            ["visualizer_background_dimmer"] = GetEditorPreviewVideoVisualizerBackgroundDimmer(),
+            ["visualizer_preview_video_clip_elapsed"] = GetEditorVisualizerPreviewVideoClipElapsedSeconds(),
             ["visualizer_preview_bands"] = GetEditorVisualizerSkinPreviewBands(),
             ["visualizer_preview_image_scale"] = _editorVisualizerPreviewImageScale,
             ["visualizer_fft_size"] = GetEditorPreviewVideoVisualizerFftSize(),
@@ -1408,6 +1425,7 @@ public sealed partial class Playfield
                     }
                     CommitEditorMetaFieldOnBlur();
                     if (rowLabel == "MUSIC") ImportEditorSongRequested?.Invoke();
+                    else if (rowLabel == "VIDEO") EditorMediaPickRequested?.Invoke("video");
                     else if (rowLabel == "ELEMENT") _editorElementDropdownOpen = !_editorElementDropdownOpen;
                     else if (rowLabel == "DIFFICULTY")
                     {
@@ -1494,6 +1512,38 @@ public sealed partial class Playfield
             case "editor.meta.media_album_big":
                 if (_editorBundleTemplate != ChartBundleTemplate.Tsts) EditorMediaPickRequested?.Invoke("album_big");
                 return true;
+            case "editor.meta.media_video":
+                EditorMediaPickRequested?.Invoke("video");
+                return true;
+            case "editor.meta.media_video_remove":
+                RemoveEditorSongVideo();
+                return true;
+            case "editor.background_video_import.block":
+                return true;
+            case "editor.background_video_import.format":
+                SetEditorBackgroundVideoImportFormat(value as string);
+                return true;
+            case "editor.background_video_import.quality.change":
+            {
+                var changingVideoQuality = Number();
+                if (changingVideoQuality >= 0)
+                    SetEditorBackgroundVideoImportQuality(changingVideoQuality);
+                return true;
+            }
+            case "editor.background_video_import.quality.apply":
+            {
+                var finalVideoQuality = Number();
+                if (finalVideoQuality >= 0)
+                    SetEditorBackgroundVideoImportQuality(finalVideoQuality);
+                SaveEditorBackgroundVideoImportQuality();
+                return true;
+            }
+            case "editor.background_video_import.confirm":
+                EditorMediaPickRequested?.Invoke("video_import_confirm");
+                return true;
+            case "editor.background_video_import.cancel":
+                CloseEditorBackgroundVideoImportSettings();
+                return true;
             case "editor.meta.visualizer_settings":
                 CancelEditorMetaField();
                 OpenEditorVisualizerSettings();
@@ -1532,6 +1582,29 @@ public sealed partial class Playfield
                 return true;
             case "editor.visualizer.image_pulse.change":
                 SetEditorPreviewVideoVisualizerSetting("image_pulse", value);
+                return true;
+            case "editor.visualizer.use_background_video":
+                _skin.GameConfig.PreviewVideoVisualizerUseBackgroundVideo = value is bool useVideo
+                    ? useVideo : !_skin.GameConfig.PreviewVideoVisualizerUseBackgroundVideo;
+                SaveEditorPreviewVideoVisualizerSettings();
+                return true;
+            case "editor.visualizer.show_album_image_on_first_frame":
+                _skin.GameConfig.PreviewVideoVisualizerShowAlbumImageOnFirstFrame = value is bool showAlbum
+                    ? showAlbum : !_skin.GameConfig.PreviewVideoVisualizerShowAlbumImageOnFirstFrame;
+                SaveEditorPreviewVideoVisualizerSettings();
+                return true;
+            case "editor.visualizer.fit_background_video":
+                _skin.GameConfig.PreviewVideoVisualizerFitBackgroundVideo = value is bool fitVideo
+                    ? fitVideo : !_skin.GameConfig.PreviewVideoVisualizerFitBackgroundVideo;
+                SaveEditorPreviewVideoVisualizerSettings();
+                return true;
+            case "editor.visualizer.background_dimmer.change":
+                SetEditorPreviewVideoVisualizerSetting("background_dimmer", value);
+                return true;
+            case "editor.visualizer.album_fade.change":
+                if (Number() >= 100)
+                    _skin.GameConfig.PreviewVideoVisualizerAlbumImageFadeTimeMs =
+                        Math.Clamp((int)Math.Round(Number() / 100.0) * 100, 100, 10000);
                 return true;
             case "editor.visualizer.blend_mode":
                 if (value is string blendMode)
@@ -1657,6 +1730,7 @@ public sealed partial class Playfield
             case "editor.lan_test.segment.set_end": ArmEditorLanTestSegmentPlacement(isStart: false); return true;
             case "editor.lan_test.segment.clear": ClearEditorLanTestSegment(); return true;
             case "editor.lan_test.adb.toggle": ToggleEditorLanTestAdb(); return true;
+            case "editor.lan_test.legacy.toggle": ToggleEditorLanTestLegacyMode(); return true;
             case "editor.lan_test.adb.disconnect":
                 if (value is string serial) DisconnectEditorLanTestWirelessDevice(serial);
                 return true;

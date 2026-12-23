@@ -21,6 +21,14 @@ local video_background_options = {
     blend = "normal",
 }
 
+local song_video_background_options = {
+    x = 0, y = 0, width = 0, height = 0,
+    anchor = "top-left",
+    layer = -1000,
+    alpha = 1.0,
+    blend = "normal",
+}
+
 local stage_window_draw_options = {
     x = 0, y = 0, width = 0, height = 0,
     anchor = "top-left",
@@ -91,6 +99,20 @@ end
 local function render(display)
     display = display or {}
 
+    local song_video = game.background_video
+    local screen_width = tonumber(screen.width) or 0
+    local screen_height = tonumber(screen.height) or 0
+    if song_video ~= nil then
+        -- Song video replaces the entire skin background. Character panels and
+        -- stage lights are drawn by the separate panel module after this module.
+        if screen_width > 0 and screen_height > 0 then
+            song_video_background_options.width = screen_width
+            song_video_background_options.height = screen_height
+            draw.sprite(song_video, song_video_background_options)
+        end
+        return
+    end
+
     local draw_video = display.background_tiles ~= false
     local draw_stage_window = display.background_stage_window ~= false
     local draw_shadow = display.background_shadow ~= false
@@ -99,8 +121,6 @@ local function render(display)
     local draw_bottom_gradient = display.background_bottom_gradient ~= false
     local draw_top_gradient = display.background_top_gradient ~= false
 
-    local screen_width = tonumber(screen.width) or 0
-    local screen_height = tonumber(screen.height) or 0
     if screen_width <= 0 or screen_height <= 0 then
         return
     end

@@ -601,6 +601,7 @@ public sealed class SkinGameView
     private int? _level;
     private SkinAssetHandle? _album;
     private SkinAssetHandle? _albumBig;
+    private SkinAssetHandle? _backgroundVideo;
     private bool _playing;
     private bool _autoplay;
     private bool _editorPreviewMode;
@@ -658,6 +659,8 @@ public sealed class SkinGameView
     public bool has_level => _level.HasValue;
     public SkinAssetHandle? album => _album;
     public SkinAssetHandle? album_big => _albumBig;
+    /// <summary>Optional song-owned background video, synchronized to chart time from tick zero.</summary>
+    public SkinAssetHandle? background_video => _backgroundVideo;
     public bool playing => _playing;
     public bool autoplay => _autoplay;
     /// <summary>True while editor-owned preview playback is using the gameplay skin.</summary>
@@ -747,6 +750,9 @@ public sealed class SkinGameView
 
     internal void SetEditorPreviewMode(bool enabled)
         => _editorPreviewMode = enabled;
+
+    internal void SetBackgroundVideo(SkinAssetHandle? handle)
+        => _backgroundVideo = handle;
 
     internal void SetCompactMode(bool enabled)
         => _compact = enabled;
@@ -1677,6 +1683,8 @@ public sealed class SkinAssetHandle
 
     internal void UpdateVideo() => _videoPlayer?.Update();
 
+    internal void UpdateVideoAt(double chartSeconds) => _videoPlayer?.UpdateAt(chartSeconds);
+
     internal string? TakeVideoPlaybackError() => _videoPlayer?.TakePlaybackError();
 
     internal void Dispose()
@@ -1701,6 +1709,19 @@ internal sealed class SkinAssetStore : IDisposable
     private readonly string? _fallbackSkinDirectory;
     private readonly Dictionary<string, SkinAssetHandle?> _assets = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<SkinAssetHandle> _videoAssets = new();
+    private SkinAssetHandle? _songBackgroundVideo;
+    private string? _songBackgroundVideoPath;
+    private double _songBackgroundVideoLastChartSeconds;
+    // Match the editor's 0.22-second wheel/seek idle delay: keep showing the
+    // last frame during active scrubbing and decode only after the playhead settles.
+    private const int SongBackgroundVideoSeekDebounceMilliseconds = 220;
+    private Task<(SkinVideoPlayer.PreparedChartFrame? Frame, string? Error)>? _songBackgroundVideoSeekTask;
+    private long _songBackgroundVideoSeekGeneration;
+    private long _songBackgroundVideoSeekTaskGeneration;
+    private long _songBackgroundVideoSeekRequestedAtMilliseconds;
+    private double _songBackgroundVideoSeekTargetSeconds;
+    private bool _songBackgroundVideoSeekPending;
+    private string? _songBackgroundVideoSeekTaskPath;
 
     internal static bool IsVideoPath(string path)
         => VideoExtensions.Contains(Path.GetExtension(path));
@@ -1819,8 +1840,11 @@ internal sealed class SkinAssetStore : IDisposable
     }
 
     /// <summary>Uploads the newest decoded frame for every active video asset.</summary>
-    public void Update()
+    public void Update(bool updateSkinVideos = true)
     {
+        if (!updateSkinVideos)
+            return;
+
         foreach (var handle in _videoAssets)
         {
             handle.UpdateVideo();
@@ -1828,6 +1852,192 @@ internal sealed class SkinAssetStore : IDisposable
             if (!string.IsNullOrWhiteSpace(playbackError))
                 Program.LogSkin($"SKIN_VIDEO_PLAYBACK_FAILED path={handle.path} error={playbackError}");
         }
+    }
+
+    /// <summary>
+    /// Gets or creates the song-owned background video. Unlike skin videos, this
+    /// player is non-looping and is driven by absolute chart-clock seconds.
+    /// Backward and large forward seeks are debounced; their first requested
+    /// frame is decoded on a worker so editor scrubbing never waits for FFmpeg.
+    /// </summary>
+    public SkinAssetHandle? UpdateSongBackgroundVideo(
+        string? requestedPath, double chartSeconds, bool immediateSeek = false)
+    {
+        string? fullPath = null;
+        if (!string.IsNullOrWhiteSpace(requestedPath))
+        {
+            try
+            {
+                fullPath = Path.GetFullPath(requestedPath);
+                if (!File.Exists(fullPath)) fullPath = null;
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                fullPath = null;
+            }
+        }
+
+        var time = Math.Max(0.0, double.IsFinite(chartSeconds) ? chartSeconds : 0.0);
+        if (fullPath is null)
+        {
+            DisposeSongBackgroundVideo();
+            return null;
+        }
+
+        var samePath = string.Equals(fullPath, _songBackgroundVideoPath, StringComparison.OrdinalIgnoreCase);
+        if (!samePath)
+        {
+            DisposeSongBackgroundVideo();
+            _songBackgroundVideoPath = fullPath;
+            var player = SkinVideoPlayer.TryCreateChartSynchronized(_graphics, fullPath, time, out var error);
+            if (player is not null)
+            {
+                _songBackgroundVideo = new SkinAssetHandle(player, fullPath, Path.GetFileName(fullPath));
+                Program.LogSkin(
+                    $"SONG_BACKGROUND_VIDEO_STARTED path={fullPath} chart_time={time.ToString("0.###", CultureInfo.InvariantCulture)} loop=false audio_origin_ignored=true");
+            }
+            else
+            {
+                Program.LogSkin($"SONG_BACKGROUND_VIDEO_LOAD_FAILED path={fullPath} error={error}");
+            }
+        }
+        else if (time < _songBackgroundVideoLastChartSeconds - 0.02 ||
+                 time > _songBackgroundVideoLastChartSeconds + 1.0)
+        {
+            QueueSongBackgroundVideoSeek(time);
+            if (immediateSeek)
+            {
+                // The visualizer preview follows a separate audio preview clock.
+                // Do not apply the normal scrub debounce when it jumps to the
+                // saved preview start or wraps back to that start; the video
+                // should seek as soon as its decoded frame can be prepared.
+                _songBackgroundVideoSeekRequestedAtMilliseconds =
+                    Environment.TickCount64 - SongBackgroundVideoSeekDebounceMilliseconds;
+            }
+        }
+
+        _songBackgroundVideoLastChartSeconds = time;
+        StartSongBackgroundVideoSeekWhenReady(fullPath);
+        CompleteSongBackgroundVideoSeekIfReady(fullPath);
+
+        // Freeze the currently displayed frame while a seek is being dragged or
+        // decoded. The old texture stays visible; the replacement player is
+        // installed only after its requested frame has been prepared off-thread.
+        if (!_songBackgroundVideoSeekPending && _songBackgroundVideoSeekTask is null)
+            _songBackgroundVideo?.UpdateVideoAt(time);
+
+        var playbackError = _songBackgroundVideo?.TakeVideoPlaybackError();
+        if (!string.IsNullOrWhiteSpace(playbackError))
+            Program.LogSkin($"SONG_BACKGROUND_VIDEO_PLAYBACK_FAILED path={fullPath} error={playbackError}");
+        return _songBackgroundVideo;
+    }
+
+    /// <summary>
+    /// Called when editor input moves the chart playhead. The video decoder is
+    /// deliberately not touched here; repeated notifications reset a short
+    /// debounce window and the eventual frame decode runs on a worker thread.
+    /// </summary>
+    public void NotifySongBackgroundVideoSeek(double chartSeconds)
+    {
+        if (string.IsNullOrWhiteSpace(_songBackgroundVideoPath))
+            return;
+        var time = Math.Max(0.0, double.IsFinite(chartSeconds) ? chartSeconds : 0.0);
+        if (Math.Abs(time - _songBackgroundVideoLastChartSeconds) < 0.0001)
+            return;
+        QueueSongBackgroundVideoSeek(time);
+        _songBackgroundVideoLastChartSeconds = time;
+    }
+
+    private void QueueSongBackgroundVideoSeek(double chartSeconds)
+    {
+        _songBackgroundVideoSeekTargetSeconds = Math.Max(0.0, chartSeconds);
+        _songBackgroundVideoSeekRequestedAtMilliseconds = Environment.TickCount64;
+        _songBackgroundVideoSeekGeneration++;
+        _songBackgroundVideoSeekPending = true;
+    }
+
+    private void StartSongBackgroundVideoSeekWhenReady(string fullPath)
+    {
+        if (!_songBackgroundVideoSeekPending || _songBackgroundVideoSeekTask is not null ||
+            Environment.TickCount64 - _songBackgroundVideoSeekRequestedAtMilliseconds < SongBackgroundVideoSeekDebounceMilliseconds)
+            return;
+
+        var targetSeconds = _songBackgroundVideoSeekTargetSeconds;
+        var generation = _songBackgroundVideoSeekGeneration;
+        var path = fullPath;
+        _songBackgroundVideoSeekTaskGeneration = generation;
+        _songBackgroundVideoSeekTaskPath = path;
+        _songBackgroundVideoSeekPending = false;
+        _songBackgroundVideoSeekTask = Task.Run(() =>
+        {
+            try
+            {
+                return (Frame: (SkinVideoPlayer.PreparedChartFrame?)SkinVideoPlayer.PrepareChartStartFrame(path, targetSeconds), Error: (string?)null);
+            }
+            catch (Exception ex)
+            {
+                return (Frame: (SkinVideoPlayer.PreparedChartFrame?)null, Error: ex.Message);
+            }
+        });
+        Program.LogSkin(
+            $"SONG_BACKGROUND_VIDEO_SEEK_QUEUED path={path} chart_time={targetSeconds.ToString("0.###", CultureInfo.InvariantCulture)} generation={generation}");
+    }
+
+    private void CompleteSongBackgroundVideoSeekIfReady(string fullPath)
+    {
+        var task = _songBackgroundVideoSeekTask;
+        if (task is null || !task.IsCompleted)
+            return;
+
+        _songBackgroundVideoSeekTask = null;
+        var result = task.GetAwaiter().GetResult();
+        var taskPath = _songBackgroundVideoSeekTaskPath;
+        _songBackgroundVideoSeekTaskPath = null;
+        var isCurrent = _songBackgroundVideoSeekTaskGeneration == _songBackgroundVideoSeekGeneration &&
+                        !_songBackgroundVideoSeekPending &&
+                        string.Equals(taskPath, fullPath, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(_songBackgroundVideoPath, fullPath, StringComparison.OrdinalIgnoreCase);
+        if (!isCurrent)
+        {
+            Program.LogSkin($"SONG_BACKGROUND_VIDEO_SEEK_DISCARDED path={taskPath} generation={_songBackgroundVideoSeekTaskGeneration} current_generation={_songBackgroundVideoSeekGeneration}");
+            return;
+        }
+
+        if (result.Frame is not { } prepared)
+        {
+            Program.LogSkin($"SONG_BACKGROUND_VIDEO_SEEK_DECODE_FAILED path={fullPath} error={result.Error}");
+            return;
+        }
+
+        var targetSeconds = _songBackgroundVideoSeekTargetSeconds;
+        var replacement = SkinVideoPlayer.TryCreateChartSynchronizedFromPrepared(
+            _graphics, fullPath, targetSeconds, prepared, out var error);
+        if (replacement is null)
+        {
+            Program.LogSkin($"SONG_BACKGROUND_VIDEO_SEEK_INSTALL_FAILED path={fullPath} error={error}");
+            return;
+        }
+
+        var previous = _songBackgroundVideo;
+        _songBackgroundVideo = new SkinAssetHandle(replacement, fullPath, Path.GetFileName(fullPath));
+        previous?.Dispose();
+        Program.LogSkin(
+            $"SONG_BACKGROUND_VIDEO_SEEK_APPLIED path={fullPath} chart_time={targetSeconds.ToString("0.###", CultureInfo.InvariantCulture)} generation={_songBackgroundVideoSeekTaskGeneration}");
+    }
+
+    private void DisposeSongBackgroundVideo()
+    {
+        _songBackgroundVideoSeekGeneration++;
+        _songBackgroundVideoSeekTask = null;
+        _songBackgroundVideoSeekTaskPath = null;
+        _songBackgroundVideoSeekPending = false;
+        _songBackgroundVideoSeekTargetSeconds = 0.0;
+        _songBackgroundVideoSeekRequestedAtMilliseconds = 0;
+        _songBackgroundVideoLastChartSeconds = 0.0;
+        _songBackgroundVideo?.Dispose();
+        _songBackgroundVideo = null;
+        _songBackgroundVideoPath = null;
+        _songBackgroundVideoLastChartSeconds = 0.0;
     }
 
     private static string? NormalizeFallbackDirectory(string primaryDirectory, string? fallbackDirectory)
@@ -2016,6 +2226,7 @@ internal sealed class SkinAssetStore : IDisposable
 
     public void Dispose()
     {
+        DisposeSongBackgroundVideo();
         foreach (var handle in _assets.Values.Distinct())
             handle?.Dispose();
         _assets.Clear();
@@ -5849,6 +6060,8 @@ public sealed class SkinRuntime : IDisposable
     /// submitted through draw.*. Calling render() is the only place the example skin
     /// draws its HUD; callbacks are expected to update skin state instead.
     /// </summary>
+    internal SkinAssetHandle? CurrentSongBackgroundVideo => _game.background_video;
+
     public IReadOnlyList<SkinDrawCommand> BuildDrawCommands(
         int width,
         int height,
@@ -5856,11 +6069,22 @@ public sealed class SkinRuntime : IDisposable
         double realTime = 0.0,
         double chartTime = 0.0,
         string view = "gameplay",
-        bool reuseUnchangedCommands = false)
+        bool reuseUnchangedCommands = false,
+        string? songBackgroundVideoPath = null,
+        double? songBackgroundVideoSeconds = null,
+        SkinAssetHandle? externalBackgroundVideo = null,
+        bool immediateSongBackgroundVideoSeek = false)
     {
         // Video assets expose a live Texture2D through the same assets.load()/draw.sprite()
         // path as still images. Upload the newest decoded frame on the graphics thread.
-        _assets.Update();
+        var songBackgroundVideo = externalBackgroundVideo ??
+            _assets.UpdateSongBackgroundVideo(
+                songBackgroundVideoPath, songBackgroundVideoSeconds ?? chartTime,
+                immediateSongBackgroundVideoSeek);
+        // Do not decode the skin's decorative background video when a song-owned
+        // video replaces it. This avoids running two video decoders at once.
+        _assets.Update(updateSkinVideos: songBackgroundVideo is null);
+        _game.SetBackgroundVideo(songBackgroundVideo);
 
         // Playfield rendering submits commands directly instead of going through
         // RenderDrawCommands(), so provide its shared fallback font before Lua
@@ -10206,6 +10430,7 @@ public sealed class SkinRuntime : IDisposable
     /// </summary>
     public void OnChartTimeJump(double previousSeconds, double currentSeconds)
     {
+        _assets.NotifySongBackgroundVideoSeek(currentSeconds);
         InvokeOptional(
             "on_chart_time_jump",
             true,

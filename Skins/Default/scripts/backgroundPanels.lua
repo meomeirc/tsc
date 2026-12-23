@@ -1150,6 +1150,8 @@ end
 local function render(display)
     display = display or {}
     local panel_color = current_panel_color()
+    -- Song background video sits behind the panel composition; it does not
+    -- replace the character-panel bases.
     local show_panel_bases = display.background_panel_bases ~= false
     local show_stage_lights = display.stage_lights ~= false
     local show_character_panels = display.character_panels ~= false

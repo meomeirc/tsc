@@ -953,7 +953,7 @@ public sealed partial class Playfield
                                 case 0:
                                     DrawControlButton(bounds,
                                         _editorStutterStartPlacementPending
-                                            ? "TAP LANE"
+                                            ? "TAP TEMPO / LANE"
                                             : _editorStutterStartTick >= 0
                                                 ? _editorStutterStartTick.ToString(CultureInfo.InvariantCulture)
                                                 : "PICK START",
@@ -1058,15 +1058,23 @@ public sealed partial class Playfield
                                             _editorAutoAdjustBpm ? new Color(52, 211, 153) : new Color(125, 125, 127));
                                     break;
                                 case 9:
+                                    if (_editorStutterPattern)
+                                    {
+                                        DrawControlButton(bounds, _editorPatternStartHigh ? "ON" : "OFF",
+                                            _editorPatternStartHigh ? new Color(58, 58, 60, 245) : new Color(28, 28, 30, 242),
+                                            _editorPatternStartHigh ? new Color(52, 211, 153) : new Color(125, 125, 127));
+                                    }
+                                    break;
+                                case 10:
                                     DrawControlButton(bounds, "GENERATE",
                                         new Color(74, 47, 35, 245), new Color(251, 146, 60));
                                     break;
-                                case 10:
+                                case 11:
                                     DrawControlButton(bounds, "DELETE",
                                         _editorStutterEditingGroup is null ? new Color(25, 25, 27, 238) : new Color(83, 35, 40, 238),
                                         _editorStutterEditingGroup is null ? new Color(83, 83, 85) : new Color(230, 93, 104));
                                     break;
-                                case 11:
+                                case 12:
                                     DrawControlButton(bounds, "UNGROUP",
                                         _editorStutterEditingGroup is null ? new Color(25, 25, 27, 238) : new Color(28, 28, 30, 242),
                                         _editorStutterEditingGroup is null ? new Color(83, 83, 85) : new Color(196, 181, 253));
@@ -2427,6 +2435,7 @@ public sealed partial class Playfield
             "MEDIA" => new List<(string Label, string Value)>
             {
                 ("MUSIC", GetEditorMediaButtonText("music")),
+                ("VIDEO", GetEditorMediaButtonText("video")),
                 ("PREVIEW", _editorMetaPanelOpen
                     ? GetEditorSavedPreviewPositionLabel()
                     : Show(chart.PreviewPath)),
@@ -2490,6 +2499,8 @@ public sealed partial class Playfield
 
     private bool HasEditorMediaResource(string field)
     {
+        if (string.Equals(field, "video", StringComparison.OrdinalIgnoreCase) && _editorSharedVideoRemoved)
+            return false;
         if (_playing)
         {
             if (field == "music")
@@ -2507,6 +2518,11 @@ public sealed partial class Playfield
                 return _editorSharedAlbumBytes is { Length: > 0 } || !string.IsNullOrWhiteSpace(_chart?.AlbumPath);
             if (field == "album_big")
                 return _editorSharedAlbumBigBytes is { Length: > 0 } || !string.IsNullOrWhiteSpace(_chart?.AlbumBigPath);
+            if (field == "video")
+                return _editorSharedVideoBytes is { Length: > 0 } ||
+                    SongBackgroundVideoAssetNames.Any(name =>
+                        !string.IsNullOrWhiteSpace(GetEditorMediaResourceDirectory()) &&
+                        File.Exists(Path.Combine(GetEditorMediaResourceDirectory()!, name)));
             return false;
         }
 
@@ -2514,9 +2530,10 @@ public sealed partial class Playfield
             return true;
         if (field == "album" && _editorSharedAlbumBytes is { Length: > 0 }) return true;
         if (field == "album_big" && _editorSharedAlbumBigBytes is { Length: > 0 }) return true;
+        if (field == "video" && _editorSharedVideoBytes is { Length: > 0 }) return true;
         if (field is "album" or "album_big")
             return GetEditorArtworkAssetPath(field) is not null;
-        if (field != "music")
+        if (field is not ("music" or "video"))
             return false;
 
         var sourceDirectory = GetEditorMediaResourceDirectory();
@@ -2528,9 +2545,11 @@ public sealed partial class Playfield
         if (_editorMediaResourceCache.TryGetValue(cacheKey, out var cachedResult))
             return cachedResult;
 
-        var names = _editorBundleTemplate == ChartBundleTemplate.Tsts
-            ? new[] { "song.opus" }
-            : new[] { "music.opus" };
+        var names = field == "video"
+            ? SongBackgroundVideoAssetNames
+            : _editorBundleTemplate == ChartBundleTemplate.Tsts
+                ? new[] { "song.opus" }
+                : new[] { "music.opus" };
         var exists = names.Any(name => File.Exists(Path.Combine(sourceDirectory, name)));
         if (_editorMediaResourceCache.Count >= 12)
             _editorMediaResourceCache.Clear();
@@ -2610,6 +2629,7 @@ public sealed partial class Playfield
         bool running;
         bool busy;
         bool stale;
+        bool legacyMode;
         string adbStatus;
         string adbDetails;
         string[] adbDevices;
@@ -2621,6 +2641,7 @@ public sealed partial class Playfield
             running = _editorLanTestRunning;
             busy = _editorLanTestBusy;
             stale = _editorLanTestDataStale;
+            legacyMode = _editorLanTestLegacyMode;
             adbStatus = _editorLanTestAdbStatus;
             adbDetails = _editorLanTestAdbDetails;
             adbDevices = _editorLanTestAdbDevices.ToArray();
@@ -2654,6 +2675,10 @@ public sealed partial class Playfield
             _skin.GameConfig.UseAdb ? "USE ADB: ON" : "USE ADB: OFF",
             _skin.GameConfig.UseAdb ? new Color(38, 58, 64, 250) : new Color(28, 28, 30, 250),
             _skin.GameConfig.UseAdb ? Active : new Color(100, 100, 102));
+        DrawEditorMetaButton(GetEditorMetaLanTestLegacyToggleBounds(virtualWidth, virtualHeight),
+            legacyMode ? "LEGACY: ON" : "LEGACY: OFF",
+            legacyMode ? new Color(64, 48, 30, 250) : new Color(28, 28, 30, 250),
+            legacyMode ? new Color(251, 191, 36) : new Color(100, 100, 102));
 
         Line("STATUS: " + status, running ? new Color(52, 211, 153) : normal);
         Line("MUSIC: " + (musicAvailable ? "Ready" : "Missing — import music under MEDIA first"),

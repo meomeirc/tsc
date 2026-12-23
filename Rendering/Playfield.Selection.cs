@@ -771,7 +771,6 @@ public sealed partial class Playfield
         if (!editorLuaUiActive && HandleEditorMusicVolumeFallbackPointer(
                 pointerPixel, leftPressed, leftDown, leftReleased, virtualWidth, virtualHeight))
             return;
-
         // Once a gesture belongs to the chart canvas, keep pointer ownership there
         // until release. Lua buttons/sliders must not capture or interrupt note drags,
         // marquees, or the SELECT line. Timeline scrubbing is different: its Lua
@@ -1281,11 +1280,18 @@ public sealed partial class Playfield
         {
             if (_editorStutterStartPlacementPending || _editorStutterEndPlacementPending)
             {
-                var chosenTick = FindClickedQuarterBeat(point, currentTick, currentState, out _);
+                // The start may be anchored directly to an existing tempo marker.
+                // This reuses that marker rather than forcing the user to pick a
+                // nearby quarter-beat tick and then resolve a same-tick conflict.
+                var clickedTempoForStart = _editorStutterStartPlacementPending
+                    ? FindClickedEditorTempoChanger(point, currentTick, currentState)
+                    : null;
+                var chosenTick = clickedTempoForStart?.Tick ??
+                    FindClickedQuarterBeat(point, currentTick, currentState, out _);
                 if (chosenTick is not int snappedTick)
                 {
                     _statusMessage = _editorStutterStartPlacementPending
-                        ? "Tap inside a visible lane to set the generator start."
+                        ? "Tap a visible tempo change or a lane position to set the generator start."
                         : "Tap inside a visible lane to set the generator end.";
                     return;
                 }
@@ -1308,7 +1314,9 @@ public sealed partial class Playfield
                     {
                         _editorStutterEndTick = -1;
                     }
-                    _statusMessage = $"Generator start set to tick {snappedTick}.";
+                    _statusMessage = clickedTempoForStart is not null
+                        ? $"Generator start set to existing tempo change at tick {snappedTick}."
+                        : $"Generator start set to tick {snappedTick}.";
                 }
                 else
                 {
@@ -2342,7 +2350,7 @@ public sealed partial class Playfield
         EditorMenuSection.Bpm => 4,
         EditorMenuSection.Stutter => (_editorStutterStartPlacementPending || _editorStutterEndPlacementPending)
             ? 0
-            : 12,
+            : 13,
         EditorMenuSection.SuperFlick => _editorSuperFlickPlacementPending ? EditorSuperFlickToolLabels.Length : 0,
         EditorMenuSection.Select => 3,
         EditorMenuSection.Duration => 2,
@@ -2353,6 +2361,12 @@ public sealed partial class Playfield
     {
         if (_editorMenuSection == EditorMenuSection.Notes)
             return 4; // SUPERFLICK sits beside VIBRATO; REPLACE SELECTION spans the final row.
+        if (_editorMenuSection == EditorMenuSection.Stutter)
+        {
+            if (GetEditorMenuChildCount() == 0)
+                return 0;
+            return _editorStutterPattern ? 7 : 6;
+        }
         var count = GetEditorMenuChildCount();
         return (count + GetEditorMenuColumnCount() - 1) / GetEditorMenuColumnCount();
     }
@@ -2417,7 +2431,7 @@ public sealed partial class Playfield
 
     private bool EditorMenuRowHasExternalLabels(int row) => _editorMenuSection switch
     {
-        EditorMenuSection.Stutter => row is >= 0 and < 5,
+        EditorMenuSection.Stutter => _editorStutterPattern ? row is >= 0 and < 6 : row is >= 0 and < 5,
         // Gameplay SELECT uses two columns, so Y RANGE and X RANGE share row 0.
         // Panels SELECT has one full-width column; each labeled filter therefore
         // needs its own caption row above its button.
@@ -2508,6 +2522,7 @@ public sealed partial class Playfield
             6 => _editorStutterPattern ? "SPACING MODE" : _editorStutterRamp ? "AUTO ADJUST" : "FAST TIME (BEATS)",
             7 => _editorStutterPattern ? "INCLUDE HOLD-END" : _editorStutterRamp ? "MOVE UP" : "TIMING MODE",
             8 => _editorStutterPattern ? "AUTO ADJUST" : _editorStutterRamp ? "MOVE DOWN" : "AUTO ADJUST",
+            9 => _editorStutterPattern ? "START HIGH BPM FIRST" : string.Empty,
             _ => string.Empty
         },
         _ => string.Empty
@@ -2597,38 +2612,42 @@ public sealed partial class Playfield
                 if (targetColumn == targetColumns - 1)
                     cellWidth = Math.Max(1, contentX + contentWidth - x);
                 var rowTop = GetEditorMenuRowTop(targetRow, contentY, unit);
-                var buttonY = rowTop + GetEditorStutterCellVerticalPadding(unit) + (targetRow < 5
-                    ? GetEditorMenuLabelHeight(unit) + GetEditorMenuLabelGap(unit)
-                    : 0);
+                var buttonY = rowTop + GetEditorStutterCellVerticalPadding(unit) +
+                    (targetRow < (_editorStutterPattern ? 6 : 5)
+                        ? GetEditorMenuLabelHeight(unit) + GetEditorMenuLabelGap(unit)
+                        : 0);
                 return new Rectangle(x, buttonY, cellWidth, childHeight);
             }
 
             Rectangle Span(int targetRow)
             {
                 var rowTop = GetEditorMenuRowTop(targetRow, contentY, unit);
-                var buttonY = rowTop + GetEditorStutterCellVerticalPadding(unit) + (targetRow < 5
-                    ? GetEditorMenuLabelHeight(unit) + GetEditorMenuLabelGap(unit)
-                    : 0);
+                var buttonY = rowTop + GetEditorStutterCellVerticalPadding(unit) +
+                    (targetRow < (_editorStutterPattern ? 6 : 5)
+                        ? GetEditorMenuLabelHeight(unit) + GetEditorMenuLabelGap(unit)
+                        : 0);
                 return new Rectangle(contentX, buttonY, contentWidth, childHeight);
             }
 
-            // Every generator shares the same three-button action row at the bottom.
-            // Ramp uses the row above it for MOVE UP / MOVE DOWN.
+            // Note-Driven has one additional full-width START HIGH BPM FIRST row.
+            // Other generator types keep their original, more compact action row.
             if (childIndex is 0 or 1)
                 return Cell(0, childIndex, 2);
             if (childIndex == 2)
                 return Span(1);
+            var actionRow = _editorStutterPattern ? 6 : 5;
             return childIndex switch
             {
-                3 => Cell(2, 0, 2), // Slow BPM / Ramp Start BPM
-                4 => Cell(2, 1, 2), // Pulse Interval / Slow Time / Ramp Target BPM
-                5 => Cell(3, 0, 2), // Fast BPM / Ramp Resolution
-                6 => Cell(3, 1, 2), // Fast Time / Ramp Auto Adjust
-                7 => Cell(4, 0, 2), // Timing Mode / Ramp Move Up
+                3 => Cell(2, 0, 2), // Slow BPM / Ramp Start BPM / Pattern Gap
+                4 => Cell(2, 1, 2), // Pulse Interval / Slow Time / Ramp Target / Pattern High BPM
+                5 => Cell(3, 0, 2), // Fast BPM / Ramp Resolution / Pattern High-Speed Duration
+                6 => Cell(3, 1, 2), // Fast Time / Ramp Auto Adjust / Pattern Spacing Mode
+                7 => Cell(4, 0, 2), // Timing Mode / Ramp Move Up / Include Hold-End
                 8 => Cell(4, 1, 2), // Auto Adjust / Ramp Move Down
-                9 => Cell(5, 0, 3), // Generate
-                10 => Cell(5, 1, 3), // Delete
-                11 => Cell(5, 2, 3), // Ungroup
+                9 => _editorStutterPattern ? Span(5) : Rectangle.Empty,
+                10 => Cell(actionRow, 0, 3), // Generate
+                11 => Cell(actionRow, 1, 3), // Delete
+                12 => Cell(actionRow, 2, 3), // Ungroup
                 _ => Rectangle.Empty
             };
         }
@@ -3023,8 +3042,21 @@ public sealed partial class Playfield
     {
         var content = GetEditorMetaContentBounds(virtualWidth, virtualHeight);
         var unit = _projection.ScalePixels(1f);
+        var gap = Math.Max(1, (int)MathF.Round(8f * unit));
+        var half = Math.Max(1, (content.Width - gap) / 2);
         var y = content.Y + (int)MathF.Round(2f * unit);
-        return new Rectangle(content.X, y, content.Width, Math.Max(1, (int)MathF.Round(34f * unit)));
+        return new Rectangle(content.X, y, half, Math.Max(1, (int)MathF.Round(34f * unit)));
+    }
+
+    private Rectangle GetEditorMetaLanTestLegacyToggleBounds(int virtualWidth, int virtualHeight)
+    {
+        var content = GetEditorMetaContentBounds(virtualWidth, virtualHeight);
+        var unit = _projection.ScalePixels(1f);
+        var gap = Math.Max(1, (int)MathF.Round(8f * unit));
+        var half = Math.Max(1, (content.Width - gap) / 2);
+        var y = content.Y + (int)MathF.Round(2f * unit);
+        return new Rectangle(content.X + half + gap, y, Math.Max(1, content.Width - half - gap),
+            Math.Max(1, (int)MathF.Round(34f * unit)));
     }
 
     private Rectangle GetEditorMetaLanTestAdbModeBounds(bool wifi, int virtualWidth, int virtualHeight)
@@ -3764,6 +3796,11 @@ public sealed partial class Playfield
                 ToggleEditorLanTestAdb();
                 return true;
             }
+            if (GetEditorMetaLanTestLegacyToggleBounds(virtualWidth, virtualHeight).Contains(pixel))
+            {
+                ToggleEditorLanTestLegacyMode();
+                return true;
+            }
             if (GetEditorMetaLanTestButtonBounds(0, virtualWidth, virtualHeight).Contains(pixel))
             {
                 StartEditorLanTest();
@@ -3795,6 +3832,19 @@ public sealed partial class Playfield
             {
                 CancelEditorMetaField();
                 ImportEditorSongRequested?.Invoke();
+                return true;
+            }
+            if (GetEditorMediaVideoRemoveButtonBounds(virtualWidth, virtualHeight).Contains(pixel))
+            {
+                CancelEditorMetaField();
+                RemoveEditorSongVideo();
+                return true;
+            }
+            if (GetEditorMediaVideoButtonBounds(virtualWidth, virtualHeight).Contains(pixel) ||
+                GetEditorMediaVideoStatusBounds(virtualWidth, virtualHeight).Contains(pixel))
+            {
+                CancelEditorMetaField();
+                EditorMediaPickRequested?.Invoke("video");
                 return true;
             }
             if (GetEditorMediaPreviewEditButtonBounds(virtualWidth, virtualHeight).Contains(pixel))
@@ -3917,6 +3967,12 @@ public sealed partial class Playfield
                 {
                     CancelEditorMetaField();
                     ImportEditorSongRequested?.Invoke();
+                    return true;
+                }
+                if (fieldLabel == "VIDEO")
+                {
+                    CancelEditorMetaField();
+                    EditorMediaPickRequested?.Invoke("video");
                     return true;
                 }
                 if (fieldLabel == "PREVIEW")
@@ -4250,9 +4306,8 @@ public sealed partial class Playfield
         _editorConnectorMode = false;
         _editorStutterInputField = EditorStutterInputField.None;
         _editorStutterEditingGroup = null;
-        _editorStutterPattern = false;
-        _editorStutterAlternate = false;
-        _editorStutterRamp = false;
+        // Keep the last selected generator type when this panel is reopened.
+        // All generator-specific values already persist between openings.
         _editorStutterPatternDropdownOpen = false;
         _editorStutterStartTick = -1;
         _editorStutterEndTick = -1;
@@ -4280,7 +4335,7 @@ public sealed partial class Playfield
                 _editorPlacementEnabled = false;
                 _editorConnectorMode = false;
                 _statusMessage = _editorStutterStartPlacementPending
-                    ? "Start placement armed. Tap a visible lane to place it; use Cancel Current Tool / Action to cancel."
+                    ? "Start placement armed. Tap a visible tempo change or lane position to place it; use Cancel Current Tool / Action to cancel."
                     : "Start placement cancelled.";
                 break;
             case "editor_stutter_set_end":
@@ -5445,7 +5500,7 @@ public sealed partial class Playfield
                                 _editorPlacementEnabled = false;
                                 _editorConnectorMode = false;
                                 _statusMessage = _editorStutterStartPlacementPending
-                                    ? "Start placement armed. Tap a visible lane to place it; press Escape or close the submenu to cancel."
+                                    ? "Start placement armed. Tap a visible tempo change or lane position to place it; press Escape or close the submenu to cancel."
                                     : "Start placement cancelled.";
                                 break;
                             case 1:
@@ -5541,12 +5596,21 @@ public sealed partial class Playfield
                                 }
                                 break;
                             case 9:
-                                GenerateEditorStutter();
+                                if (_editorStutterPattern)
+                                {
+                                    _editorPatternStartHigh = !_editorPatternStartHigh;
+                                    _statusMessage = _editorPatternStartHigh
+                                        ? "Note-Driven will start each interval at High Speed, then slow down."
+                                        : "Note-Driven will slow down first, then return to High Speed.";
+                                }
                                 break;
                             case 10:
-                                DeleteEditorStutterGroup();
+                                GenerateEditorStutter();
                                 break;
                             case 11:
+                                DeleteEditorStutterGroup();
+                                break;
+                            case 12:
                                 UngroupEditorStutterGroup();
                                 break;
                         }

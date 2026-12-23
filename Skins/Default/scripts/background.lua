@@ -39,6 +39,14 @@ local video_background_draw_options = {
     blend = "normal",
 }
 
+local song_video_background_draw_options = {
+    x = 0, y = 0, width = 0, height = 0,
+    anchor = "top-left",
+    layer = -1000,
+    alpha = 1.0,
+    blend = "normal",
+}
+
 local fallback_tile_draw_options = {
     x = 0, y = 0, width = 0, height = 0,
     anchor = "top-left",
@@ -197,6 +205,22 @@ end
 
 function render(display)
     display = display or {}
+    local song_video = game.background_video
+    local screen_width = screen.width or 0
+    local screen_height = screen.height or 0
+
+    -- Song-owned video replaces the entire skin background composition. The
+    -- HUD renders character panels and stage lights after this module, so those
+    -- presentation layers remain visible above the video.
+    if song_video ~= nil then
+        if screen_width > 0 and screen_height > 0 then
+            song_video_background_draw_options.width = screen_width
+            song_video_background_draw_options.height = screen_height
+            draw.sprite(song_video, song_video_background_draw_options)
+        end
+        return
+    end
+
     local draw_tiles = display.background_tiles ~= false
     local draw_stage_window = display.background_stage_window ~= false
     local draw_shadow = display.background_shadow ~= false
@@ -206,9 +230,6 @@ function render(display)
     local draw_top_gradient = display.background_top_gradient ~= false
 
     local texture_width, texture_height = get_texture_size(texture)
-
-    local screen_width = screen.width or 0
-    local screen_height = screen.height or 0
 
     if screen_width <= 0 or screen_height <= 0 then
         return

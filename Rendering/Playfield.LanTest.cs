@@ -3,6 +3,9 @@ using Rectangle = Microsoft.Xna.Framework.Rectangle;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.IO.Compression;
+using System.Text;
+using System.Text.Json.Nodes;
 using TSC.Ares;
 
 namespace TSC.Rendering;
@@ -21,6 +24,7 @@ public sealed partial class Playfield
     private string _editorLanTestDetails = "Start Local Test to prepare this song for ReSONANCE.";
     private string _editorLanTestAddress = string.Empty;
     private string _editorLanTestChartSummary = "No charts exported";
+    private bool _editorLanTestLegacyMode;
     private bool _editorLanTestDataStale;
     private long _editorLanTestChangeRevision;
     private AdbReverseBridge? _editorLanTestAdbBridge;
@@ -49,6 +53,11 @@ public sealed partial class Playfield
         byte[] MusicBytes,
         Dictionary<string, byte[]> Charts,
         byte[]? MetadataPacket,
+        byte[] SongJsonBytes,
+        byte[]? CoverBytes,
+        byte[]? PreviewBytes,
+        byte[]? VideoBytes,
+        string VideoExtension,
         long Revision,
         string ChartSummary);
 
@@ -234,6 +243,7 @@ public sealed partial class Playfield
 
         var activeCode = _editorActiveDifficultyCode ?? GetEditorDifficultyCode(_chart.Difficulty, _sourceName);
         var charts = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        var packageChartModels = new Dictionary<string, AresChart>(StringComparer.OrdinalIgnoreCase);
         foreach (var code in EditorDifficultyCodes)
         {
             if (!IsEditorDifficultyEnabled(code))
@@ -267,15 +277,109 @@ public sealed partial class Playfield
                     clampEndToChartEnd: !_editorLanTestSegmentEndAudioOffsetSeconds.HasValue)
                 : chart;
             charts[serverDifficulty] = AresWriter.BuildBytes(exportChart, headerTemplate);
+            packageChartModels[serverDifficulty] = chart;
         }
 
         if (charts.Count == 0)
             throw new InvalidOperationException("No enabled ARES charts are available to test.");
 
         var order = new[] { "easy", "normal", "hard", "expert", "sc" };
-        var metadataPacket = CaptureEditorLanTestMetadataPacket();
-        return new EditorLanTestSnapshot(music.ToArray(), charts, metadataPacket, _editorLanTestChangeRevision,
+        var scPasscode = packageChartModels.TryGetValue("sc", out var scMetadataChart)
+            ? scMetadataChart.ScPasscode
+            : null;
+        var metadataPacket = CaptureEditorLanTestMetadataPacket(scPasscode,
+            out var packageCoverBytes, out var packagePreviewBytes);
+        LanEditorTestMetadataPayload? metadataPayload = null;
+        if (metadataPacket is { Length: > 0 })
+        {
+            try { metadataPayload = LanEditorTestMetadataPacket.Decode(metadataPacket); }
+            catch (InvalidDataException ex) { TSC.Program.LogRuntime("LAN_TEST_METADATA_DECODE_FAILED error=" + ex.Message); }
+        }
+        var songJsonBytes = BuildEditorLanTestSongJson(packageChartModels, metadataPayload);
+        var coverBytes = metadataPayload?.Cover ?? packageCoverBytes;
+        var previewBytes = packagePreviewBytes ?? metadataPayload?.Preview;
+        byte[]? videoBytes = null;
+        var videoExtension = ".webm";
+        bool includeBackgroundVideo;
+        lock (_editorLanTestSync)
+            includeBackgroundVideo = !_editorLanTestLegacyMode;
+        if (includeBackgroundVideo)
+        {
+            var videoPath = ResolveSongBackgroundVideoPath();
+            if (!string.IsNullOrWhiteSpace(videoPath) && File.Exists(videoPath))
+            {
+                try
+                {
+                    videoBytes = File.ReadAllBytes(videoPath);
+                    videoExtension = string.Equals(Path.GetExtension(videoPath), ".mp4", StringComparison.OrdinalIgnoreCase) ? ".mp4" : ".webm";
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw new InvalidOperationException("Could not read the background video for Local Test: " + ex.Message, ex);
+                }
+            }
+        }
+        return new EditorLanTestSnapshot(music.ToArray(), charts, metadataPacket, songJsonBytes,
+            coverBytes, previewBytes, videoBytes, videoExtension,
+            _editorLanTestChangeRevision,
             string.Join(" · ", charts.Keys.OrderBy(name => Array.IndexOf(order, name))));
+    }
+
+    private byte[] BuildEditorLanTestSongJson(
+        IReadOnlyDictionary<string, AresChart> charts,
+        LanEditorTestMetadataPayload? metadata)
+    {
+        var source = _chart ?? throw new InvalidOperationException("Open a chart before exporting Local Test metadata.");
+        var root = new JsonObject
+        {
+            ["schema"] = 3,
+            ["title"] = metadata?.Title ?? (string.IsNullOrWhiteSpace(source.Name) ? "Local Test" : source.Name),
+            ["artist"] = metadata?.Artist ?? (string.IsNullOrWhiteSpace(source.Artist) ? "Unknown" : source.Artist),
+            ["audio_format"] = "ogg-opus",
+            ["description"] = source.Description ?? string.Empty,
+            ["mapper"] = source.Mapper ?? string.Empty,
+            ["version"] = source.Version ?? "1.0.0",
+            ["element"] = string.IsNullOrWhiteSpace(source.Element) ? "DANCER" : source.Element
+        };
+        var bpm = metadata?.Bpm ?? source.MetadataBpm;
+        if (double.IsFinite(bpm) && bpm is > 0 and <= 10000)
+            root["bpm"] = bpm;
+
+        var levels = new JsonObject();
+        var windows = new JsonObject();
+        foreach (var (difficulty, chart) in charts)
+        {
+            if (chart.Level.HasValue)
+                levels[difficulty] = chart.Level.Value;
+
+            var editorDifficulty = GetEditorDifficultyCode(difficulty);
+            if (!IsEditorCustomJudgementWindowsEnabled(editorDifficulty))
+                continue;
+
+            static int Window(double value)
+                => checked((int)Math.Clamp(Math.Round(value, MidpointRounding.AwayFromZero), 1, int.MaxValue));
+            var perfectPlus = Window(chart.PerfectPlusWindowMs);
+            var perfect = Math.Max(perfectPlus, Window(chart.PerfectWindowMs));
+            var good = Math.Max(perfect, Window(chart.GoodWindowMs));
+            windows[difficulty] = new JsonObject
+            {
+                ["perfect_plus"] = perfectPlus,
+                ["perfect"] = perfect,
+                ["good"] = good
+            };
+        }
+        if (levels.Count > 0)
+            root["difficulty_levels"] = levels;
+        if (windows.Count > 0)
+            root["judgment_windows_ms"] = windows;
+
+        if (charts.TryGetValue("sc", out var scChart) && !string.IsNullOrWhiteSpace(scChart.ScPasscode))
+            root["sc_passcode"] = scChart.ScPasscode;
+
+        return Encoding.UTF8.GetBytes(root.ToJsonString(new System.Text.Json.JsonSerializerOptions
+        {
+            WriteIndented = true
+        }) + Environment.NewLine);
     }
 
     private byte[] CreateEditorLanTestSegmentMusicBytes(
@@ -602,17 +706,17 @@ public sealed partial class Playfield
         }
     }
 
-    private byte[]? CaptureEditorLanTestMetadataPacket()
+    private byte[]? CaptureEditorLanTestMetadataPacket(
+        string? scPasscode, out byte[]? packageCoverBytes, out byte[]? packagePreviewBytes)
     {
+        packageCoverBytes = null;
+        packagePreviewBytes = null;
         if (_chart is null)
             return null;
 
         var title = _chart.Name;
         var artist = _chart.Artist;
         var bpm = _chart.MetadataBpm;
-        if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(artist) ||
-            !double.IsFinite(bpm) || bpm <= 0)
-            return null;
 
         var coverCandidates = new List<byte[]>();
         if (_editorSharedAlbumBytes is { Length: > 0 })
@@ -678,6 +782,11 @@ public sealed partial class Playfield
             // music Local Test remain available.
         }
 
+        // Package mode needs the artwork independently of whether the live metadata
+        // packet can be encoded (for example, when title/artist fields are missing).
+        // TSTS packaging later converts these original bytes to cover.webp.
+        packageCoverBytes = coverCandidates.FirstOrDefault()?.ToArray();
+
         // Live metadata v2 carries the exact preview audio and SC passcode used by
         // the external TST LAN test helper. The preview remains plain Ogg Opus; it
         // is never passed through the full-song game-resource wrapper.
@@ -687,6 +796,7 @@ public sealed partial class Playfield
             var sourcePreviewBytes = GetExistingEditorPreviewBytes();
             if (sourcePreviewBytes is { Length: > 0 })
             {
+                packagePreviewBytes = sourcePreviewBytes.ToArray();
                 // Attenuate only the copy embedded in Local Test metadata. The
                 // editor's source preview and all in-memory preview assets remain
                 // byte-for-byte untouched.
@@ -701,6 +811,12 @@ public sealed partial class Playfield
             // v1 packet so charts/music still work and older clients retain metadata.
         }
 
+        // Keep the validation beside the metadata-packet encoding so nullable-flow
+        // analysis can prove that title and artist are non-null at every Encode call.
+        if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(artist) ||
+            !double.IsFinite(bpm) || bpm <= 0 || bpm > 1_000_000)
+            return null;
+
         foreach (var cover in coverCandidates)
         {
             if (previewBytes is { Length: > 0 })
@@ -708,7 +824,7 @@ public sealed partial class Playfield
                 try
                 {
                     return LanEditorTestMetadataPacket.EncodeV2(
-                        9999992, title, artist, bpm, cover, _chart.ScPasscode, previewBytes);
+                        9999992, title, artist, bpm, cover, scPasscode, previewBytes);
                 }
                 catch (InvalidDataException)
                 {
@@ -739,12 +855,13 @@ public sealed partial class Playfield
                 if (info.Length is > 0 and <= LanEditorTestMetadataPacket.MaxImageBytes)
                 {
                     var artwork = File.ReadAllBytes(artworkPath);
+                    packageCoverBytes ??= artwork.ToArray();
                     if (previewBytes is { Length: > 0 })
                     {
                         try
                         {
                             return LanEditorTestMetadataPacket.EncodeV2(
-                                9999992, title, artist, bpm, artwork, _chart.ScPasscode, previewBytes);
+                                9999992, title, artist, bpm, artwork, scPasscode, previewBytes);
                         }
                         catch (InvalidDataException)
                         {
@@ -761,6 +878,23 @@ public sealed partial class Playfield
         }
 
         return null;
+    }
+
+    private void ToggleEditorLanTestLegacyMode()
+    {
+        lock (_editorLanTestSync)
+        {
+            if (_editorLanTestBusy || _editorLanTestRunning)
+            {
+                _statusMessage = "Stop Local Test before changing the transfer mode.";
+                return;
+            }
+            _editorLanTestLegacyMode = !_editorLanTestLegacyMode;
+            _editorLanTestDetails = _editorLanTestLegacyMode
+                ? "LEGACY enabled: test plays download chart.ares and music.opus separately."
+                : "Package mode enabled: test plays download one complete .tsts archive.";
+            _statusMessage = _editorLanTestDetails;
+        }
     }
 
     private void StartEditorLanTest()
@@ -792,22 +926,26 @@ public sealed partial class Playfield
 
         var workspace = Path.Combine(UserDataPaths.RootDirectory, "State", "LanTest", Guid.NewGuid().ToString("N"));
         int generation;
+        bool legacyMode;
         lock (_editorLanTestSync)
         {
             if (_editorLanTestBusy || _editorLanTestRunning)
                 return;
+            legacyMode = _editorLanTestLegacyMode;
             generation = Interlocked.Increment(ref _editorLanTestGeneration);
             _editorLanTestWorkspace = workspace;
             _editorLanTestBusy = true;
             _editorLanTestRunning = false;
             _editorLanTestStatus = "Preparing";
-            _editorLanTestDetails = "Converting music to resource-OPUS and exporting enabled ARES difficulties…";
+            _editorLanTestDetails = legacyMode
+                ? "Preparing separate chart.ares and resource-OPUS music downloads…"
+                : "Building a complete .tsts package with music, enabled charts and metadata…";
             _editorLanTestAddress = _skin.GameConfig.UseAdb ? "localhost:8765 (ADB reverse)" : BuildEditorLanTestAddressList();
             _editorLanTestChartSummary = snapshot.ChartSummary;
             _editorLanTestDataStale = false;
         }
 
-        _ = Task.Run(() => StartEditorLanTestWorker(snapshot, workspace, generation));
+        _ = Task.Run(() => StartEditorLanTestWorker(snapshot, workspace, generation, legacyMode));
     }
 
     private void FocusEditorLanTestAdbTextField(string field, string buttonId, Rectangle fallbackBounds = default)
@@ -892,6 +1030,7 @@ public sealed partial class Playfield
         string workspace;
         int generation;
         bool adbOnly;
+        bool legacyMode;
         lock (_editorLanTestSync)
         {
             if (!_editorLanTestRunning || string.IsNullOrWhiteSpace(_editorLanTestWorkspace))
@@ -903,6 +1042,7 @@ public sealed partial class Playfield
             }
 
             adbOnly = _skin.GameConfig.UseAdb;
+            legacyMode = _editorLanTestLegacyMode;
             _editorLanTestTransportChangePending = false;
             workspace = _editorLanTestWorkspace;
             generation = _editorLanTestGeneration;
@@ -931,8 +1071,9 @@ public sealed partial class Playfield
 
                 var audioDirectory = Path.Combine(workspace, "audio");
                 var chartDirectory = Path.Combine(workspace, "charts");
+                var packagePath = legacyMode ? null : Path.Combine(workspace, "LocalTest.tsts");
                 nextService = new LanEditorTestService(audioDirectory, chartDirectory, EditorLanTestPort,
-                    adbOnly, line => HandleEditorLanTestServerOutput(line, generation));
+                    adbOnly, line => HandleEditorLanTestServerOutput(line, generation), packagePath);
 
                 lock (_editorLanTestSync)
                 {
@@ -960,9 +1101,13 @@ public sealed partial class Playfield
                     }
                     _editorLanTestStatus = "Running";
                     _editorLanTestAddress = adbOnly ? "localhost:8765 (ADB reverse)" : BuildEditorLanTestAddressList();
-                    _editorLanTestDetails = adbOnly
-                        ? "ADB-only service listening on localhost TCP 8765. LAN access and discovery are disabled."
-                        : "LAN service listening on TCP/UDP 8765. Select an available difficulty in ReSONANCE.";
+                    _editorLanTestDetails = legacyMode
+                        ? adbOnly
+                            ? "LEGACY mode: separate chart/music downloads over ADB reverse on localhost TCP 8765."
+                            : "LEGACY mode: separate chart/music downloads over LAN TCP/UDP 8765."
+                        : adbOnly
+                            ? "Package mode: complete .tsts downloads over ADB reverse on localhost TCP 8765."
+                            : "Package mode: complete .tsts downloads over LAN TCP/UDP 8765.";
                 }
 
                 if (adbOnly)
@@ -1136,18 +1281,22 @@ public sealed partial class Playfield
 
         string workspace;
         int generation;
+        bool legacyMode;
         lock (_editorLanTestSync)
         {
             if (!_editorLanTestRunning || _editorLanTestBusy || string.IsNullOrWhiteSpace(_editorLanTestWorkspace))
                 return;
             workspace = _editorLanTestWorkspace;
             generation = _editorLanTestGeneration;
+            legacyMode = _editorLanTestLegacyMode;
             _editorLanTestBusy = true;
             _editorLanTestStatus = "Refreshing";
-            _editorLanTestDetails = "Updating the local music and ARES files. New test plays will use the refreshed data.";
+            _editorLanTestDetails = legacyMode
+                ? "Updating the separate chart.ares and resource-OPUS music files. New test plays will use the refreshed data."
+                : "Rebuilding the complete .tsts package. New test plays will use the refreshed package.";
         }
 
-        _ = Task.Run(() => RefreshEditorLanTestWorker(snapshot, workspace, generation));
+        _ = Task.Run(() => RefreshEditorLanTestWorker(snapshot, workspace, generation, legacyMode));
     }
 
     private void StopEditorLanTest()
@@ -1185,13 +1334,13 @@ public sealed partial class Playfield
         DeleteEditorLanTestWorkspace(workspace);
     }
 
-    private void StartEditorLanTestWorker(EditorLanTestSnapshot snapshot, string workspace, int generation)
+    private void StartEditorLanTestWorker(EditorLanTestSnapshot snapshot, string workspace, int generation, bool legacyMode)
     {
         LanEditorTestService? service = null;
         try
         {
             EnsureEditorLanTestGeneration(generation);
-            WriteEditorLanTestFiles(snapshot, workspace, generation);
+            WriteEditorLanTestFiles(snapshot, workspace, generation, legacyMode);
             EnsureEditorLanTestGeneration(generation);
 
             var audioDirectory = Path.Combine(workspace, "audio");
@@ -1201,8 +1350,9 @@ public sealed partial class Playfield
             {
                 EnsureEditorLanTestGeneration(generation);
                 adbOnly = _skin.GameConfig.UseAdb;
+                var packagePath = legacyMode ? null : Path.Combine(workspace, "LocalTest.tsts");
                 service = new LanEditorTestService(audioDirectory, chartDirectory, EditorLanTestPort,
-                    adbOnly, line => HandleEditorLanTestServerOutput(line, generation));
+                    adbOnly, line => HandleEditorLanTestServerOutput(line, generation), packagePath);
                 _editorLanTestService = service;
                 service.Start();
                 _editorLanTestRunning = true;
@@ -1211,9 +1361,13 @@ public sealed partial class Playfield
                 _editorLanTestAddress = adbOnly ? "localhost:8765 (ADB reverse)" : BuildEditorLanTestAddressList();
                 _editorLanTestDetails = _editorLanTestDataStale
                     ? "The chart changed while Local Test was starting. Refresh Test Data before playing."
-                    : adbOnly
-                        ? "ADB-only service listening on localhost TCP 8765. LAN access and discovery are disabled."
-                        : "LAN service listening on TCP/UDP 8765. Select an available difficulty in ReSONANCE.";
+                    : legacyMode
+                        ? adbOnly
+                            ? "LEGACY mode: separate chart/music downloads over ADB reverse on localhost TCP 8765."
+                            : "LEGACY mode: separate chart/music downloads over LAN TCP/UDP 8765."
+                        : adbOnly
+                            ? "Package mode: complete .tsts downloads over ADB reverse on localhost TCP 8765."
+                            : "Package mode: complete .tsts downloads over LAN TCP/UDP 8765.";
             }
             TSC.Program.LogRuntime($"LAN_TEST_STARTED port={EditorLanTestPort} workspace={workspace}");
             if (adbOnly)
@@ -1230,12 +1384,12 @@ public sealed partial class Playfield
         }
     }
 
-    private void RefreshEditorLanTestWorker(EditorLanTestSnapshot snapshot, string workspace, int generation)
+    private void RefreshEditorLanTestWorker(EditorLanTestSnapshot snapshot, string workspace, int generation, bool legacyMode)
     {
         try
         {
             EnsureEditorLanTestGeneration(generation);
-            WriteEditorLanTestFiles(snapshot, workspace, generation);
+            WriteEditorLanTestFiles(snapshot, workspace, generation, legacyMode);
             EnsureEditorLanTestGeneration(generation);
 
             LanEditorTestService service;
@@ -1287,13 +1441,26 @@ public sealed partial class Playfield
             RestartEditorLanTestTransport();
     }
 
-    private void WriteEditorLanTestFiles(EditorLanTestSnapshot snapshot, string workspace, int generation)
+    private void WriteEditorLanTestFiles(EditorLanTestSnapshot snapshot, string workspace, int generation, bool legacyMode)
     {
         Directory.CreateDirectory(workspace);
         var updateMarker = Path.Combine(workspace, ".lan-test-writing");
         File.WriteAllText(updateMarker, DateTime.UtcNow.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
         try
         {
+            if (!legacyMode)
+            {
+                EnsureEditorLanTestGeneration(generation);
+                WriteEditorLanTestPackage(snapshot, Path.Combine(workspace, "LocalTest.tsts"));
+                var packageMetadataPath = Path.Combine(workspace, "metadata.bin");
+                if (snapshot.MetadataPacket is { Length: > 0 } packageMetadata)
+                    AtomicWriteEditorLanTestFile(packageMetadataPath, packageMetadata);
+                else if (File.Exists(packageMetadataPath))
+                    File.Delete(packageMetadataPath);
+                EnsureEditorLanTestGeneration(generation);
+                return;
+            }
+
             var audioDirectory = Path.Combine(workspace, "audio");
             var chartDirectory = Path.Combine(workspace, "charts");
             Directory.CreateDirectory(audioDirectory);
@@ -1357,6 +1524,78 @@ public sealed partial class Playfield
         {
             try { if (File.Exists(updateMarker)) File.Delete(updateMarker); } catch { }
         }
+    }
+
+    private static void WriteEditorLanTestPackage(EditorLanTestSnapshot snapshot, string destination)
+    {
+        byte[] music;
+        try
+        {
+            music = snapshot.MusicBytes.AsSpan().StartsWith("OggS"u8)
+                ? snapshot.MusicBytes
+                : LanGameResourceOpus.DecodeGameResource(snapshot.MusicBytes);
+            LanGameResourceOpus.ValidateOggOpusData(music);
+        }
+        catch (InvalidDataException ex)
+        {
+            throw new InvalidOperationException("Could not prepare plain Ogg Opus for the complete .tsts package: " + ex.Message, ex);
+        }
+
+        byte[]? coverWebp = null;
+        var coverTemporary = destination + "." + Guid.NewGuid().ToString("N") + ".cover.webp";
+        var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            if (snapshot.CoverBytes is { Length: > 0 } cover)
+            {
+                // TSC's TSTS loader uses the canonical cover.webp asset name.
+                // Reuse the same lossless conversion path as normal TSTS exports.
+                WriteImportedTstsCover(cover, coverTemporary);
+                coverWebp = File.ReadAllBytes(coverTemporary);
+            }
+
+            long unpackedBytes = snapshot.SongJsonBytes.LongLength + music.LongLength +
+                snapshot.Charts.Values.Sum(chart => chart.LongLength) +
+                (coverWebp?.LongLength ?? 0) + (snapshot.PreviewBytes?.LongLength ?? 0) +
+                (snapshot.VideoBytes?.LongLength ?? 0);
+            if (unpackedBytes > 128L * 1024 * 1024)
+                throw new InvalidOperationException("The .tsts package contents exceed ReSONANCE's 128 MiB unpacked limit. Shorten the background video or remove it from the test package; LEGACY mode does not transfer background video.");
+
+            using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            using (var archive = new ZipArchive(file, ZipArchiveMode.Create, leaveOpen: false))
+            {
+                AddTstsEntry(archive, "song.json", snapshot.SongJsonBytes);
+                AddTstsEntry(archive, "song.opus", music);
+                foreach (var difficulty in new[] { "easy", "normal", "hard", "expert", "sc" })
+                {
+                    if (snapshot.Charts.TryGetValue(difficulty, out var chartBytes))
+                        AddTstsEntry(archive, $"charts/{difficulty}.ares", chartBytes);
+                }
+                if (coverWebp is { Length: > 0 })
+                    AddTstsEntry(archive, "cover.webp", coverWebp);
+                if (snapshot.PreviewBytes is { Length: > 0 } preview)
+                    AddTstsEntry(archive, "preview.opus", preview);
+                if (snapshot.VideoBytes is { Length: > 0 } video)
+                    AddTstsEntry(archive, "video" + (snapshot.VideoExtension == ".mp4" ? ".mp4" : ".webm"), video);
+            }
+
+            var info = new FileInfo(temporary);
+            if (info.Length is <= 0 or > 32L * 1024 * 1024)
+                throw new InvalidOperationException("The complete .tsts package exceeds ReSONANCE's 32 MiB Local Test download limit. Shorten the test segment or reduce/remove the background video; LEGACY mode does not transfer background video.");
+            File.Move(temporary, destination, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+            try { if (File.Exists(coverTemporary)) File.Delete(coverTemporary); } catch { }
+        }
+    }
+
+    private static void AddTstsEntry(ZipArchive archive, string name, byte[] bytes)
+    {
+        var entry = archive.CreateEntry(name, CompressionLevel.Optimal);
+        using var output = entry.Open();
+        output.Write(bytes, 0, bytes.Length);
     }
 
     private static void AtomicWriteEditorLanTestFile(string destination, byte[] bytes)
@@ -1558,6 +1797,7 @@ public sealed partial class Playfield
         bool running;
         bool busy;
         bool stale;
+        bool legacyMode;
         string adbStatus;
         string adbDetails;
         string[] adbDevices;
@@ -1569,6 +1809,7 @@ public sealed partial class Playfield
             running = _editorLanTestRunning;
             busy = _editorLanTestBusy;
             stale = _editorLanTestDataStale;
+            legacyMode = _editorLanTestLegacyMode;
             adbStatus = _editorLanTestAdbStatus;
             adbDetails = _editorLanTestAdbDetails;
             adbDevices = _editorLanTestAdbDevices.ToArray();
@@ -1582,6 +1823,8 @@ public sealed partial class Playfield
         state["meta_test_running"] = running;
         state["meta_test_busy"] = busy;
         state["meta_test_data_stale"] = running && stale;
+        state["meta_test_legacy_enabled"] = legacyMode;
+        state["meta_test_transfer_mode"] = legacyMode ? "LEGACY · SEPARATE FILES" : "PACKAGE · COMPLETE .TSTS";
         state["meta_test_music_available"] = musicAvailable;
         state["meta_test_chart_summary"] = chartSummary;
         var segmentStartTick = GetEditorLanTestSegmentDisplayTick(isStart: true);

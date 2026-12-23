@@ -83,6 +83,7 @@ public sealed partial class Playfield
     private static readonly string[] EditorDifficultyCodes = { "ez", "nm", "hd", "ex", "xt" };
     private static readonly string[] EditorDifficultyNames = { "Easy", "Normal", "Hard", "Expert", "Extra" };
     private static readonly string[] EditorMetaCategories = { "SONG", "MEDIA", "JUDGEMENT", "STATS", "TEST" };
+    private static readonly string[] SongBackgroundVideoAssetNames = { "video.webm", "video.mp4" };
     private readonly Dictionary<string, EditorDifficultyState> _editorDifficultyStates = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<AresChart, double?> _editorLevelEstimateCache = new(ReferenceEqualityComparer.Instance);
     private AresChart? _editorInitialChartBpmCacheChart;
@@ -98,6 +99,16 @@ public sealed partial class Playfield
     private bool _editorSharedSongImportedAudio;
     private byte[]? _editorSharedAlbumBytes;
     private byte[]? _editorSharedAlbumBigBytes;
+    private byte[]? _editorSharedVideoBytes;
+    private string _editorSharedVideoExtension = ".webm";
+    private bool _editorSharedVideoRemoved;
+    private string? _songBackgroundVideoTemporaryPath;
+    private byte[]? _songBackgroundVideoTemporaryBytes;
+    private string? _songBackgroundVideoTemporaryExtension;
+    private readonly HashSet<string> _songBackgroundVideoTemporaryPaths = new(StringComparer.OrdinalIgnoreCase);
+    private bool _songBackgroundVideoPathCacheValid;
+    private string? _songBackgroundVideoPathCacheSource;
+    private string? _songBackgroundVideoPathCacheResult;
     private string? _resultArtworkAlbumPathOverride;
     private string? _resultArtworkAlbumBigPathOverride;
     private readonly HashSet<string> _editorCustomJudgementWindowEnabledDifficulties = new(StringComparer.OrdinalIgnoreCase);
@@ -791,6 +802,7 @@ public sealed partial class Playfield
     private bool _editorStutterPatternDropdownOpen;
     private bool _editorPatternEqualSpacing;
     private bool _editorPatternIncludeHoldEnds;
+    private bool _editorPatternStartHigh;
     private double _editorPatternGapBeats = 0.25;
     private double _editorPatternHighBpm = 120.0;
     private double _editorPatternHighTimeBeats = 0.25;
@@ -1840,6 +1852,8 @@ public sealed partial class Playfield
             StopEditorPreviewPlayback();
         if (_editorVisualizerSettingsOpen)
             CloseEditorVisualizerSettings();
+        if (_editorBackgroundVideoImportSettingsOpen)
+            CloseEditorBackgroundVideoImportSettings();
         _editorMetaPanelOpen = false;
         InvalidateEditorMediaAssetCaches();
     }
@@ -1956,6 +1970,7 @@ public sealed partial class Playfield
         _gameplayStartupHiddenDrawFrames = 0;
         StopEditorPreviewPlayback();
         CloseEditorVisualizerSettings();
+        CloseEditorBackgroundVideoImportSettings();
         _editorPreviewEditorOpen = false;
         _playing = false;
         _playbackStartPending = false;
@@ -2692,6 +2707,10 @@ public sealed partial class Playfield
         _editorCustomJudgementWindowEnabledDifficulties.Clear();
         _editorSharedAlbumBytes = null;
         _editorSharedAlbumBigBytes = null;
+        _editorSharedVideoBytes = null;
+        _editorSharedVideoExtension = ".webm";
+        _editorSharedVideoRemoved = false;
+        InvalidateSongBackgroundVideoPathCache();
         StopEditorPreviewPlayback();
         _editorSharedPreviewBytes = null;
         InvalidateEditorSavedPreviewDuration();
@@ -3542,6 +3561,210 @@ public sealed partial class Playfield
         _statusMessage = $"Set {field.Replace('_', ' ')} from {Path.GetFileName(importedFilePath)}.";
     }
 
+    public void SetEditorSongVideo(byte[] videoBytes, string importedFilePath, string outputExtension)
+    {
+        ArgumentNullException.ThrowIfNull(videoBytes);
+        if (!_chartEditorMode || _chart is null)
+            throw new InvalidOperationException("Open Chart Editor before importing a background video.");
+
+        var normalizedExtension = NormalizeSongBackgroundVideoExtension(outputExtension);
+        var isValidContainer = normalizedExtension == ".webm"
+            ? videoBytes.Length >= 4 && videoBytes.AsSpan(0, 4).SequenceEqual(new byte[] { 0x1A, 0x45, 0xDF, 0xA3 })
+            : videoBytes.Length >= 12 && Encoding.ASCII.GetString(videoBytes, 4, 4) == "ftyp";
+        if (!isValidContainer)
+            throw new InvalidDataException($"The converted background video is not a valid {normalizedExtension.TrimStart('.').ToUpperInvariant()} container.");
+
+        _editorSharedVideoBytes = videoBytes.ToArray();
+        _editorSharedVideoExtension = normalizedExtension;
+        _editorSharedVideoRemoved = false;
+        CloseEditorBackgroundVideoImportSettings();
+        InvalidateSongBackgroundVideoPathCache();
+        InvalidateEditorMediaAssetCaches();
+        SyncSharedEditorMetadataToDifficultyStates();
+        StoreActiveEditorDifficulty();
+        MarkEditorDirty(auxiliaryChange: true);
+        _statusMessage = $"Set background video from {Path.GetFileName(importedFilePath)}.";
+    }
+
+    public void RemoveEditorSongVideo()
+    {
+        if (!_chartEditorMode || _chart is null)
+            throw new InvalidOperationException("Open Chart Editor before removing a background video.");
+        if (!HasEditorMediaResource("video"))
+        {
+            _statusMessage = "No background video is attached to this song.";
+            return;
+        }
+
+        StopEditorVisualizerPreviewPlayback();
+        _editorSharedVideoBytes = null;
+        _editorSharedVideoExtension = ".webm";
+        _editorSharedVideoRemoved = true;
+        _skin.GameConfig.PreviewVideoVisualizerUseBackgroundVideo = false;
+        SaveEditorPreviewVideoVisualizerSettings();
+        DeleteSongBackgroundVideoTemporaryFile();
+        InvalidateSongBackgroundVideoPathCache();
+        InvalidateEditorMediaAssetCaches();
+        SyncSharedEditorMetadataToDifficultyStates();
+        StoreActiveEditorDifficulty();
+        MarkEditorDirty(auxiliaryChange: true);
+        _statusMessage = "Removed the song background video. Save the chart to keep this change.";
+    }
+
+    private void WriteImportedSongVideo(string directory)
+    {
+        if (_editorSharedVideoRemoved)
+        {
+            foreach (var oldName in SongBackgroundVideoAssetNames)
+            {
+                var oldPath = Path.Combine(directory, oldName);
+                if (File.Exists(oldPath)) File.Delete(oldPath);
+            }
+            return;
+        }
+        if (_editorSharedVideoBytes is not { Length: > 0 } videoBytes)
+            return;
+        Directory.CreateDirectory(directory);
+        var targetName = GetEditorSharedVideoAssetName();
+        foreach (var oldName in SongBackgroundVideoAssetNames)
+        {
+            if (string.Equals(oldName, targetName, StringComparison.OrdinalIgnoreCase))
+                continue;
+            var oldPath = Path.Combine(directory, oldName);
+            if (File.Exists(oldPath)) File.Delete(oldPath);
+        }
+        File.WriteAllBytes(Path.Combine(directory, targetName), videoBytes);
+    }
+
+    private static string NormalizeSongBackgroundVideoExtension(string? extension)
+        => string.Equals(extension, ".mp4", StringComparison.OrdinalIgnoreCase) ? ".mp4" : ".webm";
+
+    private string GetEditorSharedVideoAssetName()
+        => "video" + NormalizeSongBackgroundVideoExtension(_editorSharedVideoExtension);
+
+    private static string? FindSongBackgroundVideoAssetPath(string? directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            return null;
+        foreach (var assetName in SongBackgroundVideoAssetNames)
+        {
+            var candidate = Path.Combine(directory, assetName);
+            if (File.Exists(candidate)) return Path.GetFullPath(candidate);
+        }
+        return null;
+    }
+
+    private void InvalidateSongBackgroundVideoPathCache()
+    {
+        _songBackgroundVideoPathCacheValid = false;
+        _songBackgroundVideoPathCacheSource = null;
+        _songBackgroundVideoPathCacheResult = null;
+    }
+
+    private string GetSongBackgroundVideoTemporaryPath(byte[] bytes, string? extension = null)
+    {
+        var normalizedExtension = NormalizeSongBackgroundVideoExtension(extension);
+        if (ReferenceEquals(_songBackgroundVideoTemporaryBytes, bytes) &&
+            string.Equals(_songBackgroundVideoTemporaryExtension, normalizedExtension, StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(_songBackgroundVideoTemporaryPath) &&
+            File.Exists(_songBackgroundVideoTemporaryPath))
+            return _songBackgroundVideoTemporaryPath;
+
+        DeleteSongBackgroundVideoTemporaryFile();
+        var path = Path.Combine(Path.GetTempPath(), $"TSC-song-background-{Guid.NewGuid():N}{normalizedExtension}");
+        File.WriteAllBytes(path, bytes);
+        _songBackgroundVideoTemporaryPath = path;
+        _songBackgroundVideoTemporaryBytes = bytes;
+        _songBackgroundVideoTemporaryExtension = normalizedExtension;
+        _songBackgroundVideoTemporaryPaths.Add(path);
+        return path;
+    }
+
+    private void DeleteSongBackgroundVideoTemporaryFile()
+    {
+        var path = _songBackgroundVideoTemporaryPath;
+        _songBackgroundVideoTemporaryPath = null;
+        _songBackgroundVideoTemporaryBytes = null;
+        _songBackgroundVideoTemporaryExtension = null;
+        if (!string.IsNullOrWhiteSpace(path))
+        {
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+                _songBackgroundVideoTemporaryPaths.Remove(path);
+            }
+            catch { /* best-effort cleanup after decoder release */ }
+        }
+    }
+
+    private string? ResolveSongBackgroundVideoPath()
+    {
+        if (_editorSharedVideoRemoved)
+            return null;
+        if (_editorSharedVideoBytes is { Length: > 0 } importedBytes)
+            return GetSongBackgroundVideoTemporaryPath(importedBytes, _editorSharedVideoExtension);
+
+        var sourceKey = $"{_loadedSourcePath ?? string.Empty}\n{_tstsWorkingDirectory ?? string.Empty}";
+        if (_songBackgroundVideoPathCacheValid &&
+            string.Equals(_songBackgroundVideoPathCacheSource, sourceKey, StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(_songBackgroundVideoPathCacheResult) &&
+            File.Exists(_songBackgroundVideoPathCacheResult))
+            return _songBackgroundVideoPathCacheResult;
+
+        string? result = FindSongBackgroundVideoAssetPath(_tstsWorkingDirectory);
+
+        if (result is null && _loadedFpkPackage is not null)
+        {
+            var videoEntry = _loadedFpkPackage.Entries.FirstOrDefault(entry =>
+                SongBackgroundVideoAssetNames.Contains(Path.GetFileName(entry.Name), StringComparer.OrdinalIgnoreCase));
+            if (videoEntry is not null)
+            {
+                try { result = GetSongBackgroundVideoTemporaryPath(_loadedFpkPackage.Extract(videoEntry), Path.GetExtension(videoEntry.Name)); }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+                {
+                    TSC.Program.LogRuntime("SONG_BACKGROUND_VIDEO_FPK_EXTRACT_FAILED error=" + ex.Message);
+                }
+            }
+        }
+
+        if (result is null && !string.IsNullOrWhiteSpace(_loadedSourcePath))
+        {
+            var extension = Path.GetExtension(_loadedSourcePath);
+            if (string.Equals(extension, ".fpk", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var package = _loadedFpkPackage ?? GetOrLoadFpkPackage(_loadedSourcePath);
+                    var videoEntry = package.Entries.FirstOrDefault(entry =>
+                        SongBackgroundVideoAssetNames.Contains(Path.GetFileName(entry.Name), StringComparer.OrdinalIgnoreCase));
+                    if (videoEntry is not null)
+                        result = GetSongBackgroundVideoTemporaryPath(package.Extract(videoEntry), Path.GetExtension(videoEntry.Name));
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+                {
+                    TSC.Program.LogRuntime("SONG_BACKGROUND_VIDEO_FPK_LOAD_FAILED error=" + ex.Message);
+                }
+            }
+            else
+            {
+                try
+                {
+                    var sourceDirectory = GetSongAssetDirectoryForChartPath(_loadedSourcePath);
+                    result = FindSongBackgroundVideoAssetPath(sourceDirectory);
+                }
+                catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
+                {
+                    // A chart without a conventional media directory simply has no song video.
+                }
+            }
+        }
+
+        _songBackgroundVideoPathCacheSource = sourceKey;
+        _songBackgroundVideoPathCacheResult = result;
+        _songBackgroundVideoPathCacheValid = true;
+        return result;
+    }
+
     private static void WriteImportedTstsCover(byte[] imageBytes, string outputPath)
     {
         var sourceExtension = Path.GetExtension(GetTscAlbumAssetFileName(imageBytes));
@@ -3593,6 +3816,7 @@ public sealed partial class Playfield
             var fileName = template == ChartBundleTemplate.Tsc ? "album_big.png" : "album_big";
             File.WriteAllBytes(Path.Combine(directory, fileName), _editorSharedAlbumBigBytes);
         }
+        WriteImportedSongVideo(directory);
     }
 
     public void SetEditorSongAudio(byte[] opusBytes, string importedFilePath, byte[]? originalSourceBytes = null)
@@ -3877,6 +4101,10 @@ public sealed partial class Playfield
         _editorExtraDifficultyEnabledFromMetadata = null;
         _editorSharedAlbumBytes = null;
         _editorSharedAlbumBigBytes = null;
+        _editorSharedVideoBytes = null;
+        _editorSharedVideoExtension = ".webm";
+        _editorSharedVideoRemoved = false;
+        InvalidateSongBackgroundVideoPathCache();
         _editorMetaCategory = "SONG";
         _editorMetaScroll.Reset();
         _editorMetaScrollOffset = 0;
@@ -3944,7 +4172,7 @@ public sealed partial class Playfield
             => new[]
             {
                 "preview.opus", "cover.webp", "album.png", "album.jpg", "album.jpeg", "album.webp", "album.gif", "album.bmp",
-                "album_big.png", "album", "album_big"
+                "album_big.png", "album", "album_big", "video.webm", "video.mp4"
             }.Any(name => File.Exists(Path.Combine(directory, name)));
         return ancestors.FirstOrDefault(HasOtherSongAssets) ?? chartDirectory;
     }
@@ -4528,6 +4756,10 @@ public sealed partial class Playfield
         _editorExtraDifficultyEnabledFromMetadata = null;
         _editorSharedAlbumBytes = null;
         _editorSharedAlbumBigBytes = null;
+        _editorSharedVideoBytes = null;
+        _editorSharedVideoExtension = ".webm";
+        _editorSharedVideoRemoved = false;
+        InvalidateSongBackgroundVideoPathCache();
         _editorMetaCategory = "SONG";
         _editorMetaScroll.Reset();
         _editorMetaScrollOffset = 0;
@@ -5264,16 +5496,13 @@ public sealed partial class Playfield
 
         if (!string.IsNullOrWhiteSpace(_loadedSourcePath))
         {
-            var sourceDirectory = Path.GetDirectoryName(_loadedSourcePath);
-            if (_editorBundleTemplate == ChartBundleTemplate.Tsts && !string.IsNullOrWhiteSpace(sourceDirectory) &&
-                string.Equals(Path.GetFileName(sourceDirectory), "charts", StringComparison.OrdinalIgnoreCase))
-                sourceDirectory = Directory.GetParent(sourceDirectory)?.FullName ?? sourceDirectory;
+            var sourceDirectory = GetSongAssetDirectoryForChartPath(_loadedSourcePath);
             if (!string.IsNullOrWhiteSpace(sourceDirectory) && Directory.Exists(sourceDirectory) &&
                 !string.Equals(Path.GetFullPath(sourceDirectory), Path.GetFullPath(targetDirectory), StringComparison.OrdinalIgnoreCase))
             {
                 foreach (var assetName in new[]
                 {
-                    "preview.opus", "album.png", "album.jpg", "album.jpeg", "album.webp", "album.gif", "album.bmp", "album_big.png"
+                    "preview.opus", "album.png", "album.jpg", "album.jpeg", "album.webp", "album.gif", "album.bmp", "album_big.png", "video.webm", "video.mp4"
                 })
                 {
                     var sourceAsset = Path.Combine(sourceDirectory, assetName);
@@ -5625,11 +5854,13 @@ public sealed partial class Playfield
             // replaces these copied assets when the user picked a new file.
             if (!string.IsNullOrWhiteSpace(_loadedSourcePath))
             {
-                var sourceDirectory = Path.GetDirectoryName(_loadedSourcePath) ?? Directory.GetCurrentDirectory();
+                var sourceDirectory = GetSongAssetDirectoryForChartPath(_loadedSourcePath);
                 if (Directory.Exists(sourceDirectory) &&
                     !string.Equals(Path.GetFullPath(sourceDirectory), Path.GetFullPath(targetDirectory), StringComparison.OrdinalIgnoreCase))
                 {
-                    foreach (var assetName in new[] { "preview.opus", "album", "album_big" })
+                    foreach (var assetName in new[] { "preview.opus", "album", "album_big" }.Concat(SongBackgroundVideoAssetNames)
+                                 .Where(name => !_editorSharedVideoRemoved ||
+                                     !SongBackgroundVideoAssetNames.Contains(name, StringComparer.OrdinalIgnoreCase)))
                     {
                         var sourceAsset = Path.Combine(sourceDirectory, assetName);
                         var targetAsset = Path.Combine(targetDirectory, assetName);
@@ -5686,6 +5917,15 @@ public sealed partial class Playfield
                 var coverTarget = Path.Combine(assetTargetDirectory, "cover.webp");
                 if (!string.Equals(Path.GetFullPath(coverSource), Path.GetFullPath(coverTarget), StringComparison.OrdinalIgnoreCase))
                     CopyOrConvertTstsCover(coverSource, coverTarget);
+            }
+            var videoSource = _editorSharedVideoRemoved
+                ? null
+                : FindTstsSourceAsset(null, assetSourceDirectory, SongBackgroundVideoAssetNames);
+            if (videoSource is not null)
+            {
+                var videoTarget = Path.Combine(assetTargetDirectory, Path.GetFileName(videoSource));
+                if (!string.Equals(Path.GetFullPath(videoSource), Path.GetFullPath(videoTarget), StringComparison.OrdinalIgnoreCase))
+                    File.Copy(videoSource, videoTarget, overwrite: true);
             }
         }
 
@@ -5853,13 +6093,15 @@ public sealed partial class Playfield
             // ARES file from a folder, without pulling unrelated files into the bundle.
             if (!string.IsNullOrWhiteSpace(sourcePath))
             {
-                var sourceDirectory = Path.GetDirectoryName(sourcePath);
+                var sourceDirectory = GetSongAssetDirectoryForChartPath(sourcePath);
                 if (!string.IsNullOrWhiteSpace(sourceDirectory) && Directory.Exists(sourceDirectory))
                 {
                     foreach (var file in Directory.EnumerateFiles(sourceDirectory)
                                  .Where(f => Path.GetFileNameWithoutExtension(f).Equals("album", StringComparison.OrdinalIgnoreCase) ||
                                              Path.GetFileNameWithoutExtension(f).Equals("album_big", StringComparison.OrdinalIgnoreCase) ||
-                                             Path.GetFileName(f).Equals("preview.opus", StringComparison.OrdinalIgnoreCase)))
+                                             Path.GetFileName(f).Equals("preview.opus", StringComparison.OrdinalIgnoreCase) ||
+                                             (!_editorSharedVideoRemoved &&
+                                              SongBackgroundVideoAssetNames.Contains(Path.GetFileName(f), StringComparer.OrdinalIgnoreCase))))
                     {
                         var name = Path.GetFileName(file);
                         if (entries.All(e => !string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)))
@@ -5877,6 +6119,16 @@ public sealed partial class Playfield
         {
             entries.RemoveAll(entry => string.Equals(Path.GetFileName(entry.Name), "music.opus", StringComparison.OrdinalIgnoreCase));
             entries.Add(new FpkWriteEntry("music.opus", musicBytesForExport.ToArray()));
+        }
+
+        if (_editorSharedVideoBytes is { Length: > 0 } importedVideo)
+        {
+            entries.RemoveAll(entry => SongBackgroundVideoAssetNames.Contains(Path.GetFileName(entry.Name), StringComparer.OrdinalIgnoreCase));
+            entries.Add(new FpkWriteEntry(GetEditorSharedVideoAssetName(), importedVideo.ToArray()));
+        }
+        else if (_editorSharedVideoRemoved)
+        {
+            entries.RemoveAll(entry => SongBackgroundVideoAssetNames.Contains(Path.GetFileName(entry.Name), StringComparer.OrdinalIgnoreCase));
         }
 
         var originalMediaState = CaptureEditorChartMediaState(_chart);
@@ -6028,13 +6280,15 @@ public sealed partial class Playfield
         // package artwork is already preserved by the source-package path above.
         if (sourcePackage is null && !string.IsNullOrWhiteSpace(sourcePath))
         {
-            var sourceDirectory = Path.GetDirectoryName(sourcePath);
+            var sourceDirectory = GetSongAssetDirectoryForChartPath(sourcePath);
             if (!string.IsNullOrWhiteSpace(sourceDirectory) && Directory.Exists(sourceDirectory))
             {
                 foreach (var file in Directory.EnumerateFiles(sourceDirectory)
                              .Where(file => Path.GetFileNameWithoutExtension(file).Equals("album", StringComparison.OrdinalIgnoreCase) ||
                                             Path.GetFileNameWithoutExtension(file).Equals("album_big", StringComparison.OrdinalIgnoreCase) ||
-                                            Path.GetFileName(file).Equals("preview.opus", StringComparison.OrdinalIgnoreCase)))
+                                            Path.GetFileName(file).Equals("preview.opus", StringComparison.OrdinalIgnoreCase) ||
+                                            (!_editorSharedVideoRemoved &&
+                                             SongBackgroundVideoAssetNames.Contains(Path.GetFileName(file), StringComparer.OrdinalIgnoreCase))))
                     AddEntry(Path.GetFileName(file), File.ReadAllBytes(file));
             }
         }
@@ -6051,6 +6305,17 @@ public sealed partial class Playfield
             entries.RemoveAll(entry => string.Equals(Path.GetFileName(entry.Name), "album_big", StringComparison.OrdinalIgnoreCase));
             usedNames.Remove("album_big");
             AddEntry("album_big", _editorSharedAlbumBigBytes.ToArray());
+        }
+        if (_editorSharedVideoBytes is { Length: > 0 })
+        {
+            entries.RemoveAll(entry => SongBackgroundVideoAssetNames.Contains(Path.GetFileName(entry.Name), StringComparer.OrdinalIgnoreCase));
+            foreach (var videoName in SongBackgroundVideoAssetNames) usedNames.Remove(videoName);
+            AddEntry(GetEditorSharedVideoAssetName(), _editorSharedVideoBytes.ToArray());
+        }
+        else if (_editorSharedVideoRemoved)
+        {
+            entries.RemoveAll(entry => SongBackgroundVideoAssetNames.Contains(Path.GetFileName(entry.Name), StringComparer.OrdinalIgnoreCase));
+            foreach (var videoName in SongBackgroundVideoAssetNames) usedNames.Remove(videoName);
         }
         ReplaceEditorSharedPreviewEntry(entries);
         var originalMediaStates = exportableStates
@@ -6329,6 +6594,24 @@ public sealed partial class Playfield
                 CopyOrConvertTstsCover(coverSource, coverOutput);
             if (_editorSharedAlbumBytes is { Length: > 0 })
                 WriteImportedTstsCover(_editorSharedAlbumBytes, coverOutput);
+            foreach (var videoName in SongBackgroundVideoAssetNames)
+            {
+                var staleVideo = Path.Combine(staging, videoName);
+                if (File.Exists(staleVideo)) File.Delete(staleVideo);
+            }
+            var videoSource = _editorSharedVideoRemoved
+                ? null
+                : FindTstsSourceAsset(null, sourceDirectory, SongBackgroundVideoAssetNames);
+            if (_editorSharedVideoBytes is { Length: > 0 } sharedVideo)
+            {
+                File.WriteAllBytes(Path.Combine(staging, GetEditorSharedVideoAssetName()), sharedVideo);
+            }
+            else if (videoSource is not null)
+            {
+                var videoOutput = Path.Combine(staging, Path.GetFileName(videoSource));
+                if (!string.Equals(Path.GetFullPath(videoSource), Path.GetFullPath(videoOutput), StringComparison.OrdinalIgnoreCase))
+                    File.Copy(videoSource, videoOutput, overwrite: true);
+            }
 
             ReportEditorExportProgress(0.44, "PREPARING SONG MEDIA", Path.GetFileName(fullTarget));
             var chartIndex = 0;
@@ -6702,6 +6985,9 @@ public sealed partial class Playfield
                 MusicVolumePercent = _editorMusicVolumePercent,
                 SharedPreviewBytes = _editorSharedPreviewBytes,
                 SharedAlbumBytes = _editorSharedAlbumBytes,
+                SharedVideoBytes = _editorSharedVideoBytes,
+                SharedVideoExtension = _editorSharedVideoExtension,
+                SharedVideoRemoved = _editorSharedVideoRemoved,
                 AssetSourceDirectory = GetTstsAssetSourceDirectory(),
                 PreviewHint = previewHint,
                 AlbumHint = albumHint,
@@ -7161,6 +7447,10 @@ public sealed partial class Playfield
         _editorExtraDifficultyEnabledFromMetadata = null;
         _editorSharedAlbumBytes = null;
         _editorSharedAlbumBigBytes = null;
+        _editorSharedVideoBytes = null;
+        _editorSharedVideoExtension = ".webm";
+        _editorSharedVideoRemoved = false;
+        InvalidateSongBackgroundVideoPathCache();
         _editorMetaCategory = "SONG";
         _editorMetaScroll.Reset();
         _editorMetaScrollOffset = 0;
@@ -7185,8 +7475,16 @@ public sealed partial class Playfield
             string.Equals(Path.GetFileName(item.Name), "album", StringComparison.OrdinalIgnoreCase));
         var albumBigEntry = package.Entries.FirstOrDefault(item =>
             string.Equals(Path.GetFileName(item.Name), "album_big", StringComparison.OrdinalIgnoreCase));
+        var videoEntry = package.Entries.FirstOrDefault(item =>
+            SongBackgroundVideoAssetNames.Contains(Path.GetFileName(item.Name), StringComparer.OrdinalIgnoreCase));
         if (albumEntry is not null) _editorSharedAlbumBytes = package.Extract(albumEntry);
         if (albumBigEntry is not null) _editorSharedAlbumBigBytes = package.Extract(albumBigEntry);
+        if (videoEntry is not null)
+        {
+            _editorSharedVideoBytes = package.Extract(videoEntry);
+            _editorSharedVideoExtension = NormalizeSongBackgroundVideoExtension(Path.GetExtension(videoEntry.Name));
+            _editorSharedVideoRemoved = false;
+        }
         var entry = package.Entries.FirstOrDefault(item => IsBundleMetadataEntry(item.Name));
         if (entry is null)
             return;
@@ -7774,6 +8072,13 @@ public sealed partial class Playfield
 
     private void HandleEditorMetaKeyboard(KeyboardState keyboard, KeyboardState previousKeyboard)
     {
+        if (_editorBackgroundVideoImportSettingsOpen)
+        {
+            if (KeybindSettings.IsPressed("editor_cancel") || KeybindSettings.IsPressed("menu_back"))
+                CloseEditorBackgroundVideoImportSettings();
+            return;
+        }
+
         if (_editorVisualizerSettingsOpen)
         {
             if (KeybindSettings.IsPressed("editor_cancel") || KeybindSettings.IsPressed("menu_back"))
@@ -7890,6 +8195,13 @@ public sealed partial class Playfield
                 return;
             }
 
+            return;
+        }
+
+        if (_editorBackgroundVideoImportSettingsOpen)
+        {
+            if (KeybindSettings.IsPressed("editor_cancel") || KeybindSettings.IsPressed("menu_back"))
+                CloseEditorBackgroundVideoImportSettings();
             return;
         }
 
@@ -8601,13 +8913,13 @@ public sealed partial class Playfield
     // stays at one tick; Velocity/Pan carry a packed 16-bit value so metadata never
     // extends chart length or looks like a long note. Reserved attributes:
     // 4 and 5 are reserved legacy fields from the former easing controls;
-    // 6=resolution index, 7=restore BPM low 16 bits, 8=restore BPM high 16 bits,
-    // 9=the 1/8 Auto Adjust tail-tick correction has already been applied.
+    // 6=resolution index, 7/8=restore BPM bits, 9=legacy correction flag;
+    // 10/11=original BPM at the group's start, 12=that tempo event was reused.
     private static bool IsEditorRampMetadataEvent(ChartEvent ev)
-        => ev.Track == 30 && ev.RawType == 1 && ev.Attr is >= 4 and <= 9;
+        => ev.Track == 30 && ev.RawType == 1 && ev.Attr is >= 4 and <= 12;
 
     private List<ChartEvent> GetEditorRampMetadataEvents(ChartEvent group)
-        => _chart is null || group.Attr != 3
+        => _chart is null || group.Attr is not (1 or 2 or 3)
             ? new List<ChartEvent>()
             : _chart.Tracks.SelectMany(track => track.Events).Distinct()
                 .Where(ev => IsEditorRampMetadataEvent(ev) && ev.Tick == group.Tick)
@@ -8621,11 +8933,11 @@ public sealed partial class Playfield
     private static int GetEditorRampMetadataValue(ChartEvent? ev)
         => ev is null ? 0 : ((ev.Velocity & 0xFF) << 8) | (ev.Pan & 0xFF);
 
-    // Pattern-generator settings are kept as short, non-rendered notes on reserved
-    // track 30. Attributes 21..33 store gap ticks, high-BPM bits, high-speed duration,
-    // spacing mode, restore-BPM bits, source-range bounds, and Include Hold-End.
+    // Pattern-generator settings are short, non-rendered notes on reserved track 30.
+    // Attributes 21..34 store pattern settings; 35..37 store the original start BPM
+    // and whether a pre-existing tempo event was reused at the group's start.
     private static bool IsEditorPatternMetadataEvent(ChartEvent ev)
-        => ev.Track == 30 && ev.RawType == 1 && ev.Attr is >= 21 and <= 33;
+        => ev.Track == 30 && ev.RawType == 1 && ev.Attr is >= 21 and <= 37;
 
     private List<ChartEvent> GetEditorPatternMetadataEvents(ChartEvent group)
         => _chart is null || group.Attr != 20
@@ -8636,6 +8948,11 @@ public sealed partial class Playfield
                 .ThenBy(ev => ev.EventIndex)
                 .ToList();
 
+    private List<ChartEvent> GetEditorStutterMetadataEvents(ChartEvent group)
+        => group.Attr == 20
+            ? GetEditorPatternMetadataEvents(group)
+            : GetEditorRampMetadataEvents(group);
+
     private ChartEvent? FindEditorPatternMetadata(ChartEvent group, int attr)
         => GetEditorPatternMetadataEvents(group).FirstOrDefault(ev => ev.Attr == attr);
 
@@ -8644,6 +8961,55 @@ public sealed partial class Playfield
 
     private static uint GetEditorPatternMetadataUInt(ChartEvent? low, ChartEvent? high)
         => unchecked((uint)GetEditorPatternMetadataValue(low) | ((uint)GetEditorPatternMetadataValue(high) << 16));
+
+    private static void SetEditorPatternMetadataValue(ChartEvent metadata, uint value)
+    {
+        metadata.Velocity = (int)((value >> 8) & 0xFF);
+        metadata.Pan = (int)(value & 0xFF);
+    }
+
+    private static void SetEditorPatternMetadataUInt(
+        IReadOnlyList<ChartEvent> metadataEvents, int lowAttribute, int highAttribute, uint value)
+    {
+        var low = metadataEvents.FirstOrDefault(ev => ev.Attr == lowAttribute);
+        var high = metadataEvents.FirstOrDefault(ev => ev.Attr == highAttribute);
+        if (low is null || high is null)
+            return;
+        SetEditorPatternMetadataValue(low, value & 0xFFFF);
+        SetEditorPatternMetadataValue(high, value >> 16);
+    }
+
+    // Note-Driven groups store the original, unwarped tick origin/end so editing or
+    // deleting the group can reconstruct the authored note grid. If an earlier tempo
+    // edit moves this group in chart ticks, keep those saved source bounds aligned with
+    // the group's new start and its unchanged real-time duration.
+    private void RebaseEditorPatternSourceRangeMetadata(
+        ChartEvent group, IReadOnlyList<ChartEvent> metadataEvents, double oldStartSeconds, double oldEndSeconds)
+    {
+        if (group.Attr != 20 || _tempo is null || !double.IsFinite(oldStartSeconds) ||
+            !double.IsFinite(oldEndSeconds) || oldEndSeconds <= oldStartSeconds)
+            return;
+
+        var low = metadataEvents.FirstOrDefault(ev => ev.Attr == 27);
+        var high = metadataEvents.FirstOrDefault(ev => ev.Attr == 28);
+        if (low is null || high is null)
+            return;
+        var bits = unchecked((uint)GetEditorPatternMetadataValue(low) |
+            ((uint)GetEditorPatternMetadataValue(high) << 16));
+        var restoreBpm = BitConverter.Int32BitsToSingle(unchecked((int)bits));
+        if (!float.IsFinite(restoreBpm) || restoreBpm < 1f || !double.IsFinite(_tempo.TicksPerBeat) || _tempo.TicksPerBeat <= 0)
+            return;
+
+        var sourceDuration = (oldEndSeconds - oldStartSeconds) * restoreBpm * _tempo.TicksPerBeat / 60.0;
+        if (!double.IsFinite(sourceDuration) || sourceDuration < 1.0)
+            return;
+        var sourceOrigin = (uint)Math.Max(0, group.Tick);
+        var sourceEndLong = (long)group.Tick + (long)Math.Round(sourceDuration, MidpointRounding.AwayFromZero);
+        if (sourceEndLong <= group.Tick || sourceEndLong > int.MaxValue)
+            return;
+        SetEditorPatternMetadataUInt(metadataEvents, 31, 32, sourceOrigin);
+        SetEditorPatternMetadataUInt(metadataEvents, 29, 30, (uint)sourceEndLong);
+    }
 
     private double GetEditorRampRestoreBpm(ChartEvent group)
     {
@@ -8681,6 +9047,141 @@ public sealed partial class Playfield
                 .OrderBy(ev => ev.Tick)
                 .ThenBy(ev => ev.EventIndex)
                 .ToList();
+
+    // Track-30 generator markers are intentionally invisible in the chart editor.
+    // A failed/partial delete can therefore leave a marker that still reserves a
+    // range even though its generator data is no longer usable. A Note-Driven marker
+    // is valid only when its source-grid/settings metadata is intact and at least one
+    // active tempo point remains inside its half-open range. Legacy Pulse/Alternate/
+    // Ramp groups have no source-grid metadata, so their active tempo profile is the
+    // ownership signal.
+    private bool HasCompleteEditorPatternMetadata(ChartEvent group)
+    {
+        if (_chart is null || group.Attr != 20)
+            return false;
+
+        var metadata = GetEditorPatternMetadataEvents(group);
+        for (var attribute = 21; attribute <= 32; attribute++)
+        {
+            if (metadata.Count(ev => ev.Attr == attribute) != 1)
+                return false;
+        }
+
+        uint ReadUInt(int lowAttribute, int highAttribute)
+            => GetEditorPatternMetadataUInt(
+                metadata.FirstOrDefault(ev => ev.Attr == lowAttribute),
+                metadata.FirstOrDefault(ev => ev.Attr == highAttribute));
+
+        var gapTicks = (uint)GetEditorPatternMetadataValue(metadata.FirstOrDefault(ev => ev.Attr == 21));
+        var highBpmBits = ReadUInt(22, 23);
+        var highDurationTicks = ReadUInt(24, 25);
+        var restoreBpmBits = ReadUInt(27, 28);
+        var sourceEnd = ReadUInt(29, 30);
+        var sourceOrigin = ReadUInt(31, 32);
+        var highBpm = BitConverter.Int32BitsToSingle(unchecked((int)highBpmBits));
+        var restoreBpm = BitConverter.Int32BitsToSingle(unchecked((int)restoreBpmBits));
+
+        return gapTicks > 0 && highDurationTicks > 0 &&
+            float.IsFinite(highBpm) && highBpm >= 1f &&
+            float.IsFinite(restoreBpm) && restoreBpm >= 1f &&
+            sourceOrigin <= int.MaxValue && sourceEnd <= int.MaxValue && sourceEnd > sourceOrigin;
+    }
+
+    private List<ChartEvent> FindEditorStaleStutterGroups(IReadOnlyCollection<ChartEvent>? knownGroups = null)
+    {
+        var groups = knownGroups ?? GetEditorStutterGroups();
+        return groups.Where(group =>
+        {
+            var hasActiveTempoProfile = GetEditorStutterTempoEvents(group, includeEnd: false).Count > 0;
+            return !hasActiveTempoProfile || (group.Attr == 20 && !HasCompleteEditorPatternMetadata(group));
+        }).ToList();
+    }
+
+    private List<ChartEvent> FindEditorOrphanedStutterMetadataEvents(IReadOnlyCollection<ChartEvent> retainedGroups)
+    {
+        if (_chart is null)
+            return new List<ChartEvent>();
+
+        var retainedPatternTicks = retainedGroups.Where(group => group.Attr == 20)
+            .Select(group => group.Tick).ToHashSet();
+        var retainedRampTicks = retainedGroups.Where(group => group.Attr is 1 or 2 or 3)
+            .Select(group => group.Tick).ToHashSet();
+        return _chart.Tracks.SelectMany(track => track.Events).Distinct()
+            .Where(ev => (IsEditorPatternMetadataEvent(ev) && !retainedPatternTicks.Contains(ev.Tick)) ||
+                (IsEditorRampMetadataEvent(ev) && !retainedRampTicks.Contains(ev.Tick)))
+            .ToList();
+    }
+
+    private (List<ChartEvent> Promote, List<ChartEvent> Remove) GetEditorStaleGroupEndingBackups(
+        IReadOnlyCollection<ChartEvent> staleGroups, IReadOnlyCollection<ChartEvent> retainedGroups)
+    {
+        if (_chart is null || staleGroups.Count == 0)
+            return (new List<ChartEvent>(), new List<ChartEvent>());
+
+        var promote = new HashSet<ChartEvent>();
+        var remove = new HashSet<ChartEvent>();
+        var allDisabledTempos = _chart.Tracks.SelectMany(track => track.Events).Distinct()
+            .Where(ev => ev.RawType == 30).ToList();
+        foreach (var staleGroup in staleGroups)
+        {
+            var endTick = GetEditorStutterEndTick(staleGroup);
+            // If another valid group ends here, its hidden endpoint owns this backup.
+            if (retainedGroups.Any(group => GetEditorStutterEndTick(group) == endTick))
+                continue;
+
+            var backups = allDisabledTempos.Where(ev => ev.Tick == endTick).ToList();
+            if (backups.Count == 0)
+                continue;
+
+            // A valid group beginning at this tick supplies the active BPM, so the
+            // stale preceding group's disabled backup is no longer needed. Otherwise
+            // restore the backup as a normal tempo event to preserve the chart map.
+            var nextGroupStartsHere = retainedGroups.Any(group => group.Tick == endTick);
+            foreach (var backup in backups)
+            {
+                if (nextGroupStartsHere)
+                    remove.Add(backup);
+                else
+                    promote.Add(backup);
+            }
+        }
+        return (promote.ToList(), remove.ToList());
+    }
+
+    private void ApplyEditorStaleStutterCleanup(
+        IReadOnlyCollection<ChartEvent> staleGroups,
+        IReadOnlyCollection<ChartEvent> orphanedMetadata,
+        IReadOnlyCollection<ChartEvent> endingBackupsToPromote,
+        IReadOnlyCollection<ChartEvent> endingBackupsToRemove)
+    {
+        if (_chart is null)
+            return;
+
+        var removeEvents = staleGroups.Concat(orphanedMetadata).Concat(endingBackupsToRemove)
+            .Where(ev => ev is not null).ToHashSet();
+        if (removeEvents.Count > 0)
+        {
+            foreach (var track in _chart.Tracks)
+                track.Events.RemoveAll(ev => removeEvents.Contains(ev));
+            _chart.Events.RemoveAll(ev => removeEvents.Contains(ev));
+        }
+
+        foreach (var backup in endingBackupsToPromote)
+        {
+            if (removeEvents.Contains(backup))
+                continue;
+            backup.RawType = 3;
+            backup.Kind = "Tempo";
+            backup.TypeIndex = -1;
+        }
+
+        if (_editorStutterEditingGroup is not null && staleGroups.Contains(_editorStutterEditingGroup))
+        {
+            _editorStutterEditingGroup = null;
+            _editorSelectedTempoEvent = null;
+        }
+        RebuildChartTempoEventsFromTracks();
+    }
 
     private ChartEvent? FindEditorStutterGroupForTempoTick(int tick)
         // At a shared endpoint, the active tempo belongs to the group that starts
@@ -8775,10 +9276,31 @@ public sealed partial class Playfield
             disabledTempo.Tick = newTick;
     }
 
+    private bool EditorStutterStartTempoWasReused(ChartEvent group)
+    {
+        var marker = group.Attr == 20
+            ? FindEditorPatternMetadata(group, 37)
+            : FindEditorRampMetadata(group, 12);
+        return marker is not null && GetEditorPatternMetadataValue(marker) != 0;
+    }
+
     private double GetEditorStutterBaseBpm(ChartEvent group)
     {
-        if (group.Attr == 3)
-            return GetEditorRampRestoreBpm(group);
+        if (group.Attr is 1 or 2 or 3)
+        {
+            var low = FindEditorRampMetadata(group, 10);
+            var high = FindEditorRampMetadata(group, 11);
+            if (low is not null && high is not null)
+            {
+                var bits = unchecked((uint)GetEditorRampMetadataValue(low) |
+                    ((uint)GetEditorRampMetadataValue(high) << 16));
+                var storedBpm = BitConverter.Int32BitsToSingle(unchecked((int)bits));
+                if (float.IsFinite(storedBpm) && storedBpm >= 1f)
+                    return storedBpm;
+            }
+            if (group.Attr == 3)
+                return GetEditorRampRestoreBpm(group);
+        }
         if (group.Attr == 20)
         {
             var low = FindEditorPatternMetadata(group, 27);
@@ -8952,6 +9474,7 @@ public sealed partial class Playfield
                 _editorPatternHighTimeBeats = Math.Clamp(durationTicks / ticksPerBeat, 0.015625, 256.0);
             _editorPatternEqualSpacing = spacingMode != 0;
             _editorPatternIncludeHoldEnds = GetEditorPatternMetadataValue(FindEditorPatternMetadata(group, 33)) != 0;
+            _editorPatternStartHigh = GetEditorPatternMetadataValue(FindEditorPatternMetadata(group, 34)) != 0;
         }
         else if (_editorStutterAlternate)
         {
@@ -9111,12 +9634,17 @@ public sealed partial class Playfield
         if (_chart is null)
             return;
 
-        var generatorMetadata = timelinePoints.Select(point => point.Event)
-            .Where(ev => ev.Track == 30 && ev.RawType == 1 && ev.Duration > 0 && ev.Attr is 3 or 20)
-            .Distinct()
-            .Select(group => (Group: group, Metadata: group.Attr == 20
-                ? GetEditorPatternMetadataEvents(group)
-                : GetEditorRampMetadataEvents(group)))
+        var generatorMetadata = timelinePoints
+            .Where(point => point.Event.Track == 30 && point.Event.RawType == 1 && point.Event.Duration > 0 &&
+                point.Event.Attr is 1 or 2 or 3 or 20)
+            .GroupBy(point => point.Event)
+            .Select(points =>
+            {
+                var point = points.First();
+                var group = point.Event;
+                var metadata = GetEditorStutterMetadataEvents(group);
+                return (Point: point, Group: group, Metadata: metadata);
+            })
             .Where(item => item.Metadata.Count > 0)
             .ToList();
 
@@ -9162,7 +9690,7 @@ public sealed partial class Playfield
                 ? FindClosestEditorTickForSeconds(finalTempo, point.OldEndSeconds, newTick)
                 : point.OldEndTick;
             point.Event.Tick = newTick;
-            var isRampMetadata = IsEditorRampMetadataEvent(point.Event);
+            var isRampMetadata = IsEditorRampMetadataEvent(point.Event) || IsEditorPatternMetadataEvent(point.Event);
             var isStutterGroup = point.Event.RawType == 1 && point.Event.Track == 30 &&
                 (point.Event.Attr is 1 or 2 or 3 or 20) && point.Event.Duration > 0;
             if (!isRampMetadata && point.Event.RawType == 1 && (point.Event.Duration > 6 || isStutterGroup) && point.OldEndTick > targetTick)
@@ -9182,10 +9710,12 @@ public sealed partial class Playfield
             head.Duration = Math.Max(6, tail.Tick - head.Tick);
         }
 
-        foreach (var (group, metadataEvents) in generatorMetadata)
+        foreach (var item in generatorMetadata)
         {
-            foreach (var metadataEvent in metadataEvents)
-                metadataEvent.Tick = group.Tick;
+            foreach (var metadataEvent in item.Metadata)
+                metadataEvent.Tick = item.Group.Tick;
+            RebaseEditorPatternSourceRangeMetadata(
+                item.Group, item.Metadata, item.Point.OldStartSeconds, item.Point.OldEndSeconds);
         }
         RebuildChartTempoEventsFromTracks();
     }
@@ -9198,12 +9728,17 @@ public sealed partial class Playfield
         if (_chart is null)
             return;
 
-        var generatorMetadata = timelinePoints.Select(point => point.Event)
-            .Where(ev => ev.Track == 30 && ev.RawType == 1 && ev.Duration > 0 && ev.Attr is 3 or 20)
-            .Distinct()
-            .Select(group => (Group: group, Metadata: group.Attr == 20
-                ? GetEditorPatternMetadataEvents(group)
-                : GetEditorRampMetadataEvents(group)))
+        var generatorMetadata = timelinePoints
+            .Where(point => point.Event.Track == 30 && point.Event.RawType == 1 && point.Event.Duration > 0 &&
+                point.Event.Attr is 1 or 2 or 3 or 20)
+            .GroupBy(point => point.Event)
+            .Select(points =>
+            {
+                var point = points.First();
+                var group = point.Event;
+                var metadata = GetEditorStutterMetadataEvents(group);
+                return (Point: point, Group: group, Metadata: metadata);
+            })
             .Where(item => item.Metadata.Count > 0)
             .ToList();
         var presentEvents = _chart.Tracks.SelectMany(track => track.Events).ToHashSet();
@@ -9266,7 +9801,7 @@ public sealed partial class Playfield
                 ? FindClosestEditorTickForSeconds(finalTempo, point.OldEndSeconds, newTick)
                 : point.OldEndTick;
             point.Event.Tick = newTick;
-            var isRampMetadata = IsEditorRampMetadataEvent(point.Event);
+            var isRampMetadata = IsEditorRampMetadataEvent(point.Event) || IsEditorPatternMetadataEvent(point.Event);
             var isStutterGroup = point.Event.RawType == 1 && point.Event.Track == 30 &&
                 (point.Event.Attr is 1 or 2 or 3 or 20) && point.Event.Duration > 0;
             if (!isRampMetadata && point.Event.RawType == 1 && (point.Event.Duration > 6 || isStutterGroup) && point.OldEndTick > targetTick)
@@ -9282,10 +9817,12 @@ public sealed partial class Playfield
                 continue;
             head.Duration = Math.Max(6, tail.Tick - head.Tick);
         }
-        foreach (var (group, metadataEvents) in generatorMetadata)
+        foreach (var item in generatorMetadata)
         {
-            foreach (var metadataEvent in metadataEvents)
-                metadataEvent.Tick = group.Tick;
+            foreach (var metadataEvent in item.Metadata)
+                metadataEvent.Tick = item.Group.Tick;
+            RebaseEditorPatternSourceRangeMetadata(
+                item.Group, item.Metadata, item.Point.OldStartSeconds, item.Point.OldEndSeconds);
         }
         RebuildChartTempoEventsFromTracks();
     }
@@ -9320,11 +9857,20 @@ public sealed partial class Playfield
             return;
         }
 
+        var allExistingGroups = GetEditorStutterGroups();
+        var staleGroups = FindEditorStaleStutterGroups(allExistingGroups);
+        var staleGroupSet = staleGroups.ToHashSet();
+        var retainedGroups = allExistingGroups.Where(group => !staleGroupSet.Contains(group)).ToList();
+        var orphanedMetadata = FindEditorOrphanedStutterMetadataEvents(retainedGroups);
+        var staleEndingBackups = GetEditorStaleGroupEndingBackups(staleGroups, retainedGroups);
+        var staleCleanupEvents = staleGroups.Concat(orphanedMetadata).Concat(staleEndingBackups.Remove).ToHashSet();
+
         var editingGroup = _editorStutterEditingGroup;
-        if (editingGroup is not null && !GetEditorStutterGroups().Contains(editingGroup))
+        if (editingGroup is not null && (!allExistingGroups.Contains(editingGroup) || staleGroupSet.Contains(editingGroup)))
         {
             editingGroup = null;
             _editorStutterEditingGroup = null;
+            _editorSelectedTempoEvent = null;
         }
         if (editingGroup is not null && editingGroup.Attr != 20)
         {
@@ -9559,7 +10105,7 @@ public sealed partial class Playfield
             return;
         }
 
-        var otherGroups = GetEditorStutterGroups().Where(group => !ReferenceEquals(group, editingGroup)).ToList();
+        var otherGroups = retainedGroups.Where(group => !ReferenceEquals(group, editingGroup)).ToList();
         var overlappingGroup = otherGroups.FirstOrDefault(group =>
             group.Tick < mappedEndTick && GetEditorStutterEndTick(group) > outputStartTick);
         if (overlappingGroup is not null)
@@ -9577,8 +10123,9 @@ public sealed partial class Playfield
             GetEditorStutterTempoEvents(groupStartingAtNewEnd, includeEnd: false)
                 .FirstOrDefault(ev => ev.Tick == mappedEndTick && ev.RawType == 3);
         var allTempoEvents = _chart.Tracks.SelectMany(track => track.Events)
-            .Where(ev => ev.RawType == 3).Distinct().ToList();
-        var sourceRangeHasFollowingGroup = GetEditorStutterGroups().Any(group =>
+            .Where(ev => ev.RawType == 3).Concat(staleEndingBackups.Promote)
+            .Distinct().ToList();
+        var sourceRangeHasFollowingGroup = retainedGroups.Any(group =>
             !ReferenceEquals(group, editingGroup) && group.Tick == currentSourceRangeEnd);
         var conflictingSourceTempo = allTempoEvents.FirstOrDefault(ev =>
             ev.Tick >= currentSourceRangeStart && ev.Tick <= currentSourceRangeEnd &&
@@ -9589,10 +10136,35 @@ public sealed partial class Playfield
             _statusMessage = $"Note-Driven generator not applied: an existing tempo change is at source tick {conflictingSourceTempo.Tick} inside the selected range. Split the range at that tempo change first.";
             return;
         }
+        var oldGroupStartTempoEvent = editingGroup is null
+            ? null
+            : oldGroupTempoEvents.LastOrDefault(ev => ev.Tick == editingGroup.Tick && ev.RawType == 3);
+        var oldGroupStartWasReused = editingGroup is not null && EditorStutterStartTempoWasReused(editingGroup);
+        var reuseOldGroupStart = editingGroup is not null && outputStartTick == editingGroup.Tick
+            ? oldGroupStartTempoEvent
+            : null;
+        var existingIndependentStartTempo = groupEndingAtNewStart is null
+            ? allTempoEvents.Where(ev => ev.Tick == outputStartTick && !oldGroupTempoSet.Contains(ev))
+                .OrderBy(ev => ev.EventIndex).LastOrDefault()
+            : null;
+        var reusedStartTempoEvent = reuseOldGroupStart ?? existingIndependentStartTempo;
+        var startTempoWasExisting = reuseOldGroupStart is not null
+            ? oldGroupStartWasReused
+            : existingIndependentStartTempo is not null;
+
+        if (editingGroup is not null && outputStartTick != editingGroup.Tick &&
+            oldGroupStartTempoEvent is not null && oldGroupStartWasReused)
+        {
+            oldGroupStartTempoEvent.Value = (float)restoreBpm;
+            oldGroupTempoEvents.Remove(oldGroupStartTempoEvent);
+            oldGroupTempoSet.Remove(oldGroupStartTempoEvent);
+        }
+
         var conflictingTempo = allTempoEvents.FirstOrDefault(ev =>
             ev.Tick >= outputStartTick && ev.Tick <= mappedEndTick &&
             !(outputStartTick == 0 && ev.Tick == 0) && !oldGroupTempoSet.Contains(ev) &&
-            !ReferenceEquals(ev, startBoundaryTempo) && !ReferenceEquals(ev, endBoundaryTempo));
+            !ReferenceEquals(ev, startBoundaryTempo) && !ReferenceEquals(ev, endBoundaryTempo) &&
+            !ReferenceEquals(ev, reusedStartTempoEvent));
         if (conflictingTempo is not null)
         {
             _statusMessage = $"Note-Driven generator not applied: an existing tempo change is at tick {conflictingTempo.Tick} in the mapped range. Move it or edit that generator first.";
@@ -9604,7 +10176,8 @@ public sealed partial class Playfield
                 .Where(point => !oldGroupTempoSet.Contains(point.Event) &&
                     !oldPatternMetadataEvents.Contains(point.Event) &&
                     !oldRampMetadataEvents.Contains(point.Event) &&
-                    !patternNotes.Contains(point.Event))
+                    !patternNotes.Contains(point.Event) &&
+                    !staleCleanupEvents.Contains(point.Event))
                 .ToList()
             : new List<EditorTimelinePoint>();
         var undoSnapshot = CaptureEditorChartSnapshot();
@@ -9612,6 +10185,22 @@ public sealed partial class Playfield
         {
             _statusMessage = "Note-driven generation cancelled: could not capture an undo snapshot.";
             return;
+        }
+
+        // Remove hidden generator markers whose profile/settings were already
+        // deleted or detached. Any surviving BPM changers are deliberately left as
+        // ordinary tempo events, so the normal conflict check still protects them.
+        ApplyEditorStaleStutterCleanup(
+            staleGroups, orphanedMetadata, staleEndingBackups.Promote, staleEndingBackups.Remove);
+        if (_editorAutoAdjustBpm)
+        {
+            foreach (var backup in staleEndingBackups.Promote.Where(ev => ev.Tick > currentSourceRangeEnd))
+            {
+                if (timelinePoints.Any(point => ReferenceEquals(point.Event, backup)))
+                    continue;
+                var seconds = oldTempo.TickToSeconds(backup.Tick);
+                timelinePoints.Add(new EditorTimelinePoint(backup, backup.Tick, backup.Tick, seconds, seconds));
+            }
         }
 
         // A type-30 marker at the old end belongs to a preceding generator's
@@ -9642,7 +10231,7 @@ public sealed partial class Playfield
         }
         foreach (var tempoEvent in oldGroupTempoEvents)
         {
-            if (tempoEvent.Tick == 0)
+            if (tempoEvent.Tick == 0 || ReferenceEquals(tempoEvent, reusedStartTempoEvent))
                 continue;
             foreach (var track in _chart.Tracks)
                 track.Events.Remove(tempoEvent);
@@ -9723,6 +10312,20 @@ public sealed partial class Playfield
         {
             if (!double.IsFinite(bpm) || bpm < 1.0 || bpm > float.MaxValue)
                 throw new InvalidOperationException("A generated pattern BPM is outside the chart's numeric range.");
+            if (tick == outputStartTick && reusedStartTempoEvent is not null)
+            {
+                reusedStartTempoEvent.Value = (float)bpm;
+                createdTempoEvents[tick] = reusedStartTempoEvent;
+                if (tick == 0)
+                {
+                    _chart.InitialTempo = bpm;
+                    foreach (var tickZeroTempo in _chart.Tracks.SelectMany(track => track.Events)
+                                 .Where(ev => ev.RawType == 3 && ev.Tick == 0))
+                        tickZeroTempo.Value = (float)bpm;
+                }
+                lastGeneratedBpm = bpm;
+                return;
+            }
             if (createdTempoEvents.TryGetValue(tick, out var existing))
             {
                 existing.Value = (float)bpm;
@@ -9788,8 +10391,16 @@ public sealed partial class Playfield
                 var slowBpm = slowTicks / ticksPerBeat * 60.0 / slowSeconds;
                 if (double.IsFinite(slowBpm) && slowBpm >= 1.0 && slowBpm < _editorPatternHighBpm)
                 {
-                    AddPatternTempo(fromTick, slowBpm);
-                    AddPatternTempo(fromTick + slowTicks, _editorPatternHighBpm);
+                    if (_editorPatternStartHigh)
+                    {
+                        AddPatternTempo(fromTick, _editorPatternHighBpm);
+                        AddPatternTempo(fromTick + highTicks, slowBpm);
+                    }
+                    else
+                    {
+                        AddPatternTempo(fromTick, slowBpm);
+                        AddPatternTempo(fromTick + slowTicks, _editorPatternHighBpm);
+                    }
                     highestGeneratedBpm = Math.Max(highestGeneratedBpm, _editorPatternHighBpm);
                     return;
                 }
@@ -9922,6 +10533,10 @@ public sealed partial class Playfield
         AddPatternMetadata(31, unchecked((uint)sourceOriginTick) & 0xFFFF);
         AddPatternMetadata(32, unchecked((uint)sourceOriginTick) >> 16);
         AddPatternMetadata(33, _editorPatternIncludeHoldEnds ? 1u : 0u);
+        AddPatternMetadata(34, _editorPatternStartHigh ? 1u : 0u);
+        AddPatternMetadata(35, restoreBpmBits & 0xFFFF);
+        AddPatternMetadata(36, restoreBpmBits >> 16);
+        AddPatternMetadata(37, startTempoWasExisting ? 1u : 0u);
 
         RebuildChartTempoEventsFromTracks();
         if (_editorAutoAdjustBpm && timelinePoints.Count > 0)
@@ -9969,7 +10584,10 @@ public sealed partial class Playfield
         var autoLabel = _editorAutoAdjustBpm
             ? "later event times auto-adjusted"
             : "later event ticks unchanged";
-        _statusMessage = $"Note-Driven { (editingGroup is null ? "generated" : "updated") }: {spacingLabel} spacing, {FormatEditorBeatFraction(_editorPatternGapBeats)} gap, {_editorPatternHighBpm:0.##} BPM for {_editorPatternHighTimeBeats:0.####} beats{overflowLabel}; ticks {outputStartTick}–{mappedEndTick}; hit times preserved inside the selected range; {autoLabel}.";
+        var cleanupLabel = staleGroups.Count > 0 || orphanedMetadata.Count > 0
+            ? $" Recovered {staleGroups.Count} stale generator marker(s) and {orphanedMetadata.Count} orphaned metadata record(s)."
+            : string.Empty;
+        _statusMessage = $"Note-Driven { (editingGroup is null ? "generated" : "updated") }: {spacingLabel} spacing, {FormatEditorBeatFraction(_editorPatternGapBeats)} gap, {_editorPatternHighBpm:0.##} BPM for {_editorPatternHighTimeBeats:0.####} beats{overflowLabel}; ticks {outputStartTick}–{mappedEndTick}; hit times preserved inside the selected range; {autoLabel}.{cleanupLabel}";
     }
 
     private void GenerateEditorStutter()
@@ -9995,11 +10613,20 @@ public sealed partial class Playfield
             return;
         }
 
+        var allExistingGroups = GetEditorStutterGroups();
+        var staleGroups = FindEditorStaleStutterGroups(allExistingGroups);
+        var staleGroupSet = staleGroups.ToHashSet();
+        var retainedGroups = allExistingGroups.Where(group => !staleGroupSet.Contains(group)).ToList();
+        var orphanedMetadata = FindEditorOrphanedStutterMetadataEvents(retainedGroups);
+        var staleEndingBackups = GetEditorStaleGroupEndingBackups(staleGroups, retainedGroups);
+        var staleCleanupEvents = staleGroups.Concat(orphanedMetadata).Concat(staleEndingBackups.Remove).ToHashSet();
+
         var editingGroup = _editorStutterEditingGroup;
-        if (editingGroup is not null && !GetEditorStutterGroups().Contains(editingGroup))
+        if (editingGroup is not null && (!allExistingGroups.Contains(editingGroup) || staleGroupSet.Contains(editingGroup)))
         {
             editingGroup = null;
             _editorStutterEditingGroup = null;
+            _editorSelectedTempoEvent = null;
         }
         if (editingGroup is not null && editingGroup.Attr == 20)
         {
@@ -10048,7 +10675,7 @@ public sealed partial class Playfield
         var oldGroupTempoSet = oldGroupTempoEvents.ToHashSet();
         var oldGroupRampMetadataEvents = editingGroup is null
             ? new List<ChartEvent>()
-            : GetEditorRampMetadataEvents(editingGroup).ToList();
+            : GetEditorStutterMetadataEvents(editingGroup).ToList();
 
         // When editing within the old group, use its stored restore BPM as the
         // normal speed. If the group is moved outside its old range, use the BPM
@@ -10195,7 +10822,7 @@ public sealed partial class Playfield
             return;
         }
 
-        var otherGroups = GetEditorStutterGroups().Where(group => !ReferenceEquals(group, editingGroup)).ToList();
+        var otherGroups = retainedGroups.Where(group => !ReferenceEquals(group, editingGroup)).ToList();
         // Treat group ranges as half-open for overlap checks: a group may start at
         // another group's end, or end at another group's start, without overlapping.
         var overlappingGroup = otherGroups.FirstOrDefault(group =>
@@ -10230,12 +10857,40 @@ public sealed partial class Playfield
             : GetEditorStutterTempoEvents(groupStartingAtNewEnd).FirstOrDefault(ev => ev.Tick == endTick);
 
         var allTempoEvents = _chart.Tracks.SelectMany(track => track.Events)
-            .Where(ev => ev.RawType == 3).Distinct().ToList();
+            .Where(ev => ev.RawType == 3).Concat(staleEndingBackups.Promote)
+            .Distinct().ToList();
+        var oldGroupStartTempoEvent = editingGroup is null
+            ? null
+            : oldGroupTempoEvents.LastOrDefault(ev => ev.Tick == editingGroup.Tick && ev.RawType == 3);
+        var oldGroupStartWasReused = editingGroup is not null && EditorStutterStartTempoWasReused(editingGroup);
+        var reuseOldGroupStart = editingGroup is not null && startTick == editingGroup.Tick
+            ? oldGroupStartTempoEvent
+            : null;
+        var existingIndependentStartTempo = startTick > 0 && groupEndingAtNewStart is null
+            ? allTempoEvents.Where(ev => ev.Tick == startTick && !oldGroupTempoSet.Contains(ev))
+                .OrderBy(ev => ev.EventIndex).LastOrDefault()
+            : null;
+        var reusedStartTempoEvent = reuseOldGroupStart ?? existingIndependentStartTempo;
+        var startTempoWasExisting = reuseOldGroupStart is not null
+            ? oldGroupStartWasReused
+            : existingIndependentStartTempo is not null;
+
+        // Moving an old group away from a manually-authored starting BPM restores
+        // that marker at its old tick; it must not be deleted with the old profile.
+        if (editingGroup is not null && startTick != editingGroup.Tick &&
+            oldGroupStartTempoEvent is not null && oldGroupStartWasReused)
+        {
+            oldGroupStartTempoEvent.Value = (float)oldGroupBaseBpm;
+            oldGroupTempoEvents.Remove(oldGroupStartTempoEvent);
+            oldGroupTempoSet.Remove(oldGroupStartTempoEvent);
+        }
+
         var conflictingTempo = allTempoEvents.FirstOrDefault(ev =>
             ev.Tick >= startTick && ev.Tick <= endTick &&
             !(startTick == 0 && ev.Tick == 0) && !oldGroupTempoSet.Contains(ev) &&
             !ReferenceEquals(ev, existingTempoAtStartBoundary) &&
-            !ReferenceEquals(ev, groupStartingTempoAtNewEnd));
+            !ReferenceEquals(ev, groupStartingTempoAtNewEnd) &&
+            !ReferenceEquals(ev, reusedStartTempoEvent));
         if (conflictingTempo is not null)
         {
             _statusMessage = $"Generator not applied: an existing tempo change is at tick {conflictingTempo.Tick} in the requested range. Move it or edit that group first.";
@@ -10243,6 +10898,8 @@ public sealed partial class Playfield
         }
 
         var undoSnapshot = CaptureEditorChartSnapshot();
+        ApplyEditorStaleStutterCleanup(
+            staleGroups, orphanedMetadata, staleEndingBackups.Promote, staleEndingBackups.Remove);
 
         // When this group starts at an existing group's end, preserve that prior
         // ending BPM in type 30 and let the new group's start tempo own the shared tick.
@@ -10272,7 +10929,7 @@ public sealed partial class Playfield
             fixedBoundaryEvents.Add(boundaryGroup);
             foreach (var tempoEvent in GetEditorStutterTempoEvents(boundaryGroup))
                 fixedBoundaryEvents.Add(tempoEvent);
-            foreach (var metadataEvent in GetEditorRampMetadataEvents(boundaryGroup))
+            foreach (var metadataEvent in GetEditorStutterMetadataEvents(boundaryGroup))
                 fixedBoundaryEvents.Add(metadataEvent);
             var hiddenEnd = FindEditorDisabledTempoEndingEvent(boundaryGroup);
             if (hiddenEnd is not null)
@@ -10292,6 +10949,7 @@ public sealed partial class Playfield
                 .Where(point => !oldGroupTempoSet.Contains(point.Event) &&
                     !oldGroupRampMetadataEvents.Contains(point.Event) &&
                     !fixedBoundaryEvents.Contains(point.Event) &&
+                    !staleCleanupEvents.Contains(point.Event) &&
                     !ReferenceEquals(point.Event, existingTempoAtStartBoundary))
                 .ToList()
             : new List<EditorTimelinePoint>();
@@ -10308,8 +10966,8 @@ public sealed partial class Playfield
 
         foreach (var oldTempoEvent in oldGroupTempoEvents)
         {
-            if (oldTempoEvent.Tick == 0)
-                continue; // The baseline point is reused below when the effect starts at 0.
+            if (oldTempoEvent.Tick == 0 || ReferenceEquals(oldTempoEvent, reusedStartTempoEvent))
+                continue; // Keep tick zero or the selected start marker as the group's start point.
             foreach (var track in _chart.Tracks)
                 track.Events.Remove(oldTempoEvent);
             _chart.Events.Remove(oldTempoEvent);
@@ -10340,6 +10998,13 @@ public sealed partial class Playfield
         var createdStutterTempoEvents = new List<ChartEvent>();
         ChartEvent AddTempoEvent(int tick, double bpm)
         {
+            if (tick == startTick && reusedStartTempoEvent is not null)
+            {
+                reusedStartTempoEvent.Value = (float)bpm;
+                if (!createdStutterTempoEvents.Contains(reusedStartTempoEvent))
+                    createdStutterTempoEvents.Add(reusedStartTempoEvent);
+                return reusedStartTempoEvent;
+            }
             var nextEventIndex = tempoTrack.Events.Count == 0 ? 0 : tempoTrack.Events.Max(ev => ev.EventIndex) + 1;
             var tempoEvent = new ChartEvent
             {
@@ -10361,6 +11026,8 @@ public sealed partial class Playfield
         {
             foreach (var tempoEvent in createdStutterTempoEvents)
             {
+                if (ReferenceEquals(tempoEvent, reusedStartTempoEvent))
+                    continue;
                 foreach (var track in _chart.Tracks)
                     track.Events.Remove(tempoEvent);
                 _chart.Events.Remove(tempoEvent);
@@ -10508,11 +11175,11 @@ public sealed partial class Playfield
         }
         else
         {
-            var groupTrack = _chart.FindTrack(30);
-            if (groupTrack is null)
+            var newGroupTrack = _chart.FindTrack(30);
+            if (newGroupTrack is null)
             {
-                groupTrack = new ChartTrack { TrackIndex = 30 };
-                _chart.Tracks.Add(groupTrack);
+                newGroupTrack = new ChartTrack { TrackIndex = 30 };
+                _chart.Tracks.Add(newGroupTrack);
             }
             groupEvent = new ChartEvent
             {
@@ -10523,10 +11190,10 @@ public sealed partial class Playfield
                 TypeIndex = -1,
                 Duration = durationTicks,
                 NoteType = NoteType.Single,
-                EventIndex = groupTrack.Events.Count == 0 ? 0 : groupTrack.Events.Max(ev => ev.EventIndex) + 1,
+                EventIndex = newGroupTrack.Events.Count == 0 ? 0 : newGroupTrack.Events.Max(ev => ev.EventIndex) + 1,
                 Kind = "Note"
             };
-            groupTrack.Events.Add(groupEvent);
+            newGroupTrack.Events.Add(groupEvent);
             _chart.Events.Add(groupEvent);
         }
 
@@ -10648,42 +11315,45 @@ public sealed partial class Playfield
         groupEvent.Attr = _editorStutterRamp ? 3 : _editorStutterAlternate ? 2 : 1;
         _editorStutterEndTick = endTick;
 
+        var groupTrack = _chart.FindTrack(30);
+        if (groupTrack is null)
+        {
+            groupTrack = new ChartTrack { TrackIndex = 30 };
+            _chart.Tracks.Add(groupTrack);
+        }
+        int AddRampMetadata(int attr, uint storedValue)
+        {
+            var nextEventIndex = groupTrack.Events.Count == 0 ? 0 : groupTrack.Events.Max(ev => ev.EventIndex) + 1;
+            var metadata = new ChartEvent
+            {
+                Tick = startTick,
+                Track = 30,
+                Attr = attr,
+                RawType = 1,
+                TypeIndex = -1,
+                EventIndex = nextEventIndex,
+                Duration = 1,
+                Velocity = (int)((storedValue >> 8) & 0xFF),
+                Pan = (int)(storedValue & 0xFF),
+                NoteType = NoteType.Single,
+                Kind = "Note"
+            };
+            groupTrack.Events.Add(metadata);
+            _chart.Events.Add(metadata);
+            return nextEventIndex;
+        }
+
         if (_editorStutterRamp)
         {
-            var groupTrack = _chart.FindTrack(30);
-            if (groupTrack is null)
-            {
-                groupTrack = new ChartTrack { TrackIndex = 30 };
-                _chart.Tracks.Add(groupTrack);
-            }
-            int AddRampMetadata(int attr, int storedValue)
-            {
-                var nextEventIndex = groupTrack.Events.Count == 0 ? 0 : groupTrack.Events.Max(ev => ev.EventIndex) + 1;
-                var safeValue = Math.Clamp(storedValue, 0, ushort.MaxValue);
-                var metadata = new ChartEvent
-                {
-                    Tick = startTick,
-                    Track = 30,
-                    Attr = attr,
-                    RawType = 1,
-                    TypeIndex = -1,
-                    EventIndex = nextEventIndex,
-                    Duration = 1,
-                    Velocity = (safeValue >> 8) & 0xFF,
-                    Pan = safeValue & 0xFF,
-                    NoteType = NoteType.Single,
-                    Kind = "Note"
-                };
-                groupTrack.Events.Add(metadata);
-                _chart.Events.Add(metadata);
-                return nextEventIndex;
-            }
-
-            AddRampMetadata(6, _editorRampResolutionIndex);
-            var restoreBits = unchecked((uint)BitConverter.SingleToInt32Bits((float)restoreBpm));
-            AddRampMetadata(7, (int)(restoreBits & 0xFFFF));
-            AddRampMetadata(8, (int)(restoreBits >> 16));
+            AddRampMetadata(6, (uint)_editorRampResolutionIndex);
+            var rampRestoreBits = unchecked((uint)BitConverter.SingleToInt32Bits((float)restoreBpm));
+            AddRampMetadata(7, rampRestoreBits & 0xFFFF);
+            AddRampMetadata(8, rampRestoreBits >> 16);
         }
+        var originalStartBpmBits = unchecked((uint)BitConverter.SingleToInt32Bits((float)restoreBpm));
+        AddRampMetadata(10, originalStartBpmBits & 0xFFFF);
+        AddRampMetadata(11, originalStartBpmBits >> 16);
+        AddRampMetadata(12, startTempoWasExisting ? 1u : 0u);
 
         RebuildChartTempoEventsFromTracks();
         CommitEditorUndoSnapshot(undoSnapshot);
@@ -10718,9 +11388,12 @@ public sealed partial class Playfield
                     ? "ramp length and later event times auto-adjusted"
                     : "later events and end tick auto-adjusted"
             : "later event ticks unchanged";
+        var cleanupLabel = staleGroups.Count > 0 || orphanedMetadata.Count > 0
+            ? $" Recovered {staleGroups.Count} stale generator marker(s) and {orphanedMetadata.Count} orphaned metadata record(s)."
+            : string.Empty;
         if (_editorStutterRamp)
         {
-            _statusMessage = $"Ramp {action}: {generatedFastBpm:0.##}→{generatedSlowBpm:0.##} BPM, linear, ticks {startTick}–{endTick}; {autoLabel}.";
+            _statusMessage = $"Ramp {action}: {generatedFastBpm:0.##}→{generatedSlowBpm:0.##} BPM, linear, ticks {startTick}–{endTick}; {autoLabel}.{cleanupLabel}";
         }
         else
         {
@@ -10730,7 +11403,7 @@ public sealed partial class Playfield
             var timingDescription = _editorStutterBalanced
                 ? $"Balanced BPMs {generatedFastBpm:0.##}/{generatedSlowBpm:0.##}"
                 : $"Free BPMs {generatedFastBpm:0.##}/{generatedSlowBpm:0.##}";
-            _statusMessage = $"Stutter {action}: {patternDescription}, ticks {startTick}–{endTick}; {timingDescription}; {autoLabel}.";
+            _statusMessage = $"Stutter {action}: {patternDescription}, ticks {startTick}–{endTick}; {timingDescription}; {autoLabel}.{cleanupLabel}";
         }
     }
 
@@ -10768,11 +11441,26 @@ public sealed partial class Playfield
             return (int)Math.Clamp(Math.Round(sourceTick, MidpointRounding.AwayFromZero), 0.0, int.MaxValue);
         }
 
-        var patternNotes = _chart.Tracks.SelectMany(track => track.Events).Distinct()
+        var allPlayableNotes = _chart.Tracks.SelectMany(track => track.Events).Distinct()
             .Where(ev => ev.RawType == 1 && ev.Kind == "Note" && ev.Track is >= 0 and <= 15 &&
-                ev.NoteType != NoteType.End && ev.Tick >= startTick && ev.Tick <= endTick)
+                ev.NoteType != NoteType.End)
+            .ToList();
+        var patternNotes = allPlayableNotes
+            .Where(ev => ev.Tick >= startTick && ev.Tick <= endTick)
             .ToList();
         var patternNoteSet = patternNotes.ToHashSet();
+        // Hold heads outside the generated range are intentionally left at their
+        // original ticks, but their endpoints may have been remapped when
+        // INCLUDE HOLD-END was enabled. Remember those endpoints so deleting the
+        // group restores the original hold duration as well as the in-range notes.
+        var linkEvents = _chart.Links
+            .SelectMany(link => new[] { link.Head, link.Tail })
+            .ToHashSet();
+        var crossingHoldEnds = allPlayableNotes
+            .Where(ev => ev.Tick < startTick && ev.Duration > 6 && !linkEvents.Contains(ev))
+            .Select(ev => (Event: ev, EndTick: GetEditorNoteHitEndTick(ev)))
+            .Where(item => item.EndTick >= startTick && item.EndTick <= endTick && item.EndTick > item.Event.Tick)
+            .ToList();
         var groupTempoEvents = GetEditorStutterTempoEvents(group, includeEnd: true).ToList();
         var groupTempoSet = groupTempoEvents.ToHashSet();
         var metadataEvents = GetEditorPatternMetadataEvents(group);
@@ -10788,11 +11476,7 @@ public sealed partial class Playfield
             .Where(candidate => !ReferenceEquals(candidate, group) && candidate.Tick >= endTick)
             .Select(candidate => (
                 Group: candidate,
-                Metadata: candidate.Attr == 20
-                    ? GetEditorPatternMetadataEvents(candidate)
-                    : candidate.Attr == 3
-                        ? GetEditorRampMetadataEvents(candidate)
-                        : new List<ChartEvent>()))
+                Metadata: GetEditorStutterMetadataEvents(candidate)))
             .ToList();
 
         var timelinePoints = _editorAutoAdjustBpm
@@ -10820,6 +11504,12 @@ public sealed partial class Playfield
                      .Where(ev => ev.RawType == 1 && ev.Kind == "Note" && ev.Track is >= 0 and <= 15 &&
                          ev.NoteType == NoteType.End && ev.Tick >= startTick && ev.Tick <= endTick))
             endEvent.Tick = RestoreSourceTick(endEvent.Tick);
+        foreach (var hold in crossingHoldEnds)
+        {
+            var restoredEndTick = RestoreSourceTick(hold.EndTick);
+            if (restoredEndTick > hold.Event.Tick)
+                hold.Event.Duration = Math.Max(1, restoredEndTick - hold.Event.Tick);
+        }
 
         var presentEvents = _chart.Tracks.SelectMany(track => track.Events).ToHashSet();
         foreach (var link in _chart.Links)
@@ -10828,9 +11518,10 @@ public sealed partial class Playfield
                 link.Head.Duration = Math.Max(6, link.Tail.Tick - link.Head.Tick);
         }
 
+        var preserveExistingStartTempo = EditorStutterStartTempoWasReused(group);
         foreach (var tempoEvent in groupTempoEvents)
         {
-            if (tempoEvent.Tick == 0)
+            if (tempoEvent.Tick == 0 || (preserveExistingStartTempo && tempoEvent.Tick == startTick))
             {
                 tempoEvent.Value = (float)baseBpm;
                 continue;
@@ -10936,7 +11627,7 @@ public sealed partial class Playfield
             fixedBoundaryEvents.Add(neighboringGroup);
             foreach (var tempoEvent in GetEditorStutterTempoEvents(neighboringGroup))
                 fixedBoundaryEvents.Add(tempoEvent);
-            foreach (var metadataEvent in GetEditorRampMetadataEvents(neighboringGroup))
+            foreach (var metadataEvent in GetEditorStutterMetadataEvents(neighboringGroup))
                 fixedBoundaryEvents.Add(metadataEvent);
             var hiddenEnd = FindEditorDisabledTempoEndingEvent(neighboringGroup);
             if (hiddenEnd is not null)
@@ -10949,9 +11640,10 @@ public sealed partial class Playfield
             : new List<EditorTimelinePoint>();
         var undoSnapshot = CaptureEditorChartSnapshot();
 
+        var preserveExistingStartTempo = EditorStutterStartTempoWasReused(group);
         foreach (var tempoEvent in groupTempoEvents)
         {
-            if (tempoEvent.Tick == 0)
+            if (tempoEvent.Tick == 0 || (preserveExistingStartTempo && tempoEvent.Tick == startTick))
             {
                 tempoEvent.Value = (float)baseBpm;
                 continue;
@@ -11093,8 +11785,8 @@ public sealed partial class Playfield
         var removedSet = tempoChanges.ToHashSet();
         removedSet.UnionWith(disabledTempoBackups);
         removedSet.UnionWith(stutterGroups);
-        foreach (var rampGroup in stutterGroups.Where(group => group.Attr == 3))
-            removedSet.UnionWith(GetEditorRampMetadataEvents(rampGroup));
+        foreach (var stutterGroup in stutterGroups.Where(group => group.Attr is 1 or 2 or 3))
+            removedSet.UnionWith(GetEditorRampMetadataEvents(stutterGroup));
         foreach (var patternGroup in stutterGroups.Where(group => group.Attr == 20))
             removedSet.UnionWith(GetEditorPatternMetadataEvents(patternGroup));
         var linkEdges = _chart.Links
@@ -15291,6 +15983,11 @@ public sealed partial class Playfield
         _pauseSkinRuntime.Dispose();
         _resultSkinRuntime.Dispose();
         _chartEditorInterfaceRuntime.Dispose();
+        foreach (var temporaryVideoPath in _songBackgroundVideoTemporaryPaths.ToArray())
+        {
+            try { if (File.Exists(temporaryVideoPath)) File.Delete(temporaryVideoPath); } catch { }
+        }
+        _songBackgroundVideoTemporaryPaths.Clear();
 #if DEBUG
         _debugProcess.Dispose();
 #endif
