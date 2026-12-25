@@ -12,9 +12,9 @@ internal static class ExternalDependencyPrompts
         var promptResult = Game1.ShowFfmpegPrompt(operation);
 
 #if TSC_PUBLISH
-        const string searchHelp = "Place ffmpeg.exe in the published app's tools folder or beside TSC.exe, or put the FFmpeg Essentials archive at tools/ffmpeg.7z. TSC extracts ffmpeg.exe from that archive automatically. You can also set FFMPEG_PATH or add FFmpeg to PATH.";
+        const string searchHelp = "Place ffmpeg.exe and ffprobe.exe in the published app's tools folder or beside TSC.exe, or put the FFmpeg Essentials archive at tools/ffmpeg.7z. TSC extracts both executables from that archive automatically. You can also set FFMPEG_PATH or add FFmpeg to PATH.";
 #else
-        const string searchHelp = "Place ffmpeg.exe in the app's tools folder or project root tools folder, or put the FFmpeg Essentials archive at tools/ffmpeg.7z. TSC extracts ffmpeg.exe from that archive automatically. You can also set FFMPEG_PATH or add FFmpeg to PATH.";
+        const string searchHelp = "Place ffmpeg.exe and ffprobe.exe in the app's tools folder or project root tools folder, or put the FFmpeg Essentials archive at tools/ffmpeg.7z. TSC extracts both executables from that archive automatically. You can also set FFMPEG_PATH or add FFmpeg to PATH.";
 #endif
         var message = promptResult.Installed
             ? "FFmpeg was downloaded and installed to the app's tools folder. Retry the action to use it."

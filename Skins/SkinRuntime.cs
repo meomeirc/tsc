@@ -1654,17 +1654,23 @@ public sealed class SkinAssetHandle
     private readonly Texture2D _texture;
     private readonly SkinVideoPlayer? _videoPlayer;
 
+    // Legacy texture consumers receive an ordinary RGB texture. For any optimized
+    // video path this lazily enables a compatibility upload; normal SpriteBatch
+    // sprite commands use DrawTexture + the YUV shader instead.
     internal Texture2D Texture => _videoPlayer?.Texture ?? _texture;
+    internal Texture2D DrawTexture => _videoPlayer?.PrimaryTexture ?? _texture;
+    internal bool UsesYuvVideo => _videoPlayer?.UsesYuvOutput == true;
+    internal Effect? PrepareYuvSpriteEffect() => _videoPlayer?.PrepareYuvSpriteEffect();
     internal string FullPath { get; }
 
     public string path { get; }
     public bool is_video => _videoPlayer is not null;
 
     // Lowercase properties are exposed to Lua; uppercase aliases are used by C# rendering code.
-    public int width => Texture.Width;
-    public int height => Texture.Height;
-    public int Width => Texture.Width;
-    public int Height => Texture.Height;
+    public int width => _videoPlayer?.Width ?? _texture.Width;
+    public int height => _videoPlayer?.Height ?? _texture.Height;
+    public int Width => _videoPlayer?.Width ?? _texture.Width;
+    public int Height => _videoPlayer?.Height ?? _texture.Height;
 
     internal SkinAssetHandle(Texture2D texture, string fullPath, string relativePath)
     {
@@ -1675,7 +1681,7 @@ public sealed class SkinAssetHandle
 
     internal SkinAssetHandle(SkinVideoPlayer videoPlayer, string fullPath, string relativePath)
     {
-        _texture = videoPlayer.Texture;
+        _texture = videoPlayer.PrimaryTexture;
         _videoPlayer = videoPlayer;
         FullPath = fullPath;
         path = relativePath.Replace(Path.DirectorySeparatorChar, '/');
@@ -7357,6 +7363,76 @@ public sealed class SkinRuntime : IDisposable
                     continue;
                 }
 
+                if (command.Kind == SkinDrawCommandKind.Sprite && command.Asset is { UsesYuvVideo: true } yuvAsset)
+                {
+                    var videoEffect = yuvAsset.PrepareYuvSpriteEffect();
+                    if (videoEffect is null)
+                    {
+                        // A missing effect (for example after an unusual device
+                        // reset) activates the compatibility RGB upload before the
+                        // ordinary SpriteBatch path uses the asset.
+                        _ = yuvAsset.Texture;
+                    }
+                    else
+                    {
+                        var fill = Math.Clamp(command.Fill, 0f, 1f);
+                        if (fill <= 0f)
+                            continue;
+
+                        if (batchOpen)
+                        {
+                            spriteBatch.End();
+                            batchOpen = false;
+                            currentBlend = null;
+                            currentSampler = null;
+                            currentScissor = null;
+                        }
+
+                        _graphics.ScissorRectangle = commandScissor ?? originalScissor;
+                        spriteBatch.Begin(
+                            samplerState: sampler,
+                            blendState: blend,
+                            rasterizerState: commandScissor.HasValue ? _uiScissorRasterizerState : null,
+                            effect: videoEffect);
+                        if (command.NineSlice is not null)
+                        {
+                            DrawSkinNineSliceForSpriteBatch(spriteBatch, command, fill);
+                        }
+                        else
+                        {
+                            // The YUV Alpha8 atlas is taller than the visible video. Restrict
+                            // SpriteBatch sampling to the top Y/video rectangle; the effect
+                            // maps U and V from the compact chroma region below it.
+                            XnaRectangle? source = new XnaRectangle(0, 0, yuvAsset.Width, yuvAsset.Height);
+                            if (fill < 0.9999f)
+                                source = new XnaRectangle(0, 0,
+                                    Math.Max(1, (int)MathF.Round(yuvAsset.Width * fill)), yuvAsset.Height);
+                            else if (command.CropCover && command.Size.X > 0f && command.Size.Y > 0f)
+                                source = CalculateCoverSourceRect(
+                                    yuvAsset.Width, yuvAsset.Height,
+                                    Math.Max(1, (int)MathF.Round(command.Size.X)),
+                                    Math.Max(1, (int)MathF.Round(command.Size.Y)));
+
+                            var origin = new Vector2(
+                                (source?.Width ?? yuvAsset.Width) * command.Anchor.X,
+                                (source?.Height ?? yuvAsset.Height) * command.Anchor.Y);
+                            spriteBatch.Draw(
+                                yuvAsset.DrawTexture,
+                                command.Position,
+                                source,
+                                command.Color * command.Alpha,
+                                command.Rotation,
+                                origin,
+                                command.Scale,
+                                command.SpriteEffects,
+                                0f);
+                        }
+                        spriteBatch.End();
+                        _graphics.ScissorRectangle = originalScissor;
+                        continue;
+                    }
+                }
+
                 EnsureBatch(blend, sampler, commandScissor);
 
                 switch (command.Kind)
@@ -7394,7 +7470,7 @@ public sealed class SkinRuntime : IDisposable
                             (source?.Width ?? asset.Width) * command.Anchor.X,
                             (source?.Height ?? asset.Height) * command.Anchor.Y);
                         spriteBatch.Draw(
-                            asset.Texture,
+                            asset.DrawTexture,
                             command.Position,
                             source,
                             command.Color * command.Alpha,
@@ -10251,8 +10327,9 @@ public sealed class SkinRuntime : IDisposable
         var topLeft = command.Position - new Vector2(totalWidth * command.Anchor.X, totalHeight * command.Anchor.Y);
         var tint = command.Color * command.Alpha;
 
+        var drawTexture = asset.DrawTexture;
         void draw(Vector2 pos, XnaRectangle source, Vector2 scale)
-            => spriteBatch.Draw(asset.Texture, pos, source, tint, command.Rotation, Vector2.Zero, scale, command.SpriteEffects, 0f);
+            => spriteBatch.Draw(drawTexture, pos, source, tint, command.Rotation, Vector2.Zero, scale, command.SpriteEffects, 0f);
 
         var sx = Math.Max(0.0001f, command.Scale.X);
         var sy = Math.Max(0.0001f, command.Scale.Y);
@@ -10459,7 +10536,7 @@ public sealed class SkinRuntime : IDisposable
             var asset = _assets.Load(requested, skinOnly, selectedSkinOnly);
             if (asset is null)
             {
-                WriteLog($"[skin] asset not found: {requested}");
+                WriteLog($"[skin] asset unavailable or not found: {requested}");
                 var extension = Path.GetExtension(requested);
                 if (extension.Equals(".png", StringComparison.OrdinalIgnoreCase) ||
                     extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
@@ -15454,9 +15531,9 @@ public sealed class SkinRuntime : IDisposable
         {
             if (asset is null)
                 return SubmitQuad3D(asset, options);
-            var aspect = asset.Texture.Height <= 0
+            var aspect = asset.Height <= 0
                 ? 1f
-                : asset.Texture.Width / (float)asset.Texture.Height;
+                : asset.Width / (float)asset.Height;
             height = width / Math.Max(0.0001f, aspect);
         }
 
@@ -15663,9 +15740,9 @@ public sealed class SkinRuntime : IDisposable
             else if (widthValue.Type == DataType.Table && widthValue.Table is not null)
             {
                 var widthTable = widthValue.Table;
-                var aspect = asset is null || asset.Texture.Height <= 0
+                var aspect = asset is null || asset.Height <= 0
                     ? 1f
-                    : asset.Texture.Width / (float)asset.Texture.Height;
+                    : asset.Width / (float)asset.Height;
                 var derivedWidth = height > 0f
                     ? height * aspect
                     : 0f;
@@ -15710,9 +15787,9 @@ public sealed class SkinRuntime : IDisposable
                     throw new ScriptRuntimeException(
                         "draw.quad3d with asset=nil requires both width and height");
 
-                var aspect = asset.Texture.Height <= 0
+                var aspect = asset.Height <= 0
                     ? 1f
-                    : asset.Texture.Width / (float)asset.Texture.Height;
+                    : asset.Width / (float)asset.Height;
                 height = width / Math.Max(0.0001f, aspect);
             }
             else if (quadWidth is null && height > 0f && width <= 0f)
@@ -15721,9 +15798,9 @@ public sealed class SkinRuntime : IDisposable
                     throw new ScriptRuntimeException(
                         "draw.quad3d with asset=nil requires both width and height");
 
-                var aspect = asset.Texture.Height <= 0
+                var aspect = asset.Height <= 0
                     ? 1f
-                    : asset.Texture.Width / (float)asset.Texture.Height;
+                    : asset.Width / (float)asset.Height;
                 width = height * aspect;
             }
 

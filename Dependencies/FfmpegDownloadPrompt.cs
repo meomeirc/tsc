@@ -11,22 +11,24 @@ internal readonly record struct FfmpegDownloadPromptResult(bool Installed, strin
 
 /// <summary>
 /// Offers an optional, one-click install of the compact FFmpeg Essentials build.
-/// Only ffmpeg.exe is extracted into the install-root tools folder.
+/// ffmpeg.exe and its companion ffprobe.exe are extracted into the install-root tools folder.
 /// </summary>
 internal static class FfmpegDownloadPrompt
 {
     private const string DownloadPageUrl = "https://www.gyan.dev/ffmpeg/builds/";
     private const string ArchiveUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z";
 
-    public static FfmpegDownloadPromptResult Show(string operation, IWin32Window? owner = null)
+    public static FfmpegDownloadPromptResult Show(
+        string operation, IWin32Window? owner = null, bool ffprobeRequired = false)
     {
         if (!OperatingSystem.IsWindows())
             return new FfmpegDownloadPromptResult(false);
 
         var destination = UserDataPaths.GetPath("tools", "ffmpeg.exe");
+        var probeDestination = UserDataPaths.GetPath("tools", "ffprobe.exe");
         using var prompt = new Form
         {
-            Text = "FFmpeg not found",
+            Text = ffprobeRequired ? "FFprobe not found" : "FFmpeg not found",
             StartPosition = FormStartPosition.CenterScreen,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             ClientSize = new Size(590, 260),
@@ -43,10 +45,13 @@ internal static class FfmpegDownloadPrompt
             Width = 554,
             Height = 174,
             AutoSize = false,
-            Text = $"TSC needs FFmpeg to {operation}, but it could not find ffmpeg.exe.\r\n\r\n" +
+            Text = (ffprobeRequired
+                       ? $"TSC needs ffprobe.exe to {operation}, but it could not find it.\r\n\r\n"
+                       : $"TSC needs FFmpeg to {operation}, but it could not find ffmpeg.exe.\r\n\r\n") +
                    "TSC can download the compact FFmpeg Essentials build (about 34 MB) from Gyan.dev. " +
-                   "The download is checked against its SHA-256 checksum, and only ffmpeg.exe is extracted.\r\n\r\n" +
-                   $"Install location:\r\n{destination}",
+                   "The download is checked against its SHA-256 checksum. TSC extracts both ffmpeg.exe and " +
+                   "ffprobe.exe so video conversion and source frame-rate detection use matching tools.\r\n\r\n" +
+                   $"Install locations:\r\n{destination}\r\n{probeDestination}",
             TextAlign = ContentAlignment.MiddleLeft
         };
         var downloadButton = new Button
@@ -282,7 +287,9 @@ internal static class FfmpegDownloadPrompt
         var archivePath = Path.Combine(Path.GetTempPath(), $"tsc-ffmpeg-{Guid.NewGuid():N}.7z");
         var toolsDirectory = UserDataPaths.GetPath("tools");
         var temporaryExecutable = Path.Combine(toolsDirectory, $"ffmpeg-{Guid.NewGuid():N}.tmp");
+        var temporaryProbe = Path.Combine(toolsDirectory, $"ffprobe-{Guid.NewGuid():N}.tmp");
         var destination = Path.Combine(toolsDirectory, "ffmpeg.exe");
+        var probeDestination = Path.Combine(toolsDirectory, "ffprobe.exe");
 
         try
         {
@@ -363,48 +370,61 @@ internal static class FfmpegDownloadPrompt
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            progress.Report(new FfmpegDownloadProgress("Extracting ffmpeg.exe...", 80, true));
+            progress.Report(new FfmpegDownloadProgress("Extracting FFmpeg tools...", 80, true));
             Directory.CreateDirectory(toolsDirectory);
-            await ExtractFfmpegExecutableAsync(archivePath, temporaryExecutable, cancellationToken).ConfigureAwait(false);
+            await ExtractFfmpegExecutablesAsync(archivePath, temporaryExecutable, temporaryProbe, cancellationToken).ConfigureAwait(false);
 
             var extractedLength = new FileInfo(temporaryExecutable).Length;
-            if (extractedLength < 5L * 1024 * 1024)
+            if (extractedLength < 5L * 1024 * 1024 || extractedLength > 512L * 1024 * 1024)
                 throw new InvalidDataException("The downloaded archive did not contain a valid FFmpeg executable.");
+            var extractedProbeLength = new FileInfo(temporaryProbe).Length;
+            if (extractedProbeLength < 1L * 1024 * 1024 || extractedProbeLength > 512L * 1024 * 1024)
+                throw new InvalidDataException("The downloaded archive did not contain a valid FFprobe executable.");
 
             cancellationToken.ThrowIfCancellationRequested();
-            progress.Report(new FfmpegDownloadProgress("Installing ffmpeg.exe into the app's tools folder...", 96));
+            progress.Report(new FfmpegDownloadProgress("Installing ffmpeg.exe and ffprobe.exe into the app's tools folder...", 96));
             File.Move(temporaryExecutable, destination, overwrite: true);
-            progress.Report(new FfmpegDownloadProgress("FFmpeg installed successfully.", 100));
+            File.Move(temporaryProbe, probeDestination, overwrite: true);
+            Program.LogRuntime($"FFMPEG_TOOLS_INSTALLED ffmpeg={destination} ffprobe={probeDestination}");
+            progress.Report(new FfmpegDownloadProgress("FFmpeg and FFprobe installed successfully.", 100));
         }
         finally
         {
             TryDeleteFile(archivePath);
             TryDeleteFile(temporaryExecutable);
+            TryDeleteFile(temporaryProbe);
         }
     }
 
-    private static async Task ExtractFfmpegExecutableAsync(
+    private static async Task ExtractFfmpegExecutablesAsync(
         string archivePath,
-        string destinationPath,
+        string ffmpegDestinationPath,
+        string ffprobeDestinationPath,
         CancellationToken cancellationToken)
     {
         using var archive = SevenZipArchive.OpenArchive(archivePath);
-        var entry = archive.Entries.FirstOrDefault(candidate =>
-        {
-            // Archive entries may not have a key (for example, malformed or unusual entries).
-            // Check once into a local so nullable analysis also understands the guard below.
-            var key = candidate.Key;
-            return !candidate.IsDirectory &&
-                   !string.IsNullOrWhiteSpace(key) &&
-                   string.Equals(Path.GetFileName(key.Replace('\\', '/')), "ffmpeg.exe", StringComparison.OrdinalIgnoreCase);
-        });
-        if (entry is null)
-            throw new InvalidDataException("The FFmpeg archive did not contain ffmpeg.exe.");
 
-        await using var input = entry.OpenEntryStream();
-        await using var output = new FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        await input.CopyToAsync(output, 128 * 1024, cancellationToken).ConfigureAwait(false);
-        await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+        async Task ExtractEntryAsync(string executableName, string destinationPath)
+        {
+            var entry = archive.Entries.FirstOrDefault(candidate =>
+            {
+                // Archive entries may not have a key (for example, malformed or unusual entries).
+                var key = candidate.Key;
+                return !candidate.IsDirectory &&
+                       !string.IsNullOrWhiteSpace(key) &&
+                       string.Equals(Path.GetFileName(key.Replace('\\', '/')), executableName, StringComparison.OrdinalIgnoreCase);
+            });
+            if (entry is null)
+                throw new InvalidDataException($"The FFmpeg archive did not contain {executableName}.");
+
+            await using var input = entry.OpenEntryStream();
+            await using var output = new FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await input.CopyToAsync(output, 128 * 1024, cancellationToken).ConfigureAwait(false);
+            await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await ExtractEntryAsync("ffmpeg.exe", ffmpegDestinationPath).ConfigureAwait(false);
+        await ExtractEntryAsync("ffprobe.exe", ffprobeDestinationPath).ConfigureAwait(false);
     }
 
     private static string FormatBytes(long bytes)

@@ -90,6 +90,12 @@ public sealed partial class Playfield
     private string _editorBackgroundVideoImportFileName = string.Empty;
     private int _editorBackgroundVideoImportQuality = 65;
     private string _editorBackgroundVideoImportFormat = "webm";
+    private double _editorBackgroundVideoImportSourceFrameRate = 60.0;
+    private double _editorBackgroundVideoImportFrameRate = 60.0;
+    private int _editorBackgroundVideoImportSourceWidth = 1920;
+    private int _editorBackgroundVideoImportSourceHeight = 1080;
+    private int _editorBackgroundVideoImportWidth = 1920;
+    private int _editorBackgroundVideoImportHeight = 1080;
 
     private enum EditorVisualizerSlider
     {
@@ -3350,7 +3356,7 @@ public sealed partial class Playfield
     }
 
     private static bool IsEditorVisualizerNumericField(string? field)
-        => field is "gain" or "bars" or "height" or "opacity" or "gap" or "image_pulse" or "album_fade" or "background_dimmer";
+        => field is "gain" or "bars" or "height" or "opacity" or "gap" or "image_pulse" or "album_fade" or "background_dimmer" or "background_video_fps" or "background_video_height";
 
     private string GetEditorVisualizerNumericFieldValue(string field)
         => field switch
@@ -3363,6 +3369,8 @@ public sealed partial class Playfield
             "image_pulse" => GetEditorPreviewVideoVisualizerImagePulse().ToString(CultureInfo.InvariantCulture),
             "album_fade" => GetEditorPreviewVideoVisualizerAlbumImageFadeTimeMs().ToString(CultureInfo.InvariantCulture),
             "background_dimmer" => GetEditorPreviewVideoVisualizerBackgroundDimmer().ToString(CultureInfo.InvariantCulture),
+            "background_video_fps" => FormatEditorVideoFrameRate(_editorBackgroundVideoImportFrameRate),
+            "background_video_height" => _editorBackgroundVideoImportHeight.ToString(CultureInfo.InvariantCulture),
             _ => string.Empty
         };
 
@@ -3416,7 +3424,12 @@ public sealed partial class Playfield
         var controller = GetOrCreateEditorTextController(fieldId, _editorVisualizerEditingText);
         controller.SynchronizeState(_editorVisualizerEditingText, _editorVisualizerEditingCaret,
             _editorVisualizerEditingSelectionAnchor, _editorVisualizerEditingReplaceOnNextKey);
-        var inputId = $"editor_visualizer_modal_{field}_value";
+        var inputId = field switch
+        {
+            "background_video_fps" => "editor_background_video_import_fps_value",
+            "background_video_height" => "editor_background_video_import_height_value",
+            _ => $"editor_visualizer_modal_{field}_value"
+        };
         if (_chartEditorInterfaceRuntime.TryGetUiInputBounds(inputId, out var bounds) && !bounds.IsEmpty)
         {
             var caret = GetEditorVisualizerTextCaretIndex(bounds, _editorVisualizerEditingText,
@@ -3455,6 +3468,43 @@ public sealed partial class Playfield
         var field = _editorVisualizerEditingField;
         if (field is null)
             return;
+
+        if (string.Equals(field, "background_video_fps", StringComparison.Ordinal))
+        {
+            var enteredText = _editorVisualizerEditingText.Trim().Replace(',', '.');
+            var maximumFrameRate = GetEditorBackgroundVideoImportMaximumFrameRate();
+            if (double.TryParse(enteredText, NumberStyles.Float, CultureInfo.InvariantCulture, out var enteredFrameRate) &&
+                double.IsFinite(enteredFrameRate) && enteredFrameRate >= 1.0 && enteredFrameRate <= maximumFrameRate)
+            {
+                SetEditorBackgroundVideoImportFrameRate(enteredFrameRate);
+                _statusMessage = $"Background video output frame rate set to {FormatEditorVideoFrameRate(_editorBackgroundVideoImportFrameRate)} FPS.";
+            }
+            else
+            {
+                _statusMessage = $"Enter a frame rate between 1 and {FormatEditorVideoFrameRate(maximumFrameRate)} FPS.";
+            }
+
+            CancelEditorVisualizerValueEdit();
+            return;
+        }
+        if (string.Equals(field, "background_video_height", StringComparison.Ordinal))
+        {
+            var maximumHeight = GetEditorBackgroundVideoImportMaximumHeight();
+            if (int.TryParse(_editorVisualizerEditingText.Trim(), NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out var enteredHeight) &&
+                enteredHeight >= 2 && enteredHeight <= maximumHeight)
+            {
+                SetEditorBackgroundVideoImportHeight(enteredHeight);
+                _statusMessage = $"Background video maximum output height set to {_editorBackgroundVideoImportHeight} pixels (aspect ratio preserved).";
+            }
+            else
+            {
+                _statusMessage = $"Enter a height between 2 and {maximumHeight} pixels.";
+            }
+
+            CancelEditorVisualizerValueEdit();
+            return;
+        }
 
         if (int.TryParse(_editorVisualizerEditingText.Trim(), NumberStyles.Integer,
                 CultureInfo.InvariantCulture, out var enteredValue))
@@ -3812,27 +3862,116 @@ public sealed partial class Playfield
     private int GetEditorBackgroundVideoQuality()
         => GameConfig.NormalizeBackgroundVideoQuality(_skin.GameConfig.BackgroundVideoQuality);
 
-    public void OpenEditorBackgroundVideoImportSettings(string sourcePath)
+    public void OpenEditorBackgroundVideoImportSettings(string sourcePath, double sourceFrameRate,
+        int sourceWidth, int sourceHeight)
     {
         if (!_chartEditorMode || _chart is null)
             throw new InvalidOperationException("Open Chart Editor before importing a background video.");
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
             throw new FileNotFoundException("The selected background video could not be found.", sourcePath);
 
+        var detectedFrameRate = double.IsFinite(sourceFrameRate) && sourceFrameRate > 0.0
+            ? sourceFrameRate
+            : 0.0;
+        var hasDetectedResolution = sourceWidth >= 2 && sourceHeight >= 2;
+        var detectedWidth = hasDetectedResolution ? sourceWidth : 0;
+        var detectedHeight = hasDetectedResolution ? sourceHeight : 0;
         _editorBackgroundVideoImportSourcePath = Path.GetFullPath(sourcePath);
         _editorBackgroundVideoImportFileName = Path.GetFileName(sourcePath);
         _editorBackgroundVideoImportQuality = GetEditorBackgroundVideoQuality();
         _editorBackgroundVideoImportFormat = "webm";
+        // Preserve the original rate for sources below 60 FPS. High-frame-rate
+        // sources default to 60 FPS, and the user can choose any lower rate.
+        _editorBackgroundVideoImportSourceFrameRate = detectedFrameRate;
+        _editorBackgroundVideoImportFrameRate = GetEditorBackgroundVideoImportMaximumFrameRate();
+        // The existing importer already limits output to 1920x1080. Keep the
+        // source dimensions as an upper bound too, so smaller videos are never
+        // enlarged when the user selects an output height.
+        _editorBackgroundVideoImportSourceWidth = detectedWidth;
+        _editorBackgroundVideoImportSourceHeight = detectedHeight;
+        _editorBackgroundVideoImportWidth = GetEditorBackgroundVideoImportMaximumWidth();
+        _editorBackgroundVideoImportHeight = GetEditorBackgroundVideoImportMaximumHeight();
         _editorBackgroundVideoImportSettingsOpen = true;
     }
 
-    public bool TryGetEditorBackgroundVideoImportRequest(out string sourcePath, out int quality, out string format)
+    public bool TryGetEditorBackgroundVideoImportRequest(
+        out string sourcePath, out int quality, out string format, out double frameRate,
+        out int outputWidth, out int outputHeight)
     {
         sourcePath = _editorBackgroundVideoImportSourcePath ?? string.Empty;
         quality = GameConfig.NormalizeBackgroundVideoQuality(_editorBackgroundVideoImportQuality);
         format = string.Equals(_editorBackgroundVideoImportFormat, "mp4", StringComparison.OrdinalIgnoreCase) ? "mp4" : "webm";
+        frameRate = NormalizeEditorBackgroundVideoFrameRate(_editorBackgroundVideoImportFrameRate);
+        outputWidth = NormalizeEditorBackgroundVideoImportDimension(_editorBackgroundVideoImportWidth,
+            GetEditorBackgroundVideoImportMaximumWidth());
+        outputHeight = NormalizeEditorBackgroundVideoImportDimension(_editorBackgroundVideoImportHeight,
+            GetEditorBackgroundVideoImportMaximumHeight());
         return _editorBackgroundVideoImportSettingsOpen &&
             !string.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath);
+    }
+
+    private double GetEditorBackgroundVideoImportMaximumFrameRate()
+    {
+        var sourceMaximum = _editorBackgroundVideoImportSourceFrameRate > 0.0
+            ? _editorBackgroundVideoImportSourceFrameRate
+            : 60.0;
+        return Math.Clamp(Math.Min(sourceMaximum, 60.0), 1.0, 60.0);
+    }
+
+    private double NormalizeEditorBackgroundVideoFrameRate(double value)
+    {
+        var maximum = GetEditorBackgroundVideoImportMaximumFrameRate();
+        return double.IsFinite(value) ? Math.Clamp(value, 1.0, maximum) : maximum;
+    }
+
+    private int GetEditorBackgroundVideoImportMaximumWidth()
+    {
+        var sourceWidth = _editorBackgroundVideoImportSourceWidth > 0
+            ? _editorBackgroundVideoImportSourceWidth
+            : 1920;
+        return Math.Clamp(Math.Min(1920, sourceWidth), 2, 1920) & ~1;
+    }
+
+    private int GetEditorBackgroundVideoImportMaximumHeight()
+    {
+        var sourceHeight = _editorBackgroundVideoImportSourceHeight > 0
+            ? _editorBackgroundVideoImportSourceHeight
+            : 1080;
+        return Math.Clamp(Math.Min(1080, sourceHeight), 2, 1080) & ~1;
+    }
+
+    private static int NormalizeEditorBackgroundVideoImportDimension(int value, int maximum)
+        => Math.Clamp(value, 2, Math.Max(2, maximum)) & ~1;
+
+    private void SetEditorBackgroundVideoImportHeight(int height)
+    {
+        if (!_editorBackgroundVideoImportSettingsOpen)
+            return;
+        _editorBackgroundVideoImportHeight = NormalizeEditorBackgroundVideoImportDimension(height,
+            GetEditorBackgroundVideoImportMaximumHeight());
+    }
+
+    private static string FormatEditorVideoResolution(int width, int height)
+        => $"{width}x{height}";
+
+    private static string FormatEditorVideoFrameRate(double value)
+        => value.ToString("0.###", CultureInfo.InvariantCulture);
+
+    private string GetEditorBackgroundVideoImportSourceFrameRateLabel()
+        => _editorBackgroundVideoImportSourceFrameRate > 0.0
+            ? FormatEditorVideoFrameRate(_editorBackgroundVideoImportSourceFrameRate)
+            : "UNKNOWN";
+
+    private string GetEditorBackgroundVideoImportSourceResolutionLabel()
+        => _editorBackgroundVideoImportSourceWidth > 0 && _editorBackgroundVideoImportSourceHeight > 0
+            ? FormatEditorVideoResolution(_editorBackgroundVideoImportSourceWidth, _editorBackgroundVideoImportSourceHeight)
+            : "UNKNOWN";
+
+    public void SetEditorBackgroundVideoImportFrameRate(double value)
+    {
+        if (!_editorBackgroundVideoImportSettingsOpen || !double.IsFinite(value))
+            return;
+        _editorBackgroundVideoImportFrameRate = NormalizeEditorBackgroundVideoFrameRate(value);
     }
 
     public void SetEditorBackgroundVideoImportFormat(string? format)
@@ -3871,6 +4010,14 @@ public sealed partial class Playfield
         _editorBackgroundVideoImportFileName = string.Empty;
         _editorBackgroundVideoImportQuality = GetEditorBackgroundVideoQuality();
         _editorBackgroundVideoImportFormat = "webm";
+        _editorBackgroundVideoImportSourceFrameRate = 60.0;
+        _editorBackgroundVideoImportFrameRate = 60.0;
+        _editorBackgroundVideoImportSourceWidth = 0;
+        _editorBackgroundVideoImportSourceHeight = 0;
+        _editorBackgroundVideoImportWidth = 1920;
+        _editorBackgroundVideoImportHeight = 1080;
+        if (_editorVisualizerEditingField is "background_video_fps" or "background_video_height")
+            CancelEditorVisualizerValueEdit();
     }
 
     private void DrawEditorMediaVolumeSlider(Rectangle bounds, float unit, bool enabled)

@@ -63,6 +63,7 @@ public sealed class Game1 : Game
     private RasterizerState? _infoScrollRasterizerState;
     private Effect? _laneLineEffect;
     private Effect? _skinSparklesEffect;
+    private Effect? _skinVideoYuvEffect;
     private Effect? _skinQuad3DEffect;
     private SkinContext? _skin;
     private Playfield? _playfield;
@@ -387,6 +388,19 @@ public sealed class Game1 : Game
         _laneLineEffect = Content.Load<Effect>("LaneLine");
         _skinSparklesEffect = Content.Load<Effect>("SkinSparkles");
         _skinQuad3DEffect = Content.Load<Effect>("SkinQuad3D");
+        try
+        {
+            _skinVideoYuvEffect = Content.Load<Effect>("YuvVideo");
+            SkinVideoPlayer.SetSharedYuvSpriteEffect(_skinVideoYuvEffect);
+            Program.LogSkin("SKIN_VIDEO_YUV_EFFECT_READY");
+        }
+        catch (Exception ex)
+        {
+            // Keep the previous RGBA decoder path available if a platform's
+            // content backend cannot compile or load the YUV shader.
+            SkinVideoPlayer.SetSharedYuvSpriteEffect(null);
+            Program.LogSkin($"SKIN_VIDEO_YUV_EFFECT_UNAVAILABLE error={ex.Message}");
+        }
         _startupSpriteBatch = new SpriteBatch(GraphicsDevice);
         _startupPixel = NativeResourceDiagnostics.TrackTexture(new Texture2D(GraphicsDevice, 1, 1), NativeResourceCategory.Core);
         _startupPixel.SetData(new[] { Color.White });
@@ -2001,12 +2015,12 @@ public sealed class Game1 : Game
     /// is temporarily left while the dialog is open because Windows file pickers cannot
     /// reliably receive clicks while the game owns an exclusive display switch.
     /// </summary>
-    internal static FfmpegDownloadPromptResult ShowFfmpegPrompt(string operation)
+    internal static FfmpegDownloadPromptResult ShowFfmpegPrompt(string operation, bool ffprobeRequired = false)
     {
         var game = _currentInstance;
         return game is null
-            ? FfmpegDownloadPrompt.Show(operation)
-            : game.ShowNativeDialog(owner => FfmpegDownloadPrompt.Show(operation, owner));
+            ? FfmpegDownloadPrompt.Show(operation, ffprobeRequired: ffprobeRequired)
+            : game.ShowNativeDialog(owner => FfmpegDownloadPrompt.Show(operation, owner, ffprobeRequired));
     }
 
     private System.Windows.Forms.DialogResult ShowNativeDialog(System.Windows.Forms.CommonDialog dialog) =>
@@ -2447,6 +2461,11 @@ public sealed class Game1 : Game
     {
         if (disposing)
         {
+            // SkinVideoPlayer holds the shared effect statically. Clear that
+            // reference before ContentManager tears the effect/device down.
+            SkinVideoPlayer.SetSharedYuvSpriteEffect(null);
+            _skinVideoYuvEffect = null;
+
             // Backup for shutdown paths where the normal Exiting event was not
             // raised (for example, a failure during Draw or window teardown).
             CaptureEditorRecoveryCheckpoint("game_dispose", finalAttempt: true);
@@ -8253,10 +8272,29 @@ public sealed class Game1 : Game
             // The optional dependency prompt owns a native window, so resolve it
             // before opening the quality popup. No conversion starts until the
             // user confirms the selected quality in the skin UI.
-            if (FindFfmpegExecutable() is null)
+            var ffmpeg = FindFfmpegExecutable();
+            if (ffmpeg is null)
                 throw ExternalDependencyPrompts.CreateFfmpegNotFoundException(
                     "prepare the selected background video for import");
-            _playfield.OpenEditorBackgroundVideoImportSettings(inputPath);
+
+            // The FFmpeg Essentials archive contains both tools, but older TSC
+            // installers extracted only ffmpeg.exe. Repair that installation when
+            // the companion probe is missing so source FPS detection works without
+            // making users manually replace their existing FFmpeg installation.
+            if (FindFfprobeExecutable(ffmpeg) is null && OperatingSystem.IsWindows())
+            {
+                Program.LogRuntime($"VIDEO_IMPORT_FFPROBE_MISSING ffmpeg={ffmpeg} action=offer_companion_install");
+                var installResult = ShowFfmpegPrompt(
+                    "detect the source video's frame rate", ffprobeRequired: true);
+                if (!installResult.Installed)
+                    Program.LogRuntime($"VIDEO_IMPORT_FFPROBE_INSTALL_SKIPPED installed=false error={SanitizeVideoProbeLog(installResult.ErrorMessage ?? string.Empty)} fallback=60");
+            }
+
+            // Probe the stream before opening the settings modal so the default
+            // output rate can preserve the source rate when it is below 60 FPS.
+            _ = TryProbeVideoInfo(inputPath, ffmpeg, out _, out var sourceFrameRate,
+                out var sourceWidth, out var sourceHeight);
+            _playfield.OpenEditorBackgroundVideoImportSettings(inputPath, sourceFrameRate, sourceWidth, sourceHeight);
             _errorMessage = null;
         }
         catch (FfmpegNotFoundException ex)
@@ -8278,7 +8316,8 @@ public sealed class Game1 : Game
     {
         var playfield = _playfield;
         if (playfield?.Chart is null || !_chartEditorMode || _editorExportActive ||
-            !playfield.TryGetEditorBackgroundVideoImportRequest(out var inputPath, out var quality, out var outputFormat))
+            !playfield.TryGetEditorBackgroundVideoImportRequest(out var inputPath, out var quality,
+                out var outputFormat, out var outputFrameRate, out var outputWidth, out var outputHeight))
             return;
 
         try
@@ -8305,10 +8344,19 @@ public sealed class Game1 : Game
                 exportPlayfield =>
                 {
                     ReportEditorExportProgress(0.08, "ANALYZING SOURCE VIDEO", inputName);
-                    videoBytes = ConvertBackgroundVideo(inputPath, quality, outputFormat, ffmpeg, fraction =>
+                    var progressOutputWidth = outputWidth;
+                    var progressOutputHeight = outputHeight;
+                    videoBytes = ConvertBackgroundVideo(inputPath, quality, outputFormat, outputFrameRate,
+                        outputWidth, outputHeight, ffmpeg, fraction =>
                     {
                         var progress = 0.08 + 0.84 * Math.Clamp(fraction, 0.0, 1.0);
-                        ReportEditorExportProgress(progress, $"CONVERTING TO {outputFormat.ToUpperInvariant()}", inputName);
+                        ReportEditorExportProgress(progress,
+                            $"CONVERTING TO {outputFormat.ToUpperInvariant()} · {progressOutputWidth}x{progressOutputHeight} · {outputFrameRate.ToString("0.###", CultureInfo.InvariantCulture)} FPS",
+                            inputName);
+                    }, (actualWidth, actualHeight) =>
+                    {
+                        progressOutputWidth = actualWidth;
+                        progressOutputHeight = actualHeight;
                     });
                     ReportEditorExportProgress(0.94, $"VALIDATING {outputFormat.ToUpperInvariant()}", inputName);
                 },
@@ -8334,30 +8382,82 @@ public sealed class Game1 : Game
         }
     }
 
+    private static (int Width, int Height) GetBackgroundVideoOutputResolution(
+        int sourceWidth, int sourceHeight, int maxWidth, int maxHeight)
+    {
+        if (sourceWidth < 2 || sourceHeight < 2)
+            return (maxWidth, maxHeight);
+
+        var scale = Math.Min(1.0, Math.Min(maxWidth / (double)sourceWidth, maxHeight / (double)sourceHeight));
+        // FFmpeg rounds scaled dimensions to the nearest even value when it is
+        // shrinking, but does not enlarge an odd-sized source just to reach even.
+        var width = Math.Max(2, scale >= 1.0
+            ? (int)Math.Floor(sourceWidth * scale / 2.0) * 2
+            : (int)Math.Round(sourceWidth * scale / 2.0, MidpointRounding.AwayFromZero) * 2);
+        var height = Math.Max(2, scale >= 1.0
+            ? (int)Math.Floor(sourceHeight * scale / 2.0) * 2
+            : (int)Math.Round(sourceHeight * scale / 2.0, MidpointRounding.AwayFromZero) * 2);
+        return (Math.Min(maxWidth, width), Math.Min(maxHeight, height));
+    }
+
     private static byte[] ConvertBackgroundVideo(
-        string inputPath, int requestedQuality, string outputFormat, string ffmpeg, Action<double>? reportProgress = null)
+        string inputPath, int requestedQuality, string outputFormat, double requestedFrameRate,
+        int requestedWidth, int requestedHeight, string ffmpeg, Action<double>? reportProgress = null,
+        Action<int, int>? reportOutputResolution = null)
     {
         var quality = GameConfig.NormalizeBackgroundVideoQuality(requestedQuality);
+        var frameRate = double.IsFinite(requestedFrameRate)
+            ? Math.Clamp(requestedFrameRate, 1.0, 60.0)
+            : 60.0;
+        var frameRateText = frameRate.ToString("0.######", CultureInfo.InvariantCulture);
+        var outputMaxWidth = Math.Clamp(requestedWidth, 2, 1920) & ~1;
+        var outputMaxHeight = Math.Clamp(requestedHeight, 2, 1080) & ~1;
         var isMp4 = string.Equals(outputFormat, "mp4", StringComparison.OrdinalIgnoreCase);
         var extension = isMp4 ? ".mp4" : ".webm";
-        // The user-facing slider is perceptual rather than a direct CRF control.
-        // Both encoders use a bitrate ceiling, while the format-specific CRF
-        // ranges account for their different compression characteristics.
+        // Keep the TSC-1206 quality-to-bitrate range, but scale the per-second
+        // budget relative to the SOURCE frame rate rather than a fixed 60 FPS.
+        // This distinction is important: a native 30 FPS source imported at 30 FPS
+        // must receive the full 30 FPS budget, not half of it. Lowering that same
+        // source to 15 FPS halves the per-second budget while preserving roughly
+        // the same bits per retained frame. The CRF target remains unchanged.
+        // When source FPS is genuinely unknown, preserve the existing 60 FPS
+        // fallback behavior for the budget calculation as well.
         var crf = isMp4
             ? (int)Math.Round(30.0 - quality * 0.10, MidpointRounding.AwayFromZero)
             : (int)Math.Round(40.0 - quality * 0.14, MidpointRounding.AwayFromZero);
-        var bitrateKbps = 400 + quality * 14;
-        var maxRateKbps = (int)Math.Ceiling(bitrateKbps * 1.25 / 50.0) * 50;
-        var bufferKbps = maxRateKbps * 2;
         var threadCount = Math.Clamp(Environment.ProcessorCount - 1, 2, 8);
         var outputPath = Path.Combine(Path.GetTempPath(), $"tsc_background_video_{Guid.NewGuid():N}{extension}");
         try
         {
-            var probedFrameCount = TryProbeVideoInfo(inputPath, ffmpeg, out var durationSeconds);
-            // The output is forced to 60 FPS, so use output-frame count rather
-            // than the source's nb_frames when a duration is available.
+            var probedFrameCount = TryProbeVideoInfo(inputPath, ffmpeg,
+                out var durationSeconds, out var probedSourceFrameRate, out var sourceWidth, out var sourceHeight);
+            var (displayOutputWidth, displayOutputHeight) = GetBackgroundVideoOutputResolution(
+                sourceWidth, sourceHeight, outputMaxWidth, outputMaxHeight);
+            reportOutputResolution?.Invoke(displayOutputWidth, displayOutputHeight);
+            var sourceFrameRateForBudget = double.IsFinite(probedSourceFrameRate) &&
+                probedSourceFrameRate >= 1.0
+                ? probedSourceFrameRate
+                : 60.0;
+            var frameRateScale = Math.Clamp(frameRate / sourceFrameRateForBudget, 0.01, 1.0);
+            var bitrateKbps = Math.Max(64, (int)Math.Round((400 + quality * 14) * frameRateScale,
+                MidpointRounding.AwayFromZero));
+            var maxRateKbps = Math.Max(bitrateKbps,
+                (int)Math.Ceiling(bitrateKbps * 1.25 / 50.0) * 50);
+            var bufferKbps = Math.Max(128, maxRateKbps * 2);
+            Program.LogRuntime(
+                $"VIDEO_IMPORT_ENCODER_CONFIG format={(isMp4 ? "mp4" : "webm")} " +
+                $"source_fps={FormatProbeRate(probedSourceFrameRate)} budget_source_fps={sourceFrameRateForBudget.ToString("0.######", CultureInfo.InvariantCulture)} " +
+                $"output_fps={frameRateText} fps_budget_scale={frameRateScale.ToString("0.####", CultureInfo.InvariantCulture)} " +
+                $"source_resolution={(sourceWidth > 0 && sourceHeight > 0 ? $"{sourceWidth}x{sourceHeight}" : "unknown")} " +
+                $"output_max_resolution={outputMaxWidth}x{outputMaxHeight} " +
+                $"quality={quality} crf={crf} bitrate_budget_kbps={bitrateKbps} " +
+                $"maxrate_kbps={maxRateKbps} bufsize_kbits={bufferKbps} " +
+                "rate_control=source_relative_constrained_crf");
+            // The fps filter creates evenly spaced output timestamps. Keep those
+            // timestamps intact at the muxer instead of performing a second
+            // drop/duplicate pass that can make WebM cadence uneven.
             var totalFrames = durationSeconds > 0
-                ? (long)Math.Ceiling(durationSeconds * 60.0)
+                ? (long)Math.Ceiling(durationSeconds * frameRate - 1e-6)
                 : probedFrameCount;
             long durationMicroseconds = durationSeconds > 0
                 ? (long)Math.Round(durationSeconds * 1_000_000.0)
@@ -8374,7 +8474,7 @@ public sealed class Game1 : Game
             {
                 "-hide_banner", "-loglevel", "info", "-y", "-i", inputPath,
                 "-map", "0:v:0", "-an", "-sn", "-dn",
-                "-vf", "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=60"
+                "-vf", $"scale=w='min({outputMaxWidth},iw)':h='min({outputMaxHeight},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=fps={frameRateText}:round=near"
             };
             if (isMp4)
             {
@@ -8394,11 +8494,22 @@ public sealed class Game1 : Game
                     "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8",
                     "-crf", crf.ToString(CultureInfo.InvariantCulture),
                     "-b:v", $"{bitrateKbps}k", "-maxrate", $"{maxRateKbps}k", "-bufsize", $"{bufferKbps}k",
+                    // VP9 constrained-quality mode combines CRF with a bitrate
+                    // budget. Scale that budget relative to source FPS so lowering
+                    // FPS reduces size without cutting bits per retained frame.
+                    // Tiled VP9 frames can be decoded in parallel. Disable lookahead
+                    // and alt-ref frames for a simple, deterministic playback cadence.
+                    "-tile-columns", "2", "-frame-parallel", "1",
+                    "-lag-in-frames", "0", "-auto-alt-ref", "0",
                     "-row-mt", "1", "-threads", threadCount.ToString(CultureInfo.InvariantCulture),
                     "-pix_fmt", "yuv420p", "-f", "webm"
                 });
             }
-            encoderArguments.AddRange(new[] { "-progress", "pipe:1", "-stats_period", "0.25", "-nostats", outputPath });
+            encoderArguments.AddRange(new[]
+            {
+                "-fps_mode", "passthrough",
+                "-progress", "pipe:1", "-stats_period", "0.25", "-nostats", outputPath
+            });
             foreach (var argument in encoderArguments)
                 start.ArgumentList.Add(argument);
 
@@ -8468,6 +8579,43 @@ public sealed class Game1 : Game
                 throw new InvalidDataException($"Video conversion failed: {detail}");
             }
 
+            var outputFrameCount = TryProbeVideoInfo(outputPath, ffmpeg,
+                out var outputDurationSeconds, out var actualOutputFrameRate,
+                out var actualOutputWidth, out var actualOutputHeight);
+            var outputResolutionValid = actualOutputWidth > 0 && actualOutputHeight > 0 &&
+                actualOutputWidth <= outputMaxWidth && actualOutputHeight <= outputMaxHeight;
+            Program.LogRuntime(
+                $"VIDEO_IMPORT_OUTPUT_RESOLUTION_VALIDATION format={outputFormat} " +
+                $"requested_max={outputMaxWidth}x{outputMaxHeight} " +
+                $"actual={(actualOutputWidth > 0 && actualOutputHeight > 0 ? $"{actualOutputWidth}x{actualOutputHeight}" : "unknown")} " +
+                $"passed={outputResolutionValid.ToString().ToLowerInvariant()}");
+            if (actualOutputWidth > 0 && actualOutputHeight > 0 && !outputResolutionValid)
+                throw new InvalidDataException(
+                    $"The converted video is {actualOutputWidth}x{actualOutputHeight}, " +
+                    $"which exceeds the selected maximum of {outputMaxWidth}x{outputMaxHeight}.");
+            if (actualOutputFrameRate > 0.0)
+            {
+                var frameRateTolerance = Math.Max(0.1, frameRate * 0.01);
+                var frameRateMatches = Math.Abs(actualOutputFrameRate - frameRate) <= frameRateTolerance;
+                Program.LogRuntime(
+                    $"VIDEO_IMPORT_OUTPUT_FPS_VALIDATION format={outputFormat} " +
+                    $"requested={frameRateText} actual={FormatProbeRate(actualOutputFrameRate)} " +
+                    $"duration={outputDurationSeconds.ToString("0.###", CultureInfo.InvariantCulture)} " +
+                    $"frames={outputFrameCount} passed={frameRateMatches.ToString().ToLowerInvariant()}");
+                if (!frameRateMatches)
+                {
+                    throw new InvalidDataException(
+                        $"The converted video reports {actualOutputFrameRate.ToString("0.###", CultureInfo.InvariantCulture)} FPS, " +
+                        $"but {frameRateText} FPS was requested.");
+                }
+            }
+            else
+            {
+                Program.LogRuntime(
+                    $"VIDEO_IMPORT_OUTPUT_FPS_VALIDATION format={outputFormat} " +
+                    $"requested={frameRateText} actual=unknown frames={outputFrameCount} passed=unverified");
+            }
+
             var bytes = File.ReadAllBytes(outputPath);
             var validContainer = isMp4
                 ? bytes.Length >= 12 && Encoding.ASCII.GetString(bytes, 4, 4) == "ftyp"
@@ -8483,34 +8631,24 @@ public sealed class Game1 : Game
         }
     }
 
-    private static long TryProbeVideoInfo(string inputPath, string ffmpeg, out double durationSeconds)
+    private static long TryProbeVideoInfo(
+        string inputPath, string ffmpeg, out double durationSeconds, out double sourceFrameRate,
+        out int sourceWidth, out int sourceHeight)
     {
         durationSeconds = 0.0;
-        var configured = Environment.GetEnvironmentVariable("FFPROBE_PATH");
-        var candidates = new List<string>();
-        if (!string.IsNullOrWhiteSpace(configured))
-        {
-            if (File.Exists(configured))
-                candidates.Add(Path.GetFullPath(configured));
-            else if (Directory.Exists(configured))
-                candidates.Add(Path.Combine(configured, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe"));
-        }
-
-        var ffmpegDirectory = Path.GetDirectoryName(Path.GetFullPath(ffmpeg));
-        if (!string.IsNullOrWhiteSpace(ffmpegDirectory))
-            candidates.Add(Path.Combine(ffmpegDirectory, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe"));
-
-        var path = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
-        foreach (var directory in path.Split(Path.PathSeparator,
-                     StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            candidates.Add(Path.Combine(directory, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe"));
-
-        var ffprobe = candidates.FirstOrDefault(File.Exists);
+        sourceFrameRate = 0.0;
+        sourceWidth = 0;
+        sourceHeight = 0;
+        var ffprobe = FindFfprobeExecutable(ffmpeg);
         if (ffprobe is null)
+        {
+            Program.LogRuntime($"VIDEO_IMPORT_FPS_PROBE_UNAVAILABLE ffmpeg={ffmpeg} fallback=60");
             return 0;
+        }
 
         try
         {
+            Program.LogRuntime($"VIDEO_IMPORT_FPS_PROBE_STARTED probe={ffprobe} input={inputPath}");
             var start = new ProcessStartInfo
             {
                 FileName = ffprobe,
@@ -8522,7 +8660,7 @@ public sealed class Game1 : Game
             foreach (var argument in new[]
             {
                 "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "format=duration:stream=duration,nb_frames,avg_frame_rate,r_frame_rate",
+                "-show_entries", "format=duration:stream=duration,nb_frames,avg_frame_rate,r_frame_rate,width,height",
                 "-of", "default=noprint_wrappers=1", inputPath
             })
                 start.ArgumentList.Add(argument);
@@ -8530,14 +8668,22 @@ public sealed class Game1 : Game
             using var process = Process.Start(start);
             if (process is null)
                 return 0;
-            var output = process.StandardOutput.ReadToEnd();
-            _ = process.StandardError.ReadToEnd();
+            // Drain both redirected streams concurrently so an FFprobe warning
+            // cannot fill stderr and block stdout while the import dialog is opening.
+            var outputTask = process.StandardOutput.ReadToEndAsync();
+            var errorTask = process.StandardError.ReadToEndAsync();
             process.WaitForExit();
+            var output = outputTask.GetAwaiter().GetResult();
+            var error = errorTask.GetAwaiter().GetResult();
             if (process.ExitCode != 0)
+            {
+                Program.LogRuntime($"VIDEO_IMPORT_FPS_PROBE_FAILED probe={ffprobe} exitCode={process.ExitCode} stderr={SanitizeVideoProbeLog(error)} output={SanitizeVideoProbeLog(output)}");
                 return 0;
+            }
 
             long frameCount = 0;
-            double frameRate = 0.0;
+            double averageFrameRate = 0.0;
+            double nominalFrameRate = 0.0;
             foreach (var line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
                 var separator = line.IndexOf('=');
@@ -8553,28 +8699,172 @@ public sealed class Game1 : Game
                          long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedFrames) &&
                          parsedFrames > frameCount)
                     frameCount = parsedFrames;
-                else if ((string.Equals(key, "avg_frame_rate", StringComparison.OrdinalIgnoreCase) ||
-                          string.Equals(key, "r_frame_rate", StringComparison.OrdinalIgnoreCase)) && frameRate <= 0)
+                else if (string.Equals(key, "avg_frame_rate", StringComparison.OrdinalIgnoreCase))
                 {
-                    var rateParts = value.Split('/', 2);
-                    if (rateParts.Length == 2 &&
-                        double.TryParse(rateParts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var numerator) &&
-                        double.TryParse(rateParts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var denominator) &&
-                        numerator > 0 && denominator > 0)
-                        frameRate = numerator / denominator;
+                    averageFrameRate = ParseProbeFrameRate(value);
+                }
+                else if (string.Equals(key, "r_frame_rate", StringComparison.OrdinalIgnoreCase))
+                {
+                    nominalFrameRate = ParseProbeFrameRate(value);
+                }
+                else if (string.Equals(key, "width", StringComparison.OrdinalIgnoreCase) &&
+                         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedWidth) &&
+                         parsedWidth > 0)
+                {
+                    sourceWidth = parsedWidth;
+                }
+                else if (string.Equals(key, "height", StringComparison.OrdinalIgnoreCase) &&
+                         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedHeight) &&
+                         parsedHeight > 0)
+                {
+                    sourceHeight = parsedHeight;
                 }
             }
 
-            if (durationSeconds <= 0 && frameCount > 0 && frameRate > 0)
-                durationSeconds = frameCount / frameRate;
+            // avg_frame_rate reflects the stream's actual average cadence and is
+            // preferred for VFR inputs. r_frame_rate is a fallback for files
+            // whose average rate is absent or reported as 0/0.
+            sourceFrameRate = averageFrameRate > 0.0 ? averageFrameRate : nominalFrameRate;
+            if (durationSeconds <= 0 && frameCount > 0 && sourceFrameRate > 0.0)
+                durationSeconds = frameCount / sourceFrameRate;
+            Program.LogRuntime(
+                $"VIDEO_IMPORT_FPS_PROBE_RESULT probe={ffprobe} avg={FormatProbeRate(averageFrameRate)} nominal={FormatProbeRate(nominalFrameRate)} selected={FormatProbeRate(sourceFrameRate)} " +
+                $"resolution={(sourceWidth > 0 && sourceHeight > 0 ? $"{sourceWidth}x{sourceHeight}" : "unknown")} " +
+                $"duration={durationSeconds.ToString("0.###", CultureInfo.InvariantCulture)} frames={frameCount}");
             return frameCount;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or
                                    System.ComponentModel.Win32Exception or ArgumentException)
         {
+            Program.LogRuntime($"VIDEO_IMPORT_FPS_PROBE_EXCEPTION probe={ffprobe} error={ex.GetType().Name}:{SanitizeVideoProbeLog(ex.Message)} fallback=60");
             durationSeconds = 0.0;
+            sourceFrameRate = 0.0;
+            sourceWidth = 0;
+            sourceHeight = 0;
             return 0;
         }
+    }
+
+    private static string FormatProbeRate(double value)
+        => value > 0.0 && double.IsFinite(value)
+            ? value.ToString("0.######", CultureInfo.InvariantCulture)
+            : "unknown";
+
+    private static string SanitizeVideoProbeLog(string value)
+    {
+        var sanitized = Regex.Replace(value ?? string.Empty, @"[\r\n\t]+", " ").Trim();
+        return sanitized.Length <= 400 ? sanitized : sanitized[..400];
+    }
+
+    private static string? FindFfprobeExecutable(string ffmpeg)
+    {
+        var executableName = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
+        var candidates = new List<string>();
+        var configured = Environment.GetEnvironmentVariable("FFPROBE_PATH");
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            if (File.Exists(configured))
+                candidates.Add(configured);
+            else if (Directory.Exists(configured))
+                candidates.Add(Path.Combine(configured, executableName));
+        }
+
+        // Prefer the probe binary that belongs to the exact FFmpeg build selected
+        // for conversion. Some installs put ffmpeg.exe in the project root while
+        // ffprobe.exe lives under tools\ffmpeg\<build>\bin, so also search
+        // the known tools trees rather than silently treating the source rate as
+        // unknown and forcing the normal 60 FPS fallback.
+        try
+        {
+            var ffmpegDirectory = Path.GetDirectoryName(Path.GetFullPath(ffmpeg));
+            if (!string.IsNullOrWhiteSpace(ffmpegDirectory))
+                candidates.Add(Path.Combine(ffmpegDirectory, executableName));
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            Program.LogRuntime($"VIDEO_IMPORT_FPS_PROBE_FFMPEG_PATH_INVALID error={ex.GetType().Name}");
+        }
+
+        var toolRoots = new[]
+        {
+            Path.Combine(UserDataPaths.GameRootDirectory, "tools"),
+            Path.Combine(UserDataPaths.GameRootDirectory, "Tools"),
+            Path.Combine(AppContext.BaseDirectory, "tools"),
+            Path.Combine(AppContext.BaseDirectory, "Tools")
+        };
+        foreach (var root in toolRoots.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!Directory.Exists(root))
+                continue;
+
+            candidates.Add(Path.Combine(root, executableName));
+            try
+            {
+                // The project's common FFmpeg archive layout is
+                // tools/ffmpeg/<build>/bin/{ffmpeg,ffprobe}.exe.
+                foreach (var ffmpegRoot in Directory.EnumerateDirectories(root, "ffmpeg*", SearchOption.TopDirectoryOnly))
+                {
+                    candidates.Add(Path.Combine(ffmpegRoot, executableName));
+                    candidates.Add(Path.Combine(ffmpegRoot, "bin", executableName));
+                    try
+                    {
+                        foreach (var buildDirectory in Directory.EnumerateDirectories(ffmpegRoot, "*", SearchOption.TopDirectoryOnly))
+                        {
+                            candidates.Add(Path.Combine(buildDirectory, executableName));
+                            candidates.Add(Path.Combine(buildDirectory, "bin", executableName));
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        Program.LogRuntime($"VIDEO_IMPORT_FPS_PROBE_SEARCH_WARNING root={ffmpegRoot} error={ex.GetType().Name}");
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Program.LogRuntime($"VIDEO_IMPORT_FPS_PROBE_SEARCH_WARNING root={root} error={ex.GetType().Name}");
+            }
+        }
+
+        // Search PATH last: prefer the FFprobe bundled beside the project FFmpeg
+        // tools over an unrelated system installation that may be a different build.
+        var path = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (var directory in path.Split(Path.PathSeparator,
+                     StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            candidates.Add(Path.Combine(directory, executableName));
+
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        foreach (var candidate in candidates.Distinct(comparer))
+        {
+            try
+            {
+                if (File.Exists(candidate))
+                    return Path.GetFullPath(candidate);
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                // Keep trying the remaining candidate locations.
+            }
+        }
+        return null;
+    }
+
+    private static double ParseProbeFrameRate(string value)
+    {
+        var parts = value.Split('/', 2);
+        double rate;
+        if (parts.Length == 2 &&
+            double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var numerator) &&
+            double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var denominator) &&
+            numerator > 0.0 && denominator > 0.0)
+        {
+            rate = numerator / denominator;
+        }
+        else if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out rate))
+        {
+            return 0.0;
+        }
+        return double.IsFinite(rate) && rate > 0.0 && rate <= 1000.0 ? rate : 0.0;
     }
 
     private void HandleImportEditorSongRequested()

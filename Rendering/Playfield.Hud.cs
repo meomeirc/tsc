@@ -3544,6 +3544,7 @@ public sealed partial class Playfield
             sourceHeight
         };
 
+        var drawTexture = asset.DrawTexture;
         for (var segmentIndex = 0; segmentIndex < segments.Count; segmentIndex++)
         {
             var segment = segments[segmentIndex];
@@ -3607,7 +3608,7 @@ public sealed partial class Playfield
                         Math.Max(1, destinationBottom - destinationTop));
 
                     _spriteBatch.Draw(
-                        asset.Texture,
+                        drawTexture,
                         destination,
                         sourceRect,
                         command.Color * command.Alpha,
@@ -3629,7 +3630,7 @@ public sealed partial class Playfield
                         anchorOffsetY / Math.Max(0.000001f, scaleY));
 
                     _spriteBatch.Draw(
-                        asset.Texture,
+                        drawTexture,
                         command.Position,
                         sourceRect,
                         command.Color * command.Alpha,
@@ -3904,10 +3905,85 @@ public sealed partial class Playfield
                     if (rendered)
                         continue;
 
+                    // A failed custom shader must use the compatibility RGB
+                    // texture. Do not let the YUV SpriteBatch path replace the
+                    // requested custom shader with the video conversion effect.
+                    if (command.Asset is { UsesYuvVideo: true } yuvFallbackAsset)
+                        _ = yuvFallbackAsset.Texture;
+
                     // If the native GLSL draw was rejected, retain a visible
                     // carrier-image fallback instead of silently dropping the
                     // entire background command.
                     BeginBatch(command, commandScissor);
+                }
+
+                if (command.Kind == SkinDrawCommandKind.Sprite && command.Shader is null &&
+                    command.Asset is { UsesYuvVideo: true } yuvAsset)
+                {
+                    var videoEffect = yuvAsset.PrepareYuvSpriteEffect();
+                    EndBatch();
+                    if (videoEffect is null)
+                    {
+                        // An unavailable shader/device path falls back to the
+                        // compatibility RGB texture before the normal draw below.
+                        _ = yuvAsset.Texture;
+                    }
+                    else
+                    {
+                        var fill = Math.Clamp(command.Fill, 0f, 1f);
+                        if (fill <= 0f)
+                            continue;
+
+                        _graphics.ScissorRectangle = commandScissor ?? originalScissor;
+                        var yuvSampler = command.NineSlice is not null
+                            ? SamplerState.PointClamp
+                            : SamplerState.LinearClamp;
+                        var yuvBlend = command.MultiplyBlend
+                            ? runtime.MultiplyRectBlendState
+                            : command.AdditiveBlend
+                                ? BlendState.Additive
+                                : BlendState.NonPremultiplied;
+                        _spriteBatch.Begin(
+                            samplerState: yuvSampler,
+                            blendState: yuvBlend,
+                            rasterizerState: commandScissor.HasValue ? _skinUiScissorRasterizerState : null,
+                            effect: videoEffect);
+                        if (command.NineSlice is not null)
+                        {
+                            DrawSkinNineSlice(command, fill);
+                        }
+                        else
+                        {
+                            // The YUV atlas is taller than the visible video. Always
+                            // restrict SpriteBatch sampling to the top Y/video rectangle.
+                            Rectangle? source = new Rectangle(0, 0, yuvAsset.Width, yuvAsset.Height);
+                            if (fill < 0.9999f)
+                                source = new Rectangle(0, 0,
+                                    Math.Max(1, (int)MathF.Round(yuvAsset.Width * fill)), yuvAsset.Height);
+                            else if (command.CropCover && command.Size.X > 0f && command.Size.Y > 0f)
+                                source = SkinRuntime.CalculateCoverSourceRect(
+                                    yuvAsset.Width, yuvAsset.Height,
+                                    Math.Max(1, (int)MathF.Round(command.Size.X)),
+                                    Math.Max(1, (int)MathF.Round(command.Size.Y)));
+
+                            var origin = new Vector2(
+                                (source?.Width ?? yuvAsset.Width) * command.Anchor.X,
+                                (source?.Height ?? yuvAsset.Height) * command.Anchor.Y);
+                            _spriteBatch.Draw(
+                                yuvAsset.DrawTexture,
+                                command.Position,
+                                source,
+                                command.Color * command.Alpha,
+                                command.Rotation,
+                                origin,
+                                command.Scale,
+                                command.SpriteEffects,
+                                0f);
+                        }
+                        _spriteBatch.End();
+                        _graphics.ScissorRectangle = originalScissor;
+                        continue;
+                    }
                 }
 
                 BeginBatch(command, commandScissor);
@@ -3952,7 +4028,7 @@ public sealed partial class Playfield
                             (source?.Width ?? asset.Width) * command.Anchor.X,
                             (source?.Height ?? asset.Height) * command.Anchor.Y);
                         _spriteBatch.Draw(
-                            asset.Texture,
+                            asset.DrawTexture,
                             command.Position,
                             source,
                             command.Color * command.Alpha,

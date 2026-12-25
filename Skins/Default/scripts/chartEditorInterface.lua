@@ -3250,12 +3250,22 @@ local function drawBackgroundVideoImportSettings(state, w, h, layer)
     local scale = ACTIVE_SCALE
     local base = layer or 230
     local panelW = math.max(1, math.min(760 * scale, w - 40 * scale))
-    local panelH = math.max(1, math.min(420 * scale, h - 40 * scale))
+    local panelH = math.max(1, math.min(540 * scale, h - 40 * scale))
     local x = (w - panelW) * 0.5
     local y = (h - panelH) * 0.5
     local padding = 28 * scale
     local quality = clamp(num(state.background_video_import_quality, 65), 0, 100)
     local outputFormat = tostring(state.background_video_import_format or "webm"):lower() == "mp4" and "mp4" or "webm"
+    local sourceFpsText = tostring(state.background_video_import_source_fps or "Unknown")
+    local outputFpsText = tostring(state.background_video_import_output_fps or "60")
+    local maxOutputFpsText = tostring(state.background_video_import_max_fps or "60")
+    local sourceResolutionText = tostring(state.background_video_import_source_resolution or "Unknown")
+    local outputHeightText = tostring(state.background_video_import_output_height or "1080")
+    local maxOutputHeightText = tostring(state.background_video_import_max_height or "1080")
+    local fpsEditing = tostring(state.visualizer_editing_field or "") == "background_video_fps"
+    local fpsFieldText = fpsEditing and tostring(state.visualizer_editing_text or "") or outputFpsText
+    local heightEditing = tostring(state.visualizer_editing_field or "") == "background_video_height"
+    local heightFieldText = heightEditing and tostring(state.visualizer_editing_text or "") or outputHeightText
 
     -- Match the preview visualizer modal: a dimming shield, accented panel,
     -- clearly separated settings area, and a fixed footer for the final action.
@@ -3272,7 +3282,7 @@ local function drawBackgroundVideoImportSettings(state, w, h, layer)
         x = x + padding, y = y + 25 * scale, size = fontSize("heading"),
         color = C.text, font = F.medium, anchor = "top-left", layer = base + 3,
     })
-    draw.text("Choose the output format and compression quality.", {
+    draw.text("Choose the output format, frame rate, output height and quality.", {
         x = x + padding, y = y + 56 * scale, size = fontSize("small"),
         color = C.muted, font = F.regular, anchor = "top-left", layer = base + 3,
     })
@@ -3305,15 +3315,112 @@ local function drawBackgroundVideoImportSettings(state, w, h, layer)
         size = fontSize("body"), color = C.text, font = F.medium,
         anchor = "top-left", layer = base + 5,
     })
-    draw.text(outputFormat == "mp4"
-            and "H.264 / MP4  ·  60 FPS  ·  MAX 1080P  ·  AUDIO REMOVED"
-            or "VP9 / WEBM  ·  60 FPS  ·  MAX 1080P  ·  AUDIO REMOVED", {
+    draw.text((outputFormat == "mp4" and "H.264 / MP4" or "VP9 / WEBM") ..
+            "  ·  " .. outputFpsText .. " FPS  ·  " .. outputHeightText .. "p MAX  ·  AUDIO REMOVED", {
         x = x + padding + 14 * scale, y = infoY + 48 * scale,
         size = fontSize("small"), color = C.muted, font = F.regular,
         anchor = "top-left", layer = base + 5,
     })
 
-    local qualityY = infoY + 112 * scale
+    local fpsY = infoY + 96 * scale
+    label("OUTPUT FRAME RATE", x + padding, fpsY, fontSize("small"), C.muted,
+        nil, base + 4, F.medium)
+    draw.text("SOURCE: " .. sourceFpsText .. " FPS  ·  OUTPUT RANGE: 1–" .. maxOutputFpsText .. " FPS", {
+        x = x + padding, y = fpsY + 24 * scale, size = fontSize("small"),
+        color = C.muted, font = F.regular, anchor = "top-left", layer = base + 5,
+    })
+
+    local fpsFieldW = 124 * scale
+    local fpsFieldH = 30 * scale
+    local fpsFieldX = x + panelW - padding - fpsFieldW
+    local fpsFieldY = fpsY - 5 * scale
+    UI.draw_input({
+        id = "editor_background_video_import_fps_value",
+        x = fpsFieldX, y = fpsFieldY, width = fpsFieldW, height = fpsFieldH,
+        label = "", text_size = fontSize("small"), text_color = C.text,
+        font = F.medium, background_color = fpsEditing and C.selected or C.button,
+        selected = fpsEditing, action = "editor.background_video_import.fps.edit",
+        value = "background_video_fps", hit_test_priority = 825, layer = base + 7,
+    })
+    local fpsTextMeasure = draw.measure_text(fpsFieldText, { font = F.medium, size = fontSize("small") })
+    local fpsTextWidth = math.min(math.max(1, fpsFieldW - 14 * scale), fpsTextMeasure)
+    local fpsTextLeft = fpsFieldX + (fpsFieldW - fpsTextWidth) * 0.5
+    local fpsSelectionStart = clamp(num(state.visualizer_editing_selection_start, 0), 0, #fpsFieldText)
+    local fpsSelectionEnd = clamp(num(state.visualizer_editing_selection_end, fpsSelectionStart), fpsSelectionStart, #fpsFieldText)
+    local fpsCaret = clamp(num(state.visualizer_editing_caret, #fpsFieldText), 0, #fpsFieldText)
+    local fpsCaretOffset = draw.measure_text(string.sub(fpsFieldText, 1,
+        clamp(num(state.visualizer_editing_caret_byte_index, fpsCaret), 0, #fpsFieldText)),
+        { font = F.medium, size = fontSize("small") })
+    local fpsSelectionStartOffset = draw.measure_text(string.sub(fpsFieldText, 1,
+        clamp(num(state.visualizer_editing_selection_start_byte_index, fpsSelectionStart), 0, #fpsFieldText)),
+        { font = F.medium, size = fontSize("small") })
+    local fpsSelectionEndOffset = draw.measure_text(string.sub(fpsFieldText, 1,
+        clamp(num(state.visualizer_editing_selection_end_byte_index, fpsSelectionEnd), 0, #fpsFieldText)),
+        { font = F.medium, size = fontSize("small") })
+    if fpsEditing and fpsSelectionEnd > fpsSelectionStart and fpsSelectionEndOffset > fpsSelectionStartOffset then
+        draw.rect({ x = fpsTextLeft + fpsSelectionStartOffset, y = fpsFieldY + 5 * scale,
+            width = fpsSelectionEndOffset - fpsSelectionStartOffset, height = fpsFieldH - 10 * scale,
+            color = C.accent_dim, layer = base + 8 })
+    end
+    draw.text(fpsFieldText, { x = fpsFieldX + fpsFieldW * 0.5, y = fpsFieldY + fpsFieldH * 0.5,
+        size = fontSize("small"), color = fpsEditing and C.text or C.muted, font = F.medium,
+        anchor = "center", layer = base + 9 })
+    if fpsEditing then
+        local caretX = math.min(fpsFieldX + fpsFieldW - 7 * scale, fpsTextLeft + fpsCaretOffset)
+        draw.rect({ x = caretX, y = fpsFieldY + 7 * scale, width = 2 * scale,
+            height = fpsFieldH - 14 * scale, color = C.text, layer = base + 10 })
+    end
+
+    local heightY = fpsY + 68 * scale
+    label("OUTPUT HEIGHT", x + padding, heightY, fontSize("small"), C.muted,
+        nil, base + 4, F.medium)
+    draw.text("SOURCE: " .. sourceResolutionText .. "  ·  MAX OUTPUT HEIGHT: " .. maxOutputHeightText .. " px", {
+        x = x + padding, y = heightY + 24 * scale, size = fontSize("small"),
+        color = C.muted, font = F.regular, anchor = "top-left", layer = base + 5,
+    })
+
+    local heightFieldW = 124 * scale
+    local heightFieldH = 30 * scale
+    local heightFieldX = x + panelW - padding - heightFieldW
+    local heightFieldY = heightY - 5 * scale
+    UI.draw_input({
+        id = "editor_background_video_import_height_value",
+        x = heightFieldX, y = heightFieldY, width = heightFieldW, height = heightFieldH,
+        label = "", text_size = fontSize("small"), text_color = C.text,
+        font = F.medium, background_color = heightEditing and C.selected or C.button,
+        selected = heightEditing, action = "editor.background_video_import.height.edit",
+        value = "background_video_height", hit_test_priority = 826, layer = base + 7,
+    })
+    local heightTextMeasure = draw.measure_text(heightFieldText, { font = F.medium, size = fontSize("small") })
+    local heightTextWidth = math.min(math.max(1, heightFieldW - 14 * scale), heightTextMeasure)
+    local heightTextLeft = heightFieldX + (heightFieldW - heightTextWidth) * 0.5
+    local heightSelectionStart = clamp(num(state.visualizer_editing_selection_start, 0), 0, #heightFieldText)
+    local heightSelectionEnd = clamp(num(state.visualizer_editing_selection_end, heightSelectionStart), heightSelectionStart, #heightFieldText)
+    local heightCaret = clamp(num(state.visualizer_editing_caret, #heightFieldText), 0, #heightFieldText)
+    local heightCaretOffset = draw.measure_text(string.sub(heightFieldText, 1,
+        clamp(num(state.visualizer_editing_caret_byte_index, heightCaret), 0, #heightFieldText)),
+        { font = F.medium, size = fontSize("small") })
+    local heightSelectionStartOffset = draw.measure_text(string.sub(heightFieldText, 1,
+        clamp(num(state.visualizer_editing_selection_start_byte_index, heightSelectionStart), 0, #heightFieldText)),
+        { font = F.medium, size = fontSize("small") })
+    local heightSelectionEndOffset = draw.measure_text(string.sub(heightFieldText, 1,
+        clamp(num(state.visualizer_editing_selection_end_byte_index, heightSelectionEnd), 0, #heightFieldText)),
+        { font = F.medium, size = fontSize("small") })
+    if heightEditing and heightSelectionEnd > heightSelectionStart and heightSelectionEndOffset > heightSelectionStartOffset then
+        draw.rect({ x = heightTextLeft + heightSelectionStartOffset, y = heightFieldY + 5 * scale,
+            width = heightSelectionEndOffset - heightSelectionStartOffset, height = heightFieldH - 10 * scale,
+            color = C.accent_dim, layer = base + 8 })
+    end
+    draw.text(heightFieldText, { x = heightFieldX + heightFieldW * 0.5, y = heightFieldY + heightFieldH * 0.5,
+        size = fontSize("small"), color = heightEditing and C.text or C.muted, font = F.medium,
+        anchor = "center", layer = base + 9 })
+    if heightEditing then
+        local heightCaretX = math.min(heightFieldX + heightFieldW - 7 * scale,
+            heightTextLeft + heightCaretOffset)
+        draw.rect({ x = heightCaretX, y = heightFieldY + 7 * scale, width = 2 * scale,
+            height = heightFieldH - 14 * scale, color = C.text, layer = base + 10 })
+    end
+    local qualityY = infoY + 208 * scale
     label("VIDEO QUALITY", x + padding, qualityY, fontSize("small"), C.muted,
         nil, base + 4, F.medium)
     draw.text(tostring(math.floor(quality + 0.5)) .. "%", {

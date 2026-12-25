@@ -1038,6 +1038,12 @@ public sealed partial class Playfield
             ["background_video_import_file_name"] = _editorBackgroundVideoImportFileName,
             ["background_video_import_quality"] = _editorBackgroundVideoImportQuality,
             ["background_video_import_format"] = _editorBackgroundVideoImportFormat,
+            ["background_video_import_source_fps"] = GetEditorBackgroundVideoImportSourceFrameRateLabel(),
+            ["background_video_import_output_fps"] = FormatEditorVideoFrameRate(_editorBackgroundVideoImportFrameRate),
+            ["background_video_import_max_fps"] = FormatEditorVideoFrameRate(GetEditorBackgroundVideoImportMaximumFrameRate()),
+            ["background_video_import_source_resolution"] = GetEditorBackgroundVideoImportSourceResolutionLabel(),
+            ["background_video_import_output_height"] = _editorBackgroundVideoImportHeight,
+            ["background_video_import_max_height"] = GetEditorBackgroundVideoImportMaximumHeight(),
             ["meta_preview_video_export_enabled"] = CanExportEditorPreviewVideo(),
             ["meta_preview_visualizer_enabled"] = CanPreviewEditorVideoVisualizer(),
             ["visualizer_settings_open"] = _editorVisualizerSettingsOpen,
@@ -1195,7 +1201,9 @@ public sealed partial class Playfield
         if (_editorStutterPatternDropdownOpen && name != "editor.stutter.pattern")
             _editorStutterPatternDropdownOpen = false;
         if (_editorVisualizerEditingField is not null &&
-            !(name == "editor.visualizer.edit_value" &&
+            !((name == "editor.visualizer.edit_value" ||
+               name == "editor.background_video_import.fps.edit" ||
+               name == "editor.background_video_import.height.edit") &&
               string.Equals(value as string, _editorVisualizerEditingField, StringComparison.Ordinal)))
             CommitEditorVisualizerValueEdit();
         if (_editorMetaBbCodeStripOpen && name != "editor.meta.bbcode" &&
@@ -1538,6 +1546,12 @@ public sealed partial class Playfield
                 SaveEditorBackgroundVideoImportQuality();
                 return true;
             }
+            case "editor.background_video_import.fps.edit":
+                BeginEditorVisualizerValueEdit("background_video_fps");
+                return true;
+            case "editor.background_video_import.height.edit":
+                BeginEditorVisualizerValueEdit("background_video_height");
+                return true;
             case "editor.background_video_import.confirm":
                 EditorMediaPickRequested?.Invoke("video_import_confirm");
                 return true;

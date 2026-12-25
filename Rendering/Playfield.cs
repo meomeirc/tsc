@@ -8200,6 +8200,35 @@ public sealed partial class Playfield
 
         if (_editorBackgroundVideoImportSettingsOpen)
         {
+            if (_editorVisualizerEditingField is "background_video_fps" or "background_video_height")
+            {
+                var editingHeight = string.Equals(_editorVisualizerEditingField,
+                    "background_video_height", StringComparison.Ordinal);
+                UpdateEditorTextFieldMouseDrag();
+                if (HandleEditorTextFieldKeyboard("visualizer:" + _editorVisualizerEditingField,
+                        ref _editorVisualizerEditingText, ref _editorVisualizerEditingCaret,
+                        ref _editorVisualizerEditingSelectionAnchor,
+                        ref _editorVisualizerEditingReplaceOnNextKey,
+                        keyboard, previousKeyboard,
+                        (current, character) => editingHeight
+                            ? current.Length < 4 && char.IsDigit(character)
+                            : current.Length < 10 && (char.IsDigit(character) ||
+                                ((character == '.' || character == ',') &&
+                                 !current.Contains('.') && !current.Contains(',')))))
+                    return;
+
+                if (KeybindSettings.IsPressed("editor_cancel") || KeybindSettings.IsPressed("menu_back"))
+                {
+                    CancelEditorVisualizerValueEdit();
+                    return;
+                }
+                if (KeybindSettings.IsTextFieldCommitPressed() ||
+                    KeybindSettings.IsPressed("editor_field_next") ||
+                    KeybindSettings.IsPressed("editor_field_previous"))
+                    CommitEditorVisualizerValueEdit();
+                return;
+            }
+
             if (KeybindSettings.IsPressed("editor_cancel") || KeybindSettings.IsPressed("menu_back"))
                 CloseEditorBackgroundVideoImportSettings();
             return;

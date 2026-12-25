@@ -25,3 +25,8 @@
 /importer:EffectImporter
 /processor:EffectProcessor
 /build:SkinQuad3D.fx
+
+#begin YuvVideo.fx
+/importer:EffectImporter
+/processor:EffectProcessor
+/build:YuvVideo.fx
