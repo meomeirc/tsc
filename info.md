@@ -1,5 +1,10 @@
 hi hello for bugs and feedbacks ping me (@phogis)
 
+# 0.0.73
+
+- added GPU YUV video playback using shader in favor of CPU YUV->RGBA conversion
+- added frame rate and resolution options for video import
+
 # 0.0.72
 
 - added full tsts send for lan test as required by tstr 1.2.0. use legacy mode for lan testing on 1.1.0
