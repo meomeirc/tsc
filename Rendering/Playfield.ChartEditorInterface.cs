@@ -496,6 +496,20 @@ public sealed partial class Playfield
             panelAttributes.Add(item);
         }
 
+        var panelCopyDifficultyOptions = _editorPanelAnimationBankCopyAvailableSources
+            .Select(code =>
+            {
+                var count = _editorDifficultyStates.TryGetValue(code, out var difficultyState)
+                    ? difficultyState.Chart.Events.Count(IsEditorPanelAnimationTrackEvent)
+                    : 0;
+                var item = EditorUiItem($"panel_copy_difficulty_{code}",
+                    $"{GetEditorDifficultyName(code).ToUpperInvariant()}  ·  {count} NOTES",
+                    "editor.panel_copy_bank.source", code,
+                    string.Equals(code, _editorPanelAnimationBankCopySourceCode, StringComparison.OrdinalIgnoreCase));
+                item["note_count"] = count;
+                return (object?)item;
+            }).ToList();
+
         var snapOptions = EditorSnapDivisors.Select((divisor, index) =>
             (object?)EditorUiItem($"snap_{index}", $"1/{divisor}", "editor.snap", divisor, divisor == _editorSnapDivisor)).ToList();
         var metronomeOptions = EditorMetronomeDivisors.Select((divisor, index) =>
@@ -970,6 +984,14 @@ public sealed partial class Playfield
             ["panel_duration"] = EditorUiItem("panel_duration", "DURATION", "editor.panel_duration", null, _editorMenuSection == EditorMenuSection.Duration),
             ["panel_replace"] = EditorUiItem("panel_replace", "REPLACE SELECTION", "editor.panel_replace"),
             ["panel_attributes"] = panelAttributes,
+            ["panel_copy_bank_button"] = EditorUiItem("panel_copy_bank_button", "COPY FROM DIFFICULTY",
+                "editor.panel_copy_bank.open"),
+            ["panel_copy_bank_modal_open"] = _editorPanelAnimationBankCopyModalOpen,
+            ["panel_copy_bank_sources"] = panelCopyDifficultyOptions,
+            ["panel_copy_bank_selected_source"] = _editorPanelAnimationBankCopySourceCode ?? string.Empty,
+            ["panel_copy_bank_selected_source_name"] = string.IsNullOrWhiteSpace(_editorPanelAnimationBankCopySourceCode)
+                ? string.Empty : GetEditorDifficultyName(_editorPanelAnimationBankCopySourceCode),
+            ["panel_copy_bank_preserve_timing"] = _editorPanelAnimationBankCopyPreserveTiming,
             ["snap_options"] = snapOptions,
             ["metronome_options"] = metronomeOptions,
             ["scroll_speed"] = $"{_projection.ScrollSpeedScale:0.00}x",
@@ -1294,6 +1316,20 @@ public sealed partial class Playfield
                 return true;
             case "editor.panel_replace":
                 ReplaceSelectedEditorNotes(); return true;
+            case "editor.panel_copy_bank.open":
+                OpenEditorPanelAnimationBankCopyModal(); return true;
+            case "editor.panel_copy_bank.block":
+                return true;
+            case "editor.panel_copy_bank.close":
+                CloseEditorPanelAnimationBankCopyModal(); return true;
+            case "editor.panel_copy_bank.source":
+                SelectEditorPanelAnimationBankCopySource(value as string); return true;
+            case "editor.panel_copy_bank.preserve_timing":
+                ToggleEditorPanelAnimationBankCopyPreserveTiming(); return true;
+            case "editor.panel_copy_bank.merge":
+                ApplyEditorPanelAnimationBankCopy(merge: true); return true;
+            case "editor.panel_copy_bank.override":
+                ApplyEditorPanelAnimationBankCopy(merge: false); return true;
             case "editor.menu.close":
                 CloseEditorInterfaceMenu(); return true;
             case "editor.snap":

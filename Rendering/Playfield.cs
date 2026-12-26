@@ -1670,6 +1670,8 @@ public sealed partial class Playfield
 
     public void ConfigureChartEditor(bool enabled, bool deferChartDependentWork = false)
     {
+        if (!enabled)
+            CloseEditorPanelAnimationBankCopyModal();
         if (!enabled && _editorPreviewMode)
             SetEditorPreviewMode(false);
         var enteringEditor = enabled && !_chartEditorMode;
@@ -1966,6 +1968,7 @@ public sealed partial class Playfield
 
     public void StopPlaybackForEditorExit(bool preserveEditorModeForTransition = false)
     {
+        CloseEditorPanelAnimationBankCopyModal();
         _holdGameplayIntroUntilTransitionComplete = false;
         _gameplayStartupHiddenDrawFrames = 0;
         StopEditorPreviewPlayback();
@@ -8198,6 +8201,13 @@ public sealed partial class Playfield
             return;
         }
 
+        if (_editorPanelAnimationBankCopyModalOpen)
+        {
+            if (KeybindSettings.IsPressed("editor_cancel") || KeybindSettings.IsPressed("menu_back"))
+                CloseEditorPanelAnimationBankCopyModal();
+            return;
+        }
+
         if (_editorBackgroundVideoImportSettingsOpen)
         {
             if (_editorVisualizerEditingField is "background_video_fps" or "background_video_height")
@@ -13724,9 +13734,9 @@ public sealed partial class Playfield
         }
     }
 
-    // Fast path for gameplay-note edits. Note placement/movement/deletion does not
-    // change tempo, gear, panel animation data, or projection geometry, so rebuilding
-    // those chart-wide systems on every note edit only adds avoidable main-thread work.
+    // Fast path for ordinary note edits. They do not require a full tempo, gear,
+    // or projection rebuild; edits that touch panel tracks refresh the dedicated
+    // skin animation data separately below.
     private void RefreshAfterEditorNoteMutation(bool rebuildTwinPairing, bool rebuildLinkGraph,
         IReadOnlyCollection<ChartEvent>? changedEvents = null,
         IReadOnlyCollection<int>? affectedTrackIndices = null,
@@ -13761,6 +13771,20 @@ public sealed partial class Playfield
         }
         else
             AresLoader.FinalizeEvents(_chart);
+
+        var panelTracksChanged = affectedTrackIndices?.Any(track => track is >= 17 and <= 20) == true ||
+            changedEvents?.Any(IsEditorPanelAnimationEvent) == true;
+        if (panelTracksChanged && _tempo is not null)
+        {
+            // Drag/cut/paste use the fast event-delta path. Keep the skin-owned
+            // panel_tracks tables in sync without rebuilding tempo, gear, or the
+            // gameplay projection; the Lua animation runtime detects the new table
+            // and rebuilds its event cursors on the next update.
+            _skinRuntime.SetPanelTracks(_chart, _tempo);
+            _pauseSkinRuntime.SetPanelTracks(_chart, _tempo);
+            _resultSkinRuntime.SetPanelTracks(_chart, _tempo);
+        }
+
         if (rebuildLinkGraph)
         {
             LinkBuilder.Build(_chart);

@@ -47,6 +47,10 @@ public sealed partial class Playfield
     private int _editorPanelsConnectorPreviewTick = -1;
     private readonly Dictionary<(int Tick, int Track), ChartEvent> _editorPanelEventsByCell = new();
     private readonly Dictionary<int, int> _editorPanelsNextEventIndexByTrack = new();
+    private bool _editorPanelAnimationBankCopyModalOpen;
+    private string? _editorPanelAnimationBankCopySourceCode;
+    private bool _editorPanelAnimationBankCopyPreserveTiming = true;
+    private readonly List<string> _editorPanelAnimationBankCopyAvailableSources = new();
 
     private static Color GetEditorPanelsAttributeColor(int attr) => attr switch
     {
@@ -61,9 +65,13 @@ public sealed partial class Playfield
         _ => Color.White
     };
 
+    private static bool IsEditorPanelAnimationTrackEvent(ChartEvent ev)
+        => ev.Kind == "Note" && ev.Track is >= 17 and <= 20 && ev.Attr is >= 101 and <= 108;
+
+    // Reconstructed callback-loop copies are runtime panel cues too, but only
+    // authored RawType=1 notes should be directly selectable/editable in the panel.
     private static bool IsEditorPanelAnimationEvent(ChartEvent ev)
-        => ev.Kind == "Note" && ev.RawType == 1 &&
-           ev.Track is >= 17 and <= 20 && ev.Attr is >= 101 and <= 108;
+        => IsEditorPanelAnimationTrackEvent(ev) && ev.RawType == 1;
 
     // All panel animation attributes use the same short 6-tick placement default.
     private int GetDefaultEditorPanelAnimationDuration(int attr)
@@ -362,12 +370,238 @@ public sealed partial class Playfield
         return best;
     }
 
+    private void OpenEditorPanelAnimationBankCopyModal()
+    {
+        if (!_chartEditorMode || !_editorPanelsViewEnabled || _chart is null)
+            return;
+
+        // Keep any unsaved changes in the active difficulty before resolving sibling
+        // charts. HasEditorDifficultyChart lazily loads an available sibling into the
+        // same per-difficulty state dictionary used by the difficulty switcher.
+        StoreActiveEditorDifficulty();
+        var activeCode = _editorActiveDifficultyCode ?? GetEditorDifficultyCode(_chart.Difficulty, _sourceName);
+        _editorPanelAnimationBankCopyAvailableSources.Clear();
+        foreach (var code in EditorDifficultyCodes)
+        {
+            if (string.Equals(code, activeCode, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (HasEditorDifficultyChart(code))
+                _editorPanelAnimationBankCopyAvailableSources.Add(code);
+        }
+
+        _editorPanelAnimationBankCopySourceCode = _editorPanelAnimationBankCopyAvailableSources.FirstOrDefault();
+        // Preserve song time by default so copied cues keep their real-time placement
+        // when the source and destination difficulties use different tempo maps.
+        _editorPanelAnimationBankCopyPreserveTiming = true;
+        _editorPanelAnimationBankCopyModalOpen = true;
+        _statusMessage = _editorPanelAnimationBankCopyAvailableSources.Count > 0
+            ? "Choose a difficulty and how to copy its animation bank."
+            : "No other difficulty charts are available to copy animations from.";
+    }
+
+    private void CloseEditorPanelAnimationBankCopyModal()
+    {
+        _editorPanelAnimationBankCopyModalOpen = false;
+        _editorPanelAnimationBankCopySourceCode = null;
+        _editorPanelAnimationBankCopyPreserveTiming = true;
+    }
+
+    private void SelectEditorPanelAnimationBankCopySource(string? difficultyCode)
+    {
+        if (!_editorPanelAnimationBankCopyModalOpen || string.IsNullOrWhiteSpace(difficultyCode))
+            return;
+        var normalized = GetEditorDifficultyCode(difficultyCode);
+        if (!_editorPanelAnimationBankCopyAvailableSources.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+            return;
+        _editorPanelAnimationBankCopySourceCode = normalized;
+    }
+
+    private void ToggleEditorPanelAnimationBankCopyPreserveTiming()
+    {
+        if (!_editorPanelAnimationBankCopyModalOpen)
+            return;
+        _editorPanelAnimationBankCopyPreserveTiming = !_editorPanelAnimationBankCopyPreserveTiming;
+    }
+
+    private static ChartEvent CloneEditorPanelAnimationEvent(ChartEvent source, int eventIndex)
+        => new()
+        {
+            Tick = source.Tick,
+            Track = source.Track,
+            Attr = source.Attr,
+            RawType = source.RawType,
+            // Recompute the ARES type definition for the destination chart; a
+            // source difficulty's type-table index is not portable across charts.
+            TypeIndex = -1,
+            Duration = source.Duration,
+            NoteType = source.NoteType,
+            EventIndex = eventIndex,
+            LinePair = -1,
+            TwinPairId = null,
+            LoopReconstructed = source.LoopReconstructed,
+            LoopPhase = source.LoopPhase,
+            Kind = "Note",
+            Value = source.Value,
+            Instrument = source.Instrument,
+            Velocity = source.Velocity,
+            Pan = source.Pan
+        };
+
+    private void ApplyEditorPanelAnimationBankCopy(bool merge)
+    {
+        if (!_chartEditorMode || !_editorPanelsViewEnabled || _chart is null)
+            return;
+        var sourceCode = _editorPanelAnimationBankCopySourceCode;
+        if (string.IsNullOrWhiteSpace(sourceCode) ||
+            !_editorPanelAnimationBankCopyAvailableSources.Contains(sourceCode, StringComparer.OrdinalIgnoreCase) ||
+            !HasEditorDifficultyChart(sourceCode) ||
+            !_editorDifficultyStates.TryGetValue(sourceCode, out var sourceState))
+        {
+            _statusMessage = "Choose an available source difficulty first.";
+            return;
+        }
+
+        var preserveTiming = _editorPanelAnimationBankCopyPreserveTiming;
+        if (preserveTiming && _tempo is null)
+        {
+            _statusMessage = "Cannot preserve animation timing because the destination tempo map is unavailable.";
+            return;
+        }
+        var sourceTempo = preserveTiming ? new TempoMap(sourceState.Chart) : null;
+        var destinationTempo = preserveTiming ? _tempo : null;
+        var sourceAudioOriginSeconds = sourceTempo?.TickToSeconds(sourceState.Chart.AudioOriginTick) ?? 0.0;
+        var destinationAudioOriginSeconds = destinationTempo?.TickToSeconds(_chart.AudioOriginTick) ?? 0.0;
+        var sourceNotes = sourceState.Chart.Events
+            .Where(IsEditorPanelAnimationTrackEvent)
+            .OrderBy(ev => ev.Tick)
+            .ThenBy(ev => ev.Track)
+            .ThenBy(ev => ev.EventIndex)
+            .Select(ev =>
+            {
+                if (sourceTempo is null || destinationTempo is null)
+                    return (Event: ev, Tick: ev.Tick, Duration: ev.Duration);
+
+                // Keep each cue at the same elapsed chart/song time, not at the
+                // same musical tick. Convert both boundaries so long cues retain
+                // their real-time duration when the source and destination tempo
+                // maps or ticks-per-beat differ.
+                var startSeconds = sourceTempo.TickToSeconds(ev.Tick) - sourceAudioOriginSeconds;
+                var endSeconds = sourceTempo.TickToSeconds(ev.EndTick) - sourceAudioOriginSeconds;
+                var mappedStartSeconds = destinationAudioOriginSeconds + startSeconds;
+                var mappedEndSeconds = destinationAudioOriginSeconds + endSeconds;
+                var mappedStart = (int)Math.Clamp(Math.Round(destinationTempo.SecondsToTick(mappedStartSeconds),
+                    MidpointRounding.AwayFromZero), 0.0, int.MaxValue);
+                var mappedEnd = mappedStart < int.MaxValue
+                    ? (int)Math.Clamp(Math.Round(destinationTempo.SecondsToTick(mappedEndSeconds),
+                        MidpointRounding.AwayFromZero), (double)mappedStart + 1.0, int.MaxValue)
+                    : int.MaxValue;
+                return (Event: ev, Tick: mappedStart, Duration: Math.Max(1, mappedEnd - mappedStart));
+            })
+            .ToArray();
+        var currentNotes = _chart.Events.Where(IsEditorPanelAnimationTrackEvent).ToHashSet();
+        var existingCells = _chart.Events
+            .Where(IsEditorPanelAnimationTrackEvent)
+            .Select(ev => (ev.Tick, ev.Track))
+            .ToHashSet();
+        var undoSnapshot = CaptureEditorChartSnapshot();
+        if (undoSnapshot is null)
+        {
+            _statusMessage = "Could not capture the current chart for Undo.";
+            return;
+        }
+
+        if (!merge)
+        {
+            if (currentNotes.Count > 0)
+                DeleteEditorEvents(currentNotes);
+            existingCells.Clear();
+        }
+
+        var added = 0;
+        var skipped = 0;
+        var nextEventIndexByTrack = new Dictionary<int, int>();
+        foreach (var sourceItem in sourceNotes)
+        {
+            var source = sourceItem.Event;
+            var cell = (sourceItem.Tick, source.Track);
+            // Keep panel-track cells unique in both modes. MERGE also protects
+            // destination cells; OVERRIDE starts with an empty occupancy set.
+            if (!existingCells.Add(cell))
+            {
+                skipped++;
+                continue;
+            }
+            if (!nextEventIndexByTrack.TryGetValue(source.Track, out var nextEventIndex))
+            {
+                nextEventIndex = _chart.Tracks
+                    .Where(track => track.TrackIndex == source.Track)
+                    .SelectMany(track => track.Events)
+                    .Select(ev => ev.EventIndex)
+                    .DefaultIfEmpty(-1)
+                    .Max() + 1;
+            }
+
+            var destination = GetOrCreateEditorTrack(source.Track);
+            var clone = CloneEditorPanelAnimationEvent(source, nextEventIndex);
+            clone.Tick = sourceItem.Tick;
+            clone.Duration = sourceItem.Duration;
+            if (preserveTiming)
+                clone.NoteType = clone.Duration > 6 ? NoteType.SingleLong : NoteType.Single;
+            InsertEditorPanelEventIntoTrack(destination, clone);
+            nextEventIndexByTrack[source.Track] = nextEventIndex + 1;
+            added++;
+        }
+
+        // An empty-source override is still meaningful when it clears existing
+        // notes. Avoid an Undo entry only when the operation truly changes nothing.
+        var changed = added > 0 || (!merge && currentNotes.Count > 0);
+        if (!changed)
+        {
+            CloseEditorPanelAnimationBankCopyModal();
+            _statusMessage = merge
+                ? $"No new animation notes to merge from {GetEditorDifficultyName(sourceCode)}."
+                : $"{GetEditorDifficultyName(sourceCode)} has no animation notes, and the current bank is already empty.";
+            return;
+        }
+
+        if (!CommitEditorUndoSnapshot(undoSnapshot))
+        {
+            RestoreEditorChartSnapshot(undoSnapshot);
+            _statusMessage = "Copy cancelled because the editor could not commit the change to Undo history.";
+            return;
+        }
+
+        ClearEditorMultiSelection();
+        _editorSelectedGridCells.Clear();
+        _editorPanelsSelectedEmptyCell = null;
+        _selectedEventKey = null;
+        _selectedBeatTick = null;
+        _selectedBeatTrack = null;
+        _editorSelectedLinkRoot = null;
+        _editorSelectedHoldEnd = false;
+        _editorPanelsConnectorAwaitTarget = false;
+        _editorPanelsConnectorPreviewValid = false;
+        _editorPanelsConnectorClickPending = false;
+        RefreshAfterEditorMutation();
+        StoreActiveEditorDifficulty();
+        CloseEditorPanelAnimationBankCopyModal();
+
+        var sourceName = GetEditorDifficultyName(sourceCode);
+        var timingLabel = preserveTiming ? " at preserved song times" : " at matching ticks";
+        _statusMessage = merge
+            ? $"Merged {added} animation note(s) from {sourceName}{timingLabel}; skipped {skipped} occupied cell(s)."
+            : skipped > 0
+                ? $"Replaced the animation bank with {added} note(s) from {sourceName}{timingLabel}; skipped {skipped} cue(s) that share a destination cell."
+                : $"Replaced the animation bank with {added} note(s) from {sourceName}{timingLabel}.";
+    }
+
     private void ToggleEditorPanelsView()
     {
         if (!_chartEditorMode || _chart is null)
             return;
 
         _editorPanelsViewEnabled = !_editorPanelsViewEnabled;
+        CloseEditorPanelAnimationBankCopyModal();
         _editorMenuSection = EditorMenuSection.None;
         _editorSelectLineDragging = false;
         _editorSelectLineStartTrack = -1;
@@ -461,6 +695,15 @@ public sealed partial class Playfield
         {
             _statusMessage = "Panel connector: click a source animation note, then click any later tick to set its duration end.";
         }
+    }
+
+    private void RefreshEditorPanelsConnectorAwaitTargetFromSelection()
+    {
+        if (!_editorConnectorMode)
+            return;
+        _editorPanelsConnectorAwaitTarget = GetSelectedEditorDurationSelection()
+            .Any(IsEditorPanelAnimationEvent);
+        _editorPanelsConnectorPreviewValid = false;
     }
 
     private void SelectEditorPanelAttribute(int attr)
@@ -841,6 +1084,18 @@ public sealed partial class Playfield
             return true;
         }
 
+        if (_editorConnectorMode && shift && selectedNote is not null)
+        {
+            // The connector modifier doubles as the panel multi-select modifier:
+            // when it is held over an existing animation cue, selection wins over
+            // choosing that cue as a duration endpoint/source.
+            BeginEditorPanelsMarquee(point, currentTick, currentState, virtualWidth, virtualHeight);
+            _editorPanelsPendingSelectNote = selectedNote;
+            _editorPanelsPendingSelectAdditive = true;
+            _statusMessage = "Shift-click selects animation notes while the connector is active; release Shift to set a duration endpoint.";
+            return true;
+        }
+
         if (selectedNoteIsAlreadySelected && !shift)
         {
             SelectEditorPanelsNote(selectedNote!, durationGrip, false,
@@ -957,7 +1212,10 @@ public sealed partial class Playfield
                 _selectedEventKey = _editorMultiSelectedEvents.Count > 0
                     ? KeyOf(_editorMultiSelectedEvents.First())
                     : null;
-                _statusMessage = "Panel note removed from multi-selection.";
+                RefreshEditorPanelsConnectorAwaitTargetFromSelection();
+                _statusMessage = _editorConnectorMode && _editorPanelsConnectorAwaitTarget
+                    ? "Panel note removed from selection; connector remains ready for the selected notes."
+                    : "Panel note removed from multi-selection.";
                 return;
             }
             AddEditorMultiSelectedEvent(selectedNote);
@@ -973,6 +1231,7 @@ public sealed partial class Playfield
         _editorTrack = selectedNote.Track;
         _editorSelectedLinkRoot = null;
         _editorSelectedHoldEnd = durationGrip;
+        RefreshEditorPanelsConnectorAwaitTargetFromSelection();
         _statusMessage = durationGrip
             ? $"Selected panel note attr {selectedNote.Attr}; drag its duration handle to resize."
             : beginDrag
@@ -1539,6 +1798,13 @@ public sealed partial class Playfield
             : null;
         _editorHoverCacheValid = false;
 
+        // A connector may already be active before the user marquee-selects its
+        // source cues. Make that completed selection immediately usable as the
+        // connector source instead of requiring a tool off/on cycle.
+        _editorPanelsConnectorAwaitTarget = _editorConnectorMode &&
+            _editorMultiSelectedEvents.Any(IsEditorPanelAnimationEvent);
+        _editorPanelsConnectorPreviewValid = false;
+
         if (_editorMultiSelectedEvents.Count > 0)
         {
             ChartEvent? first = null;
@@ -1554,7 +1820,9 @@ public sealed partial class Playfield
             if (first is not null)
                 _editorTrack = first.Track;
         }
-        _statusMessage = $"Rectangle selected {_editorMultiSelectedEvents.Count} animation note(s) across {selectedTracks.Count} track(s); empty cells ignored.";
+        _statusMessage = _editorPanelsConnectorAwaitTarget
+            ? $"Rectangle selected {_editorMultiSelectedEvents.Count} animation note(s). Connector ready; click a later tick to set their duration ends."
+            : $"Rectangle selected {_editorMultiSelectedEvents.Count} animation note(s) across {selectedTracks.Count} track(s); empty cells ignored.";
     }
 
     private void DrawEditorPanelsView(double currentTick, GearState currentState)
@@ -1694,6 +1962,46 @@ public sealed partial class Playfield
             if (float.IsFinite(endpointY) && endpointY >= area.Top && endpointY < area.Bottom)
                 DrawEditorPanelLine(new Vector2(area.Left, endpointY), new Vector2(area.Right, endpointY),
                     new Color(115, 195, 255, 190), Math.Max(1f, unit));
+        }
+
+        // Match the gameplay connector's pointer-following status badge. Panel
+        // connectors set animation duration endpoints rather than creating link
+        // chains, so the prompt names the selected source and hovered tick/note.
+        if (_editorConnectorMode && _editorMouseHoverActive &&
+            !_editorPanelUsingSharedDrag && !_editorPanelsMarqueeSelecting &&
+            area.Contains((int)_editorPointerPosition.X, (int)_editorPointerPosition.Y))
+        {
+            var selectedSources = GetSelectedEditorDurationSelection()
+                .Where(IsEditorPanelAnimationEvent)
+                .OrderBy(ev => ev.Tick).ThenBy(ev => ev.Track).ToArray();
+            var source = selectedSources.FirstOrDefault();
+            var hoveredNote = FindEditorPanelsNoteAtPoint(_editorPointerPosition, currentTick, currentState,
+                width, height, out _, out _);
+            var hoverTick = GetEditorPanelsSnappedTickAtY(
+                Math.Clamp(_editorPointerPosition.Y, area.Top, area.Bottom - 1), currentTick, currentState);
+            string connectorText;
+            if (!_editorPanelsConnectorAwaitTarget || source is null)
+            {
+                connectorText = hoveredNote is not null
+                    ? $"SOURCE {hoveredNote.Tick}/{hoveredNote.Track} · CLICK TO SET DURATION END"
+                    : "CONNECTOR TOOL ACTIVE · CLICK A SOURCE ANIMATION NOTE";
+            }
+            else if (hoveredNote is not null && hoveredNote.Tick == hoverTick)
+            {
+                connectorText = hoveredNote.Tick <= source.Tick
+                    ? "CHOOSE A LATER TICK"
+                    : $"TARGET {hoveredNote.Tick}/{hoveredNote.Track} · CLICK TO SET DURATION END";
+            }
+            else
+            {
+                connectorText = hoverTick <= source.Tick
+                    ? $"SOURCE {source.Tick}/{source.Track} · MOVE TO A LATER TICK"
+                    : $"TARGET TICK {hoverTick} · CLICK TO SET DURATION END";
+            }
+            if (selectedSources.Length > 1 && _editorPanelsConnectorAwaitTarget && source is not null)
+                connectorText += $" · {selectedSources.Length} SOURCES";
+            DrawEditorHoverIndicator(connectorText, _editorPointerPosition, 4f,
+                new Color(52, 211, 153), Color.White);
         }
 
         // Hollow outline follows the mouse at the exact snapped placement cell;

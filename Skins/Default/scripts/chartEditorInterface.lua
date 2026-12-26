@@ -461,7 +461,9 @@ local function drawToolbar(state, screenWidth, x, stripY, width, layer)
         local attrGap = 4 * ACTIVE_SCALE
         local attrH = 32 * ACTIVE_SCALE
         local rows = math.ceil(#attrs / 2)
-        local attrPanelH = 48 * ACTIVE_SCALE + rows * (attrH + attrGap)
+        local copyButtonH = 30 * ACTIVE_SCALE
+        local copyButtonGap = 4 * ACTIVE_SCALE
+        local attrPanelH = 48 * ACTIVE_SCALE + rows * (attrH + attrGap) + copyButtonGap + copyButtonH
         local attrY = stripY - gap - attrPanelH
         -- The animations selector, the controls below it, and their child menus
         -- share the same dock width.
@@ -480,6 +482,13 @@ local function drawToolbar(state, screenWidth, x, stripY, width, layer)
                 variant = "attribute_" .. tostring(item.value), accent = false,
                 text_color = "#FFFFFF", font = F.medium, text_size = fontSize("body"),
                 layer = (layer or 4) + 2 })
+        end
+        local copyButton = state.panel_copy_bank_button
+        if copyButton ~= nil then
+            button(copyButton, attrX + pad,
+                attrY + 44 * ACTIVE_SCALE + rows * (attrH + attrGap),
+                attrPanelW - pad * 2, copyButtonH,
+                { layer = (layer or 4) + 2, text_size = fontSize("small"), variant = "secondary" })
         end
         return
     end
@@ -3472,6 +3481,155 @@ local function drawBackgroundVideoImportSettings(state, w, h, layer)
         hit_test_priority = 760, layer = base + 8 })
 end
 
+local function drawPanelAnimationBankCopyModal(state, w, h, layer)
+    if state.panel_copy_bank_modal_open ~= true then return end
+
+    local scale = ACTIVE_SCALE
+    local base = layer or 250
+    local panelW = math.max(1, math.min(700 * scale, w - 40 * scale))
+    local panelH = math.max(1, math.min(520 * scale, h - 40 * scale))
+    local x = (w - panelW) * 0.5
+    local y = (h - panelH) * 0.5
+    local padding = 26 * scale
+    local footerY = y + panelH - 54 * scale
+    local contentW = math.max(1, panelW - padding * 2)
+    local sources = state.panel_copy_bank_sources or {}
+    local hasSource = #sources > 0 and tostring(state.panel_copy_bank_selected_source or "") ~= ""
+    local selectedName = tostring(state.panel_copy_bank_selected_source_name or "")
+    local preserveTiming = state.panel_copy_bank_preserve_timing == true
+
+    -- The modal owns all pointer input while open, matching the visualizer and
+    -- background-video import dialogs.
+    ui.button({ id = "editor_panel_copy_bank_backdrop", x = 0, y = 0,
+        width = w, height = h, action = "editor.panel_copy_bank.block" })
+    draw.rect({ x = 0, y = 0, width = w, height = h,
+        color = { r = 0, g = 0, b = 0, a = 205 }, layer = base })
+    UI.draw_panel({ id = "editor_panel_copy_bank_panel", x = x, y = y,
+        width = panelW, height = panelH, color = C.panel, alpha = 0.99, layer = base + 1 })
+    draw.rect({ x = x, y = y, width = panelW, height = 3 * scale,
+        color = C.accent, layer = base + 2 })
+
+    draw.text("COPY ANIMATION BANK", {
+        x = x + padding, y = y + 24 * scale, size = fontSize("heading"),
+        color = C.text, font = F.medium, anchor = "top-left", layer = base + 3,
+    })
+
+    local intro = "Choose a difficulty, then merge its animation notes or replace the current bank."
+    local introSize = fontSize("small")
+    local introLineHeight = math.max(16 * scale, introSize * 1.25)
+    local introLines = wrapMeasuredText(intro, contentW, introSize, F.regular)
+    local introTop = y + 54 * scale
+    for index, line in ipairs(introLines) do
+        draw.text(line, {
+            x = x + padding, y = introTop + (index - 1) * introLineHeight,
+            size = introSize, color = C.muted, font = F.regular,
+            anchor = "top-left", layer = base + 3,
+        })
+    end
+
+    local sourceLabelY = introTop + #introLines * introLineHeight + 12 * scale
+    label("SOURCE DIFFICULTY", x + padding, sourceLabelY,
+        fontSize("small"), C.muted, nil, base + 3, F.medium)
+
+    local sourceGap = 8 * scale
+    local sourceButtonH = 42 * scale
+    local sourceCols = 2
+    local sourceW = (panelW - padding * 2 - sourceGap) / sourceCols
+    local sourceTop = sourceLabelY + 26 * scale
+    if #sources > 0 then
+        for index, item in ipairs(sources) do
+            local row = math.floor((index - 1) / sourceCols)
+            local col = (index - 1) % sourceCols
+            UI.draw_button({ id = item.id,
+                x = x + padding + col * (sourceW + sourceGap),
+                y = sourceTop + row * (sourceButtonH + sourceGap),
+                width = sourceW, height = sourceButtonH,
+                label = item.label, action = item.action, value = item.value,
+                selected = item.selected == true,
+                variant = item.selected == true and "primary" or "secondary",
+                font = F.medium, text_size = fontSize("small"),
+                hit_test_priority = 780, layer = base + 5 })
+        end
+    else
+        draw.text("No other difficulty charts are available.", {
+            x = x + padding, y = sourceTop + 10 * scale, size = fontSize("body"),
+            color = C.muted, font = F.regular, anchor = "top-left", layer = base + 4,
+        })
+    end
+
+    local sourceRows = math.max(1, math.ceil(#sources / sourceCols))
+    local modeTop = sourceTop + sourceRows * (sourceButtonH + sourceGap) + 12 * scale
+    if hasSource then
+        draw.text("Selected: " .. selectedName, {
+            x = x + padding, y = modeTop, size = fontSize("small"),
+            color = C.text, font = F.medium, anchor = "top-left", layer = base + 4,
+        })
+
+        local modeDescription = "MERGE adds source notes; current notes win when positions conflict. OVERRIDE replaces the current animation bank."
+        local modeSize = fontSize("small")
+        local modeLineHeight = math.max(16 * scale, modeSize * 1.25)
+        local modeLines = wrapMeasuredText(modeDescription, contentW, modeSize, F.regular)
+        local modeTextTop = modeTop + 24 * scale
+        for index, line in ipairs(modeLines) do
+            draw.text(line, {
+                x = x + padding, y = modeTextTop + (index - 1) * modeLineHeight,
+                size = modeSize, color = C.muted, font = F.regular,
+                anchor = "top-left", layer = base + 4,
+            })
+        end
+
+        local preserveTop = modeTextTop + #modeLines * modeLineHeight + 10 * scale
+        local preserveButtonH = 34 * scale
+        UI.draw_button({ id = "editor_panel_copy_bank_preserve_timing",
+            x = x + padding, y = preserveTop, width = contentW, height = preserveButtonH,
+            label = preserveTiming and "PRESERVE ANIMATION TIMING · ON" or "PRESERVE ANIMATION TIMING · OFF",
+            action = "editor.panel_copy_bank.preserve_timing",
+            selected = preserveTiming,
+            variant = preserveTiming and "primary" or "secondary",
+            font = F.medium, text_size = fontSize("small"),
+            text_color = preserveTiming and C.primary_text or C.text,
+            hit_test_priority = 785, layer = base + 6 })
+
+        local timingHelp = "ON keeps each cue's start and end at the same song time by recalculating destination ticks. OFF copies the source tick positions unchanged."
+        local helpSize = fontSize("small")
+        local helpLineHeight = math.max(16 * scale, helpSize * 1.2)
+        local helpLines = wrapMeasuredText(timingHelp, contentW, helpSize, F.regular)
+        local helpTop = preserveTop + preserveButtonH + 5 * scale
+        for index, line in ipairs(helpLines) do
+            draw.text(line, {
+                x = x + padding, y = helpTop + (index - 1) * helpLineHeight,
+                size = helpSize, color = C.muted, font = F.regular,
+                anchor = "top-left", layer = base + 4,
+            })
+        end
+    end
+
+    local buttonH = 36 * scale
+    local mergeW = 132 * scale
+    local overrideW = 144 * scale
+    local cancelW = 112 * scale
+    local actionGap = 8 * scale
+    local activeAction = hasSource
+    UI.draw_button({ id = "editor_panel_copy_bank_merge",
+        x = x + padding, y = footerY, width = mergeW, height = buttonH,
+        label = "MERGE", action = activeAction and "editor.panel_copy_bank.merge" or "editor.panel_copy_bank.block",
+        variant = "primary", font = F.medium, text_size = fontSize("small"),
+        text_color = activeAction and C.primary_text or C.muted,
+        hit_test_priority = 790, layer = base + 8 })
+    UI.draw_button({ id = "editor_panel_copy_bank_override",
+        x = x + padding + mergeW + actionGap, y = footerY, width = overrideW, height = buttonH,
+        label = "OVERRIDE", action = activeAction and "editor.panel_copy_bank.override" or "editor.panel_copy_bank.block",
+        variant = "secondary", font = F.medium, text_size = fontSize("small"),
+        text_color = activeAction and C.text or C.muted,
+        hit_test_priority = 790, layer = base + 8 })
+    UI.draw_button({ id = "editor_panel_copy_bank_cancel",
+        x = x + panelW - padding - cancelW, y = footerY,
+        width = cancelW, height = buttonH, label = "CANCEL",
+        action = "editor.panel_copy_bank.close", variant = "secondary",
+        font = F.medium, text_size = fontSize("small"),
+        hit_test_priority = 790, layer = base + 8 })
+end
+
 function init() end
 
 function render()
@@ -3629,6 +3787,7 @@ function render()
     drawCreateDifficultyPopup(s, w, h, 180)
     drawVisualizerSettings(s, w, h, 210)
     drawBackgroundVideoImportSettings(s, w, h, 230)
+    drawPanelAnimationBankCopyModal(s, w, h, 250)
 end
 
 -- Retained only for the built-in C# emergency renderer. Normal chart editor

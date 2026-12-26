@@ -142,8 +142,8 @@ local function get(view)
         },
 
         perspective = {
-            speedCompensation = isEditor and 0 or 10,
-            sizeCompensation = isEditor and 0 or 15,
+            speedCompensation = 0,
+            sizeCompensation = isEditor and 0 or 10,
         },
 
         hold = {
@@ -199,12 +199,12 @@ local function get(view)
 
         superFlick = {
             texture = {
-                width = noteWidth * 0.7,
+                width = noteWidth * 0.6,
             },
 
             scroll = {
                 speed = 2.25,
-                gap = 0.2,
+                gap = 0.4,
             },
 
             highlight = {

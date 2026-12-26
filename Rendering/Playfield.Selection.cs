@@ -4596,7 +4596,17 @@ public sealed partial class Playfield
         // Panel-specific hotkeys are meaningful only while the panel editor is visible.
         if (_editorPanelsViewEnabled)
         {
-            if (KeybindSettings.IsPressed("editor_panel_connector")) { ToggleEditorPanelsConnectorTool(); return true; }
+            if (KeybindSettings.IsPressed("editor_tool_connector") ||
+                KeybindSettings.IsPressed("editor_panel_connector"))
+            {
+                ToggleEditorPanelsConnectorTool();
+                return true;
+            }
+            if (KeybindSettings.IsPressed("editor_tool_replace_selection"))
+            {
+                ReplaceSelectedEditorNotes();
+                return true;
+            }
             for (var attr = 101; attr <= 108; attr++)
             {
                 if (KeybindSettings.IsPressed($"editor_panel_attr_{attr}"))
@@ -9142,11 +9152,15 @@ public sealed partial class Playfield
         }
         else
         {
-            // Lane shifts can land on any gameplay track. Track identity snapshots
-            // are only 16 entries; event state storage remains proportional to the
-            // dragged notes/link chain, not the complete chart.
+            // Gameplay-note drags can land on any gameplay track; panel-view drags
+            // are constrained to the four animation tracks. Capture the active
+            // track family so event-delta refresh and Undo/Redo rebuild the correct
+            // skin-owned animation tables.
+            var dragTrackRange = _editorPanelsViewEnabled
+                ? Enumerable.Range(17, 4)
+                : Enumerable.Range(0, 16);
             _editorDragUndoSnapshot = CaptureEditorNoteEditSnapshot(
-                dragAffectedEvents, Enumerable.Range(0, 16),
+                dragAffectedEvents, dragTrackRange,
                 affectedEventsNeedTwinPairing, affectedEventsNeedLinkGraph,
                 selectionBeforeDrag);
         }
