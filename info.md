@@ -1,5 +1,11 @@
 hi hello for bugs and feedbacks ping me (@phogis)
 
+# 0.0.74
+
+- added an option to copy panel animations from other difficulties
+- fixed panel animations from not being refreshed after doing some actions
+- fixed keybinds to also work for panel animation controls
+
 # 0.0.73
 
 - added GPU YUV video playback using shader in favor of CPU YUV->RGBA conversion
