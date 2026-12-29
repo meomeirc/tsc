@@ -7,11 +7,11 @@ local FALLBACK_THEME = {
     animation = {
         character = {
             windowScale = 0.72,
-            flashOpacity = 0.80,
-            flashDuration = 1.0,
+            flashOpacity = 0.70,
+            flashDuration = 0.7,
             neutralBreathing = { maxZoom = 1.05, zoomInDuration = 3.0, zoomOutDuration = 3.0 },
         },
-        light = { topY = -100, xOffset = 0.2, bottomOverhang = 0.20, wideWidth = 1000, narrowWidth = 240, presentation = { introDuration = 1.0, outroWidenDuration = 1.0, outroFadeDuration = 0.25 }, neutral = { opacity = 0.75, width = 240, swingLeftFrom = -14, swingLeftTo = 14, swingRightFrom = -14, swingRightTo = 14, swingDuration = 3.0, leftColor = "#7778E8", rightColor = "#FFE46A" } },
+        light = { topY = -100, xOffset = 0.2, bottomOverhang = 0.20, wideWidth = 2000, narrowWidth = 240, presentation = { introDuration = 1.0, outroWidenDuration = 1.0, outroFadeDuration = 0.25 }, neutral = { opacity = 0.75, width = 240, swingLeftFrom = -14, swingLeftTo = 14, swingRightFrom = -14, swingRightTo = 14, swingDuration = 3.0, leftColor = "#7778E8", rightColor = "#FFE46A" } },
         specialCycle = { [1] = { position = "topLeft", color = "#4DA6FF" }, [2] = { position = "topRight", color = "#FF4D55" }, [3] = { position = "bottomLeft", color = "#FF9A3C" }, [0] = { position = "bottomRight", color = "#62D84E" } },
     },
 }
@@ -135,6 +135,8 @@ local intro_prepare_hold = false
 local intro_prepare_render_count = 0
 local special_indices_built = false
 local special_indices_source = nil
+local special_indices_track_sources = {}
+local special_indices_track_counts = {}
 
 local panel_quad_options = {}
 local character_quad_options = {}
@@ -263,6 +265,11 @@ local function smoothstep(t)
     return t * t * (3 - 2 * t)
 end
 
+local function ease_out_cubic(t)
+    local inverse = 1.0 - clamp(t, 0, 1)
+    return 1.0 - inverse * inverse * inverse
+end
+
 local function animation_t(elapsed, duration)
     if duration == nil or duration <= 0 then
         return 1
@@ -325,12 +332,17 @@ local function position_character(
 end
 
 local function config_width(value)
-    if value == "wide" then
-        return ANIMATION_CONFIG.light.wideWidth
+    -- Width endpoints are configured as actual sizes (for example 2000 -> 240).
+    -- Keep the old names readable for existing third-party panel themes.
+    local numeric = tonumber(value)
+    if numeric ~= nil then
+        return numeric
+    elseif value == "wide" then
+        return tonumber(ANIMATION_CONFIG.light.wideWidth) or 2000
     elseif value == "narrow" then
-        return ANIMATION_CONFIG.light.narrowWidth
+        return tonumber(ANIMATION_CONFIG.light.narrowWidth) or 240
     end
-    return value
+    return tonumber(ANIMATION_CONFIG.light.narrowWidth) or 240
 end
 
 -- Upload at most a few panel textures per preparation frame. The previous
@@ -485,51 +497,53 @@ local function prepare_special_indices()
         return
     end
 
-    if special_indices_source == panel_tracks and special_indices_built then
+    -- SkinRuntime incrementally inserts newly placed panel events into the
+    -- existing per-track Lua arrays. Check both array identity and count so a
+    -- chart-editor insertion invalidates the cycle cache even when the outer
+    -- panel_tracks table itself has not been replaced.
+    local cache_matches = special_indices_source == panel_tracks and special_indices_built
+    if cache_matches then
+        for track = 17, 20 do
+            local events = panel_tracks[track]
+            local count = events ~= nil and #events or 0
+            if special_indices_track_sources[track] ~= events
+                or special_indices_track_counts[track] ~= count then
+                cache_matches = false
+                break
+            end
+        end
+    end
+    if cache_matches then
         return
     end
 
     special_indices_source = panel_tracks
     special_indices_built = false
 
-    local all_events = {}
-
+    -- Each character panel owns its own 107/108 sequence. Simultaneous events
+    -- on different panels therefore start at cycle 1 independently instead of
+    -- consuming one shared four-color/four-corner sequence.
     for track = 17, 20 do
         local events = panel_tracks[track]
+        local cycle = 0
+        local last_tick = nil
+
         if events ~= nil then
+            -- SkinRuntime keeps each panel track sorted by tick and event index.
             for index = 1, #events do
                 local event = events[index]
                 if event ~= nil and (event.attr == 107 or event.attr == 108) then
-                    all_events[#all_events + 1] = event
+                    if event.tick ~= last_tick then
+                        cycle = (cycle + 1) % 4
+                        last_tick = event.tick
+                    end
+                    event.special_index = cycle
                 end
             end
         end
-    end
 
-    table.sort(all_events, function(a, b)
-        if a.tick ~= b.tick then
-            return a.tick < b.tick
-        end
-
-        if a.track ~= b.track then
-            return a.track < b.track
-        end
-
-        return (a.event_index or 0) < (b.event_index or 0)
-    end)
-
-    local cycle = 0
-    local last_tick = nil
-
-    for index = 1, #all_events do
-        local event = all_events[index]
-
-        if event.tick ~= last_tick then
-            cycle = (cycle + 1) % 4
-            last_tick = event.tick
-        end
-
-        event.special_index = cycle
+        special_indices_track_sources[track] = events
+        special_indices_track_counts[track] = events ~= nil and #events or 0
     end
 
     special_indices_built = true
@@ -587,19 +601,27 @@ local function get_active_event(track, current_tick, current_time)
             local movement = (cfg and cfg.movementDuration) or (light_cfg and light_cfg.movementDuration) or 0
             state.active_until = (event.start_time or 0) + movement + ((cfg and cfg.holdDuration) or 1.0)
         elseif event ~= nil and event.attr >= 101 and event.attr <= 106 then
-            -- Six ticks is the panel editor's default placement length, not an
-            -- instruction to stop the animation. Treat it (and a missing
-            -- duration) as open-ended: keep the current animation until another
-            -- event on this panel track replaces it. A longer duration is an
-            -- explicit end time and is honored as authored in the chart.
-            local duration_ticks = tonumber(event.duration_ticks or event.duration)
-            if duration_ticks == nil or duration_ticks <= 6 then
-                state.active_until = math.huge
+            -- The skin's character duration owns the animation lifetime. Chart
+            -- note duration is only editor/chart metadata: it must not truncate
+            -- a short placement or extend the visual effect past its configured
+            -- return-to-neutral time.
+            local character_cfg = ANIMATION_CONFIG.character[event.attr]
+            local configured_duration = character_cfg ~= nil and tonumber(character_cfg.duration) or nil
+            if configured_duration ~= nil and configured_duration > 0 then
+                state.active_until = (event.start_time or 0) + configured_duration
+            else
+                -- Keep older/custom themes working when they have not yet added
+                -- a character duration. Preserve the historical chart-duration
+                -- fallback for those entries only.
+                local duration_ticks = tonumber(event.duration_ticks or event.duration)
+                if duration_ticks == nil or duration_ticks <= 6 then
+                    state.active_until = math.huge
+                end
             end
             -- Character animation progress is intentionally not wrapped here.
-            -- Looping types (103/104) loop in get_character_view; one-shot types
-            -- (101/102/105/106) advance once and stay at their final configured
-            -- state instead of restarting from their first frame.
+            -- Looping types (103/104) loop in get_character_view until the
+            -- configured character duration expires; one-shot types advance
+            -- once and then return to the neutral panel state.
         else
             local cfg = event ~= nil and ANIMATION_CONFIG.character[event.attr] or nil
             if cfg ~= nil and cfg.duration ~= nil then
@@ -759,7 +781,13 @@ local function get_light_effect(track, side, event, current_time)
         output.angle = math.rad(get_swing_angle(elapsed, cfg, side, false))
         output.color = cycle.color
         output.alpha = cfg.peakOpacity * (1.0 - smoothstep(fade_t))
-        output.width = lerp(ANIMATION_CONFIG.light.wideWidth, ANIMATION_CONFIG.light.narrowWidth, smoothstep(move_t))
+        -- The special beam starts wide, then snaps down to its narrow resting
+        -- width quickly. Ease-out makes the narrowing visible immediately
+        -- instead of lingering near full width for most of the transition.
+        output.width = lerp(
+            ANIMATION_CONFIG.light.wideWidth,
+            ANIMATION_CONFIG.light.narrowWidth,
+            ease_out_cubic(move_t))
         return output
     end
 
@@ -1042,7 +1070,7 @@ local function apply_presentation_light_animation(track, neutral_left, neutral_r
 
     local options = light_quad_options[track]
     local neutral = ANIMATION_CONFIG.light.neutral
-    local wide_width = tonumber(ANIMATION_CONFIG.light.wideWidth) or 1000
+    local wide_width = tonumber(ANIMATION_CONFIG.light.wideWidth) or 2000
 
     if current_mode == "intro" or current_mode == "prewarm" then
         local progress = smoothstep(animation_t(elapsed, PRESENTATION_LIGHT_INTRO_DURATION))
@@ -1339,7 +1367,7 @@ local function render(display)
             event = get_active_event(track, current_tick, current_time)
             if profile then skinperf.stop(9) end
         end
-        if show_character_panels and not special_indices_ready and event ~= nil and
+        if not special_indices_ready and event ~= nil and
             (event.attr == 107 or event.attr == 108) then
             prepare_special_indices()
             special_indices_ready = true
