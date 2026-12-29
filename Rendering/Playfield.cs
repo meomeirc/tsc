@@ -8409,6 +8409,13 @@ public sealed partial class Playfield
             return;
         }
 
+        if (KeybindSettings.IsPressed("editor_cancel") && _editorSelectLockAnchorPlanted)
+        {
+            ClearEditorSelectLockAnchor();
+            _statusMessage = "Select-Lock anchor cancelled.";
+            return;
+        }
+
         if (KeybindSettings.IsPressed("editor_cancel") &&
             (_editorLanTestSegmentStartPlacementPending || _editorLanTestSegmentEndPlacementPending))
         {

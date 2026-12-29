@@ -120,6 +120,10 @@ internal static class KeybindSettings
         ("editor_select_cycle_y", "CYCLE SELECT Y RANGE", "editor_selection", Array.Empty<int>(), Array.Empty<int>()),
         ("editor_select_toggle_x", "TOGGLE SELECT X RANGE", "editor_selection", Array.Empty<int>(), Array.Empty<int>()),
         ("editor_select_apply", "APPLY SELECT FILTERS", "editor_selection", Array.Empty<int>(), Array.Empty<int>()),
+        ("editor_select_all", "SELECT ALL (X: ALL, Y: ALL)", "editor_selection", new[] { 224, 4 }, Array.Empty<int>()),
+        ("editor_select_x_selected_drag", "DRAG SELECT: X SELECTED", "editor_selection", new[] { 225, 4 }, Array.Empty<int>()),
+        ("editor_select_y_direction_drag", "DRAG SELECT: Y ABOVE / BELOW", "editor_selection", new[] { 226, 4 }, Array.Empty<int>()),
+        ("editor_select_lock", "SELECT LOCK: CTRL+SHIFT+CLICK TWICE", "editor_selection", new[] { 224, 225 }, Array.Empty<int>()),
 
         // BPM and tempo-generator actions (numeric/text editing itself stays outside keybinds).
         ("editor_bpm_focus_input", "FOCUS BPM INPUT", "editor_tempo", Array.Empty<int>(), Array.Empty<int>()),
@@ -626,6 +630,64 @@ internal static class KeybindSettings
         }
 
         return ModifierPartHeld(binding.Primary.Scancodes) || ModifierPartHeld(binding.Secondary.Scancodes);
+    }
+
+    /// <summary>
+    /// Checks a configured key chord while allowing modifier families used by
+    /// companion actions. This lets the SELECT Shift+A and Alt+A bindings compose
+    /// without also making unrelated chords such as Ctrl+Shift+A match.
+    /// </summary>
+    public static bool IsDownWithAdditionalModifiers(string action, params string[] compatibleModifierActions)
+    {
+        if (IsTemporarilyDisabled(action) || IsBlockedByTextInput(action) ||
+            !Bindings.TryGetValue(action, out var binding))
+            return false;
+
+        var allowedAdditionalFamilies = new HashSet<int>();
+        foreach (var compatibleAction in compatibleModifierActions)
+        {
+            if (!Bindings.TryGetValue(compatibleAction, out var compatibleBinding))
+                continue;
+
+            foreach (var scancodes in new[]
+                     { compatibleBinding.Primary.Scancodes, compatibleBinding.Secondary.Scancodes })
+            {
+                if (scancodes is null)
+                    continue;
+                foreach (var family in scancodes.Where(PhysicalKeyboard.IsModifier)
+                             .Select(PhysicalKeyboard.ModifierFamily).Where(family => family >= 0))
+                    allowedAdditionalFamilies.Add(family);
+            }
+        }
+
+        bool ChordDown(IReadOnlyList<int>? scancodes)
+        {
+            if (scancodes is null || scancodes.Count == 0)
+                return false;
+
+            var nonModifiers = scancodes.Where(scan => !PhysicalKeyboard.IsModifier(scan)).ToArray();
+            if (nonModifiers.Length == 0 ||
+                nonModifiers.Any(scan => !PhysicalKeyboard.IsDown(scan)))
+                return false;
+
+            var requiredFamilies = scancodes
+                .Where(PhysicalKeyboard.IsModifier)
+                .Select(PhysicalKeyboard.ModifierFamily)
+                .Where(family => family >= 0)
+                .ToHashSet();
+            var heldFamilies = Enumerable.Range(224, 8)
+                .Where(scan => PhysicalKeyboard.IsDown(scan))
+                .Select(PhysicalKeyboard.ModifierFamily)
+                .Where(family => family >= 0)
+                .ToHashSet();
+
+            return requiredFamilies.Count > 0 &&
+                   requiredFamilies.IsSubsetOf(heldFamilies) &&
+                   heldFamilies.All(family => requiredFamilies.Contains(family) ||
+                                               allowedAdditionalFamilies.Contains(family));
+        }
+
+        return ChordDown(binding.Primary.Scancodes) || ChordDown(binding.Secondary.Scancodes);
     }
 
     /// <summary>

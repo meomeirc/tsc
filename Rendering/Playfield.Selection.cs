@@ -22,6 +22,26 @@ public sealed partial class Playfield
     // Touch presses still edit the chart, but never drive the hover preview.
     private bool _editorMouseHoverActive;
     private Vector2 _editorPointerPosition;
+
+    // Select-Lock stores its own chart-space range between two Ctrl+Shift+clicks.
+    // Its purple preview is independent of the normal orange drag marquee and
+    // the cyan SELECT-modifier reference line.
+    private bool _editorSelectLockAnchorPlanted;
+    private bool _editorSelectLockAnchorPanelsView;
+    private AresChart? _editorSelectLockAnchorChart;
+    private double _editorSelectLockStartTick;
+    private int _editorSelectLockStartTrack = -1;
+    private float _editorSelectLockStartLaneX;
+    private string _editorSelectLockStartSide = "left";
+    private string _editorSelectLockStartBank = "Forward";
+    private float _editorSelectLockStartPanelsTrackCoord;
+    private Vector2 _editorSelectLockStartPoint;
+    private double _editorSelectLockPreviewCurrentTick;
+    private int _editorSelectLockPreviewCurrentTrack = -1;
+    private float _editorSelectLockPreviewCurrentLaneX;
+    private string _editorSelectLockPreviewCurrentSide = "left";
+    private string _editorSelectLockPreviewCurrentBank = "Forward";
+    private Vector2 _editorSelectLockPreviewCurrentPoint;
     private enum EditorHoverHitKind : byte
     {
         LinkHeadMarker,
@@ -662,16 +682,19 @@ public sealed partial class Playfield
 
         if (selectionBefore is not null)
         {
-            // An empty-lane click is armed as a potential marquee. Delay its
-            // history entry until release so selection drags produce one step.
-            if (_editorRectSelectionArmed || _editorRectSelecting)
+            // Empty-lane and Panels-view clicks can become marquee selections. Delay
+            // their history entry until release so the completed selection is undoable
+            // as one step instead of committing the unchanged pre-gesture state.
+            if (_editorRectSelectionArmed || _editorRectSelecting ||
+                _editorPanelsMarqueeArmed || _editorPanelsMarqueeSelecting)
                 _editorSelectionPendingUndoSnapshot = selectionBefore;
             else
                 CommitEditorSelectionUndoSnapshot(selectionBefore);
         }
 
         var pending = _editorSelectionPendingUndoSnapshot;
-        if (pending is null || _editorRectSelectionArmed || _editorRectSelecting || leftDown || touchActive)
+        if (pending is null || _editorRectSelectionArmed || _editorRectSelecting ||
+            _editorPanelsMarqueeArmed || _editorPanelsMarqueeSelecting || leftDown || touchActive)
             return;
 
         _editorSelectionPendingUndoSnapshot = null;
@@ -680,6 +703,10 @@ public sealed partial class Playfield
 
     private void HandleMouseSelectionCore()
     {
+        if (!_chartEditorMode || _chart is null ||
+            (_editorSelectLockAnchorPlanted && !ReferenceEquals(_editorSelectLockAnchorChart, _chart)))
+            ClearEditorSelectLockAnchor();
+
         if (_chart is null || _tempo is null || _gear is null)
             return;
 
@@ -744,6 +771,42 @@ public sealed partial class Playfield
         var point = touchActive ? ToVirtualPoint(touchX, touchY) : mousePoint;
         var currentTick = _tempo.SecondsToTick(_playSeconds);
         var currentState = RenderGearState(currentTick);
+
+        // Select-Lock is a persistent two-click range gesture, not an active mouse
+        // drag. Keep its separate purple-preview endpoint attached to the current
+        // mouse position while allowing the rest of the editor to process ordinary
+        // clicks/tools. Do not mutate the regular orange marquee's state here.
+        if (!touchInputThisFrame && _editorSelectLockAnchorPlanted &&
+            ReferenceEquals(_editorSelectLockAnchorChart, _chart) &&
+            _editorSelectLockAnchorPanelsView == _editorPanelsViewEnabled)
+        {
+            if (_editorSelectLockAnchorPanelsView)
+            {
+                var panelArea = GetEditorPanelsTrackAreaBounds(virtualWidth, virtualHeight);
+                if (panelArea.Width > 0 && panelArea.Height > 0)
+                {
+                    _editorSelectLockPreviewCurrentPoint = new Vector2(
+                        Math.Clamp(point.X, panelArea.Left, panelArea.Right - 1),
+                        Math.Clamp(point.Y, panelArea.Top, panelArea.Bottom - 1));
+                    _editorSelectLockPreviewCurrentTick = GetEditorPanelsContinuousTickAtY(
+                        _editorSelectLockPreviewCurrentPoint.Y, currentTick, currentState);
+                }
+            }
+            else
+            {
+                _editorSelectLockPreviewCurrentPoint = point;
+                if (TryGetEditorFreeformAnchor(point, currentTick, currentState,
+                        out var previewTick, out var previewTrack, out var previewLaneX,
+                        out var previewSide, out var previewBank))
+                {
+                    _editorSelectLockPreviewCurrentTick = previewTick;
+                    _editorSelectLockPreviewCurrentTrack = previewTrack;
+                    _editorSelectLockPreviewCurrentLaneX = previewLaneX;
+                    _editorSelectLockPreviewCurrentSide = previewSide;
+                    _editorSelectLockPreviewCurrentBank = previewBank;
+                }
+            }
+        }
 
         // Mouse hover previews the snapped tick/track used by the active note tool.
         // It is deliberately absent during touch interaction.
@@ -849,6 +912,14 @@ public sealed partial class Playfield
                                  (!editorLuaUiActive &&
                                   (IsEditorToolbarPanelContains(pointerPixel, virtualWidth, virtualHeight) ||
                                    IsEditorBankIndicatorArea(point, virtualWidth, virtualHeight)));
+
+        // Ctrl+Shift+click plants a persistent chart-space selection anchor; the
+        // next Ctrl+Shift+click applies a rectangle between the two points. This is
+        // deliberately handled before Ctrl+click delete and connector mouse actions.
+        if (_chartEditorMode && leftPressed && !touchInputThisFrame &&
+            TryHandleEditorSelectLockClick(point, pointerPixel, currentTick, currentState,
+                pointerOverToolbar, virtualWidth, virtualHeight))
+            return;
 
         // SELECT is an exclusive range-filter mode. The cyan range-line gesture is
         // handled separately; ordinary note hit-testing and the orange marquee are
@@ -1963,12 +2034,12 @@ public sealed partial class Playfield
         return Math.Max(0, (int)Math.Round(currentTick / snap, MidpointRounding.AwayFromZero) * (int)Math.Round(snap));
     }
 
-    private void ApplyEditorSelectFilters()
+    private void ApplyEditorSelectFilters(bool commitUndo = true)
     {
         if (_chart is null)
             return;
 
-        var selectionBefore = CaptureEditorChartSnapshot(selectionOnly: true);
+        var selectionBefore = commitUndo ? CaptureEditorChartSnapshot(selectionOnly: true) : null;
         var panelsView = _editorPanelsViewEnabled;
         var referenceTick = GetEditorSelectionReferenceTick();
         HashSet<int> selectedTracks;
@@ -2055,8 +2126,155 @@ public sealed partial class Playfield
         _editorConnectorMode = false;
         _editorPanelsConnectorAwaitTarget = false;
         _statusMessage = $"SELECT: {_editorSelectYMode.ToString().ToUpperInvariant()}, X={(_editorSelectXSelected ? "SELECTED" : "ALL")}; selected {selectedNoteCount} {(panelsView ? "animation" : "") } note(s) relative to tick {referenceTick}.";
-        CommitEditorSelectionUndoSnapshot(selectionBefore);
+        if (commitUndo)
+            CommitEditorSelectionUndoSnapshot(selectionBefore);
     }
+
+    private void ClearEditorSelectLockAnchor()
+    {
+        _editorSelectLockAnchorPlanted = false;
+        _editorSelectLockAnchorChart = null;
+        _editorSelectLockStartTrack = -1;
+        _editorSelectLockPreviewCurrentTrack = -1;
+    }
+
+    private static string GetEditorSelectLockGestureText()
+        => $"{KeybindSettings.FormatAction("editor_select_lock")} + CLICK";
+
+    private static string GetEditorSelectLockHoverText()
+        => $"SELECT-LOCK ACTIVE · {GetEditorSelectLockGestureText()} TO APPLY · {KeybindSettings.FormatAction("editor_cancel")} TO CANCEL";
+
+    private bool TryHandleEditorSelectLockClick(Vector2 point, Microsoft.Xna.Framework.Point pixel, double currentTick,
+        GearState currentState, bool pointerOverToolbar, int virtualWidth, int virtualHeight)
+    {
+        if (_chart is null || _tempo is null || _editorPreviewMode ||
+            _editorMenuSection != EditorMenuSection.None || pointerOverToolbar ||
+            !KeybindSettings.IsModifierBindingHeld("editor_select_lock"))
+            return false;
+
+        // An anchor belongs to the chart and view in which it was planted. If either
+        // changes before the second click, treat this click as a fresh anchor.
+        if (_editorSelectLockAnchorPlanted &&
+            (!ReferenceEquals(_editorSelectLockAnchorChart, _chart) ||
+             _editorSelectLockAnchorPanelsView != _editorPanelsViewEnabled))
+            ClearEditorSelectLockAnchor();
+
+        if (_editorPanelsViewEnabled)
+        {
+            var area = GetEditorPanelsTrackAreaBounds(virtualWidth, virtualHeight);
+            if (!area.Contains(pixel))
+            {
+                _statusMessage = "Select-Lock: click inside the animation tracks.";
+                return true;
+            }
+
+            var clickedTick = GetEditorPanelsContinuousTickAtY(point.Y, currentTick, currentState);
+            var panelTrack = GetEditorPanelsTrackAtX(point.X, virtualWidth, virtualHeight);
+            // Match ordinary panel drag-select: preserve the exact mouse coordinate
+            // rather than snapping the Select-Lock anchor to the column center.
+            var clickedTrackCoord = GetEditorPanelsTrackCoordinateAtX(point.X, virtualWidth, virtualHeight);
+            if (!_editorSelectLockAnchorPlanted)
+            {
+                var visibleAnchorPoint = point;
+                _editorSelectLockAnchorPlanted = true;
+                _editorSelectLockAnchorPanelsView = true;
+                _editorSelectLockAnchorChart = _chart;
+                _editorSelectLockStartTick = clickedTick;
+                _editorSelectLockStartPanelsTrackCoord = clickedTrackCoord;
+                _editorSelectLockStartPoint = visibleAnchorPoint;
+                _editorSelectLockPreviewCurrentPoint = visibleAnchorPoint;
+                _editorSelectLockPreviewCurrentTick = clickedTick;
+                _statusMessage = $"Select-Lock anchor planted at tick {Math.Round(clickedTick):0}. {GetEditorSelectLockGestureText()} another animation-track point to select the range; {KeybindSettings.FormatAction("editor_cancel")} cancels.";
+                return true;
+            }
+
+            // Copy the independent Select-Lock range into the normal selection
+            // operation only at commit time. The live purple preview never shares
+            // or mutates the orange drag-marquee state.
+            _editorPanelsMarqueeStart = _editorSelectLockStartPoint;
+            _editorPanelsMarqueeCurrent = point;
+            _editorPanelsMarqueeStartTick = _editorSelectLockStartTick;
+            _editorPanelsMarqueeCurrentTick = clickedTick;
+            _editorPanelsMarqueeStartTrackCoord = _editorSelectLockStartPanelsTrackCoord;
+            _editorPanelsMarqueeCurrentTrackCoord = clickedTrackCoord;
+            _editorPanelsMarqueeArmed = false;
+            _editorPanelsMarqueeSelecting = false;
+            ClearEditorSelectLockAnchor();
+            FinishEditorPanelsMarquee(currentTick, currentState, virtualWidth, virtualHeight,
+                allowDragSelectShortcut: false);
+            return true;
+        }
+
+        if (!TryGetEditorFreeformAnchor(point, currentTick, currentState,
+                out var clickedGameplayTick, out var clickedTrack, out var clickedGameplayLaneX,
+                out var clickedSide, out var clickedBank))
+        {
+            _statusMessage = "Select-Lock: click inside the gameplay lanes.";
+            return true;
+        }
+
+        if (!_editorSelectLockAnchorPlanted)
+        {
+            _editorSelectLockAnchorPlanted = true;
+            _editorSelectLockAnchorPanelsView = false;
+            _editorSelectLockAnchorChart = _chart;
+            _editorSelectLockStartTick = clickedGameplayTick;
+            _editorSelectLockStartTrack = clickedTrack;
+            // Keep the same continuous lane coordinate as ordinary drag-select.
+            // The selected track identity is still retained for narrow-range fallback.
+            _editorSelectLockStartLaneX = clickedGameplayLaneX;
+            _editorSelectLockStartSide = clickedSide;
+            _editorSelectLockStartBank = clickedBank;
+            _editorSelectLockStartPoint = point;
+            _editorSelectLockPreviewCurrentPoint = point;
+            _editorSelectLockPreviewCurrentTick = clickedGameplayTick;
+            _editorSelectLockPreviewCurrentTrack = clickedTrack;
+            _editorSelectLockPreviewCurrentLaneX = _editorSelectLockStartLaneX;
+            _editorSelectLockPreviewCurrentSide = clickedSide;
+            _editorSelectLockPreviewCurrentBank = clickedBank;
+            _statusMessage = $"Select-Lock anchor planted at tick {Math.Round(clickedGameplayTick):0}. {GetEditorSelectLockGestureText()} another lane point to select the range; {KeybindSettings.FormatAction("editor_cancel")} cancels.";
+            return true;
+        }
+
+        // The preview uses independent state; populate the existing selection
+        // operation's fields only when the second click commits the range.
+        _editorRectStart = _editorSelectLockStartPoint;
+        _editorRectCurrent = point;
+        _editorRectStartTick = _editorSelectLockStartTick;
+        _editorRectCurrentTick = clickedGameplayTick;
+        _editorRectStartTrack = _editorSelectLockStartTrack;
+        _editorRectCurrentTrack = clickedTrack;
+        _editorRectStartLaneX = _editorSelectLockStartLaneX;
+        _editorRectCurrentLaneX = clickedGameplayLaneX;
+        _editorRectStartSide = _editorSelectLockStartSide;
+        _editorRectCurrentSide = clickedSide;
+        _editorRectStartBank = _editorSelectLockStartBank;
+        _editorRectCurrentBank = clickedBank;
+        _editorRectSelectionArmed = false;
+        _editorRectSelecting = false;
+        ClearEditorPendingRectangleUndoSnapshot();
+        ClearEditorSelectLockAnchor();
+        FinishEditorRectangleSelection(currentTick, currentState, allowDragSelectShortcut: false);
+        return true;
+    }
+
+    private void ApplyEditorSelectAllShortcut()
+    {
+        _editorSelectXSelected = false;
+        _editorSelectYMode = EditorSelectYMode.All;
+        _editorSelectReferenceLineTick = null;
+        _editorSelectReferenceTickOverride = null;
+        _editorSelectedTempoEvent = null;
+        _editorSelectedGridCells.Clear();
+        _editorPanelsSelectedEmptyCell = null;
+        ApplyEditorSelectFilters();
+    }
+
+    private (bool XSelected, bool DirectionalY) GetEditorDragSelectShortcutState()
+        => (KeybindSettings.IsDownWithAdditionalModifiers(
+                "editor_select_x_selected_drag", "editor_select_y_direction_drag"),
+            KeybindSettings.IsDownWithAdditionalModifiers(
+                "editor_select_y_direction_drag", "editor_select_x_selected_drag"));
 
     private void HandleEditorSelectMenuChildClick(int childIndex)
     {
@@ -4505,6 +4723,7 @@ public sealed partial class Playfield
         if (KeybindSettings.IsPressed("editor_paste_fit")) { PasteEditorNotes(fitToBank: true); return true; }
         if (KeybindSettings.IsPressed("editor_paste")) { PasteEditorNotes(fitToBank: false); return true; }
         if (KeybindSettings.IsPressed("editor_deselect")) { HandleEditorActionClick(EditorActionDeselect); return true; }
+        if (KeybindSettings.IsPressed("editor_select_all")) { ApplyEditorSelectAllShortcut(); return true; }
         if (KeybindSettings.IsPressed("editor_select_menu")) { HandleEditorActionClick(EditorActionSelect); return true; }
         if (KeybindSettings.IsPressed("editor_quick_fix_links"))
         {
@@ -5881,10 +6100,14 @@ public sealed partial class Playfield
     }
 
     private void CollectEditorSelectLineEdges(List<Vector2> projectedEdges, float travelPixels, GearState state)
+        => CollectEditorSelectLineEdgesForTracks(projectedEdges, travelPixels, state,
+            GetEditorSelectLineTracks(panelsView: false));
+
+    private void CollectEditorSelectLineEdgesForTracks(
+        List<Vector2> projectedEdges, float travelPixels, GearState state, IReadOnlyCollection<int> tracks)
     {
         projectedEdges.Clear();
-        var tracks = GetEditorSelectLineTracks(panelsView: false);
-        if (tracks.Length == 0)
+        if (tracks.Count == 0)
             return;
 
         // Build a horizontal slice from the actual selected lane columns in each
@@ -10788,6 +11011,77 @@ public sealed partial class Playfield
         return true;
     }
 
+    private int[] GetEditorDragSelectTracks(GearState currentState, bool xSelected)
+    {
+        if (!xSelected)
+            return Enumerable.Range(0, 16)
+                .Where(track => IsEditorTrackVisible(track, currentState))
+                .ToArray();
+
+        var lowX = Math.Min(_editorRectStartLaneX, _editorRectCurrentLaneX) - 0.0001f;
+        var highX = Math.Max(_editorRectStartLaneX, _editorRectCurrentLaneX) + 0.0001f;
+        var tracks = Enumerable.Range(0, 16)
+            .Where(track => IsEditorTrackVisible(track, currentState))
+            .Where(track =>
+            {
+                var laneX = _projection.LaneNormalizedX(track);
+                return laneX >= lowX && laneX <= highX;
+            })
+            .ToList();
+
+        // A very narrow drag can pass the rectangle threshold without crossing a
+        // lane center. Keep the initial lane as the minimum useful X=SELECTED range.
+        if (tracks.Count == 0 && _editorRectStartTrack is >= 0 and < 16 &&
+            IsEditorTrackVisible(_editorRectStartTrack, currentState))
+            tracks.Add(_editorRectStartTrack);
+
+        return tracks.ToArray();
+    }
+
+    private bool FinishEditorDragSelectShortcut(GearState currentState)
+    {
+        var shortcutState = GetEditorDragSelectShortcutState();
+        if (!shortcutState.XSelected && !shortcutState.DirectionalY)
+            return false;
+
+        var referenceTick = (int)Math.Clamp(
+            Math.Round(_editorRectStartTick, MidpointRounding.AwayFromZero), 0.0, int.MaxValue);
+        var verticalDelta = _editorRectCurrent.Y - _editorRectStart.Y;
+        var yMode = !shortcutState.DirectionalY || Math.Abs(verticalDelta) < 0.5f
+            ? EditorSelectYMode.All
+            : verticalDelta > 0f
+                ? EditorSelectYMode.Below
+                : EditorSelectYMode.Above;
+
+        _editorRectSelecting = false;
+        _editorRectSelectionArmed = false;
+        ClearEditorPendingRectangleUndoSnapshot();
+        _editorPanelsSelectedEmptyCell = null;
+        _editorSelectReferenceTickOverride = referenceTick;
+        _editorSelectReferenceLineTick = _editorMenuSection == EditorMenuSection.Select ? referenceTick : null;
+        _editorSelectedTempoEvent = null;
+        _editorSelectXSelected = shortcutState.XSelected;
+        _editorSelectYMode = yMode;
+        _selectedEventKey = null;
+        _selectedBeatTick = null;
+        _selectedBeatTrack = null;
+        _editorSelectedLinkRoot = null;
+        _editorSelectedHoldEnd = false;
+        ClearEditorMultiSelection();
+        _editorSelectedGridCells.Clear();
+
+        if (shortcutState.XSelected)
+        {
+            foreach (var track in GetEditorDragSelectTracks(currentState, xSelected: true))
+                _editorSelectedGridCells.Add((referenceTick, track));
+        }
+
+        // HandleMouseSelection owns the selection-only undo snapshot for the whole
+        // pointer gesture. Avoid adding a second undo entry from the filter helper.
+        ApplyEditorSelectFilters(commitUndo: false);
+        return true;
+    }
+
     private void ArmEditorRectangleSelection(Vector2 point, double currentTick, GearState currentState)
     {
         _editorDurationInputValuePending = false;
@@ -10845,13 +11139,17 @@ public sealed partial class Playfield
         }
     }
 
-    private void FinishEditorRectangleSelection(double currentTick, GearState currentState)
+    private void FinishEditorRectangleSelection(double currentTick, GearState currentState,
+        bool allowDragSelectShortcut = true)
     {
         if (_chart is null)
         {
             _editorRectSelecting = false;
             return;
         }
+
+        if (allowDragSelectShortcut && FinishEditorDragSelectShortcut(currentState))
+            return;
 
         var lowTick = Math.Min(_editorRectStartTick, _editorRectCurrentTick);
         var highTick = Math.Max(_editorRectStartTick, _editorRectCurrentTick);
@@ -11053,7 +11351,8 @@ public sealed partial class Playfield
     // feedback so these indicators stay visually consistent in size, placement,
     // background, border thickness, and viewport-edge handling.
     private void DrawEditorHoverIndicator(
-        string text, Vector2 markerCenter, float markerRadius, Color borderColor, Color textColor)
+        string text, Vector2 markerCenter, float markerRadius, Color borderColor, Color textColor,
+        int stackIndex = 0)
     {
         if (!string.Equals(text, _editorHoverIndicatorSourceText, StringComparison.Ordinal))
         {
@@ -11076,7 +11375,13 @@ public sealed partial class Playfield
         var labelX = (int)MathF.Round(markerCenter.X + markerRadius + padding);
         if (labelX + labelWidth > viewportWidth - 4)
             labelX = Math.Max(4, (int)MathF.Round(markerCenter.X - markerRadius - padding - labelWidth));
-        var labelY = Math.Clamp((int)MathF.Round(markerCenter.Y - labelHeight * 0.5f),
+        var baseLabelY = (int)MathF.Round(markerCenter.Y - labelHeight * 0.5f);
+        var stackGap = Math.Max(2, (int)MathF.Round(_projection.ScalePixels(3f)));
+        var stackStep = labelHeight + stackGap;
+        var availableAbove = baseLabelY - 4;
+        var availableBelow = viewportHeight - 4 - (baseLabelY + labelHeight);
+        var stackDirection = availableAbove >= availableBelow ? -1 : 1;
+        var labelY = Math.Clamp(baseLabelY + stackDirection * Math.Max(0, stackIndex) * stackStep,
             4, Math.Max(4, viewportHeight - labelHeight - 4));
         var labelBounds = new Rectangle(labelX, labelY, labelWidth, labelHeight);
         _spriteBatch.Draw(_pixel, labelBounds, new Color(10, 10, 11, 238));
@@ -11315,6 +11620,13 @@ public sealed partial class Playfield
             return;
 
         _editorMultiSelectionMarkerVertexCount = 0;
+        var hasEarlierHoverIndicator =
+            (_editorConnectorMode && _editorPlacementEnabled && _editorMouseHoverActive &&
+             _editorDraggedEvent is null && !_editorRectSelecting) ||
+            (_editorNoteGroupEditMode && _editorEditingNoteGroupId.HasValue &&
+             _editorEditingNoteGroupInstanceId.HasValue) ||
+            TryGetEditorNoteGroupSelectionLock(out _);
+        var hoverIndicatorStackIndex = hasEarlierHoverIndicator ? 1 : 0;
         _spriteBatch.Begin(samplerState: SamplerState.LinearClamp, blendState: BlendState.AlphaBlend);
 
         if (_selectedEventKey.HasValue)
@@ -11580,9 +11892,21 @@ public sealed partial class Playfield
             }
         }
 
+        var dragSelectShortcutState = _editorRectSelecting
+            ? GetEditorDragSelectShortcutState()
+            : (XSelected: false, DirectionalY: false);
+        var dragSelectShortcutActive = _editorRectSelecting &&
+            (dragSelectShortcutState.XSelected || dragSelectShortcutState.DirectionalY);
+        var selectLockGameplayPreview = _chartEditorMode && !_editorPreviewMode &&
+            _editorMenuSection != EditorMenuSection.Select &&
+            _editorSelectLockAnchorPlanted && !_editorSelectLockAnchorPanelsView &&
+            ReferenceEquals(_editorSelectLockAnchorChart, _chart);
+        var showGameplayOrangeMarquee = _editorRectSelecting;
         var hasSelectionGeometry = !_editorPanelsViewEnabled &&
             _editorMenuSection != EditorMenuSection.Select &&
-            (_editorRectSelecting && _editorRectStartTrack >= 0 && _editorRectCurrentTrack >= 0);
+            ((showGameplayOrangeMarquee && _editorRectStartTrack >= 0 && _editorRectCurrentTrack >= 0) ||
+             (selectLockGameplayPreview && _editorSelectLockStartTrack >= 0 &&
+              _editorSelectLockPreviewCurrentTrack >= 0));
         var hasTestSegmentGeometry = _chartEditorMode && _chart is not null && _tempo is not null &&
             !_editorPanelsViewEnabled && !_editorPreviewMode && IsEditorLanTestSegmentActive &&
             GetEditorLanTestSegmentDisplayTick(isStart: true) < currentTick + 2000.0 &&
@@ -11597,7 +11921,7 @@ public sealed partial class Playfield
             var selectionVertexCount = 0;
 
 
-            if (_editorRectSelecting && _editorRectStartTrack >= 0 && _editorRectCurrentTrack >= 0)
+            if (showGameplayOrangeMarquee && _editorRectStartTrack >= 0 && _editorRectCurrentTrack >= 0)
             {
                 if (_topDownViewEnabled)
                 {
@@ -11663,12 +11987,106 @@ public sealed partial class Playfield
                 }
             }
 
+            // Select-Lock has its own purple range geometry. It is deliberately
+            // built from the persistent anchor and preview endpoint instead of
+            // borrowing the normal orange drag-marquee fields, so other mouse
+            // actions can use their own marquee without moving or replacing it.
+            if (selectLockGameplayPreview && _editorSelectLockStartTrack >= 0 &&
+                _editorSelectLockPreviewCurrentTrack >= 0)
+            {
+                var selectLockFill = new Color(128, 0, 255, 78);
+                var selectLockOutline = new Color(190, 120, 255, 255);
+                if (_topDownViewEnabled)
+                {
+                    var p0 = GetEditorSelectionPoint3D(_editorSelectLockStartLaneX,
+                        _editorSelectLockStartTick, currentTick,
+                        _editorSelectLockStartSide, _editorSelectLockStartBank);
+                    var p1 = GetEditorSelectionPoint3D(_editorSelectLockPreviewCurrentLaneX,
+                        _editorSelectLockStartTick, currentTick,
+                        _editorSelectLockPreviewCurrentSide, _editorSelectLockPreviewCurrentBank);
+                    var p2 = GetEditorSelectionPoint3D(_editorSelectLockPreviewCurrentLaneX,
+                        _editorSelectLockPreviewCurrentTick, currentTick,
+                        _editorSelectLockPreviewCurrentSide, _editorSelectLockPreviewCurrentBank);
+                    var p3 = GetEditorSelectionPoint3D(_editorSelectLockStartLaneX,
+                        _editorSelectLockPreviewCurrentTick, currentTick,
+                        _editorSelectLockStartSide, _editorSelectLockStartBank);
+
+                    if (IsFiniteEditorSelectionPoint(p0) && IsFiniteEditorSelectionPoint(p1) &&
+                        IsFiniteEditorSelectionPoint(p2) && IsFiniteEditorSelectionPoint(p3))
+                    {
+                        selectionVertexCount = AppendEditorSelectionQuad3D(
+                            selectionVertexCount, p0, p1, p2, p3,
+                            selectLockFill, selectLockOutline);
+                    }
+                }
+                else
+                {
+                    var selectionLowX = Math.Min(
+                        _editorSelectLockStartLaneX, _editorSelectLockPreviewCurrentLaneX);
+                    var selectionHighX = Math.Max(
+                        _editorSelectLockStartLaneX, _editorSelectLockPreviewCurrentLaneX);
+                    var selectionLowTick = Math.Min(
+                        _editorSelectLockStartTick, _editorSelectLockPreviewCurrentTick);
+                    var selectionHighTick = Math.Max(
+                        _editorSelectLockStartTick, _editorSelectLockPreviewCurrentTick);
+
+                    foreach (var side in Sides)
+                    {
+                        var bank = GearTimeline.ActiveBankForSide(currentState, side);
+                        if (string.Equals(bank, "Inactive", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        var bankEdges = _projection.LaneBankEdgesNormalized(side, bank);
+                        var leftX = Math.Max(selectionLowX, bankEdges.Left);
+                        var rightX = Math.Min(selectionHighX, bankEdges.Right);
+                        if (rightX - leftX < 0.00001f)
+                            continue;
+
+                        var p0 = GetEditorSelectionPoint3D(leftX, selectionLowTick,
+                            currentTick, side, bank);
+                        var p1 = GetEditorSelectionPoint3D(rightX, selectionLowTick,
+                            currentTick, side, bank);
+                        var p2 = GetEditorSelectionPoint3D(rightX, selectionHighTick,
+                            currentTick, side, bank);
+                        var p3 = GetEditorSelectionPoint3D(leftX, selectionHighTick,
+                            currentTick, side, bank);
+
+                        if (IsFiniteEditorSelectionPoint(p0) && IsFiniteEditorSelectionPoint(p1) &&
+                            IsFiniteEditorSelectionPoint(p2) && IsFiniteEditorSelectionPoint(p3))
+                        {
+                            selectionVertexCount = AppendEditorSelectionQuad3D(
+                                selectionVertexCount, p0, p1, p2, p3,
+                                selectLockFill, selectLockOutline);
+                        }
+                    }
+                }
+            }
+
             if (hasTestSegmentGeometry && _chart is not null && _tempo is not null)
                 selectionVertexCount = AppendEditorLanTestSegmentOverlay(
                     selectionVertexCount, currentTick, currentState);
 
             DrawEditorSelectionGeometry3D(selectionVertexCount);
             _spriteBatch.Begin(samplerState: SamplerState.LinearClamp, blendState: BlendState.AlphaBlend);
+
+            // During shortcut-driven marquee selection, draw the fixed cyan SELECT
+            // reference after the orange rectangle so the line remains visible on top.
+            if (dragSelectShortcutActive)
+            {
+                var lineTracks = GetEditorDragSelectTracks(currentState, dragSelectShortcutState.XSelected);
+                var lineTravel = (float)_projection.ScrollPixelsAtTicks(_editorRectStartTick, currentTick);
+                if (_projection.WithinRenderDistance(lineTravel))
+                {
+                    CollectEditorSelectLineEdgesForTracks(
+                        _projectedBankLineEdges, lineTravel, currentState, lineTracks);
+                    if (_projectedBankLineEdges.Count >= 2)
+                    {
+                        DrawConnectedBankLine(_projectedBankLineEdges, 7f, new Color(0, 83, 101, 235));
+                        DrawConnectedBankLine(_projectedBankLineEdges, 4.5f, new Color(0, 242, 255, 255));
+                        DrawConnectedBankLine(_projectedBankLineEdges, 1.25f, new Color(235, 255, 255, 255));
+                    }
+                }
+            }
         }
 
         if (_editorSuperFlickPlacementPending && _editorSuperFlickPendingTick >= 0 &&
@@ -11828,7 +12246,8 @@ public sealed partial class Playfield
                             : new Color(239, 68, 68);
                         DrawEditorMarker(markerCenter, radius, pickColor, 0.24f);
                         var pickLabel = $"PREVIEW {(_editorPreviewPendingChartTickTarget == 0 ? "START" : "END")} • TICK {_hoverBeatTick.Value} • {GetEditorPreviewAudioTimeLabelAtTick(_hoverBeatTick.Value)}";
-                        DrawEditorHoverIndicator(pickLabel, markerCenter, radius, pickColor, Color.White);
+                        DrawEditorHoverIndicator(pickLabel, markerCenter, radius, pickColor, Color.White,
+                            hoverIndicatorStackIndex++);
                     }
                     else if (_editorSuperFlickTool == EditorSuperFlickTool.Place &&
                         _editorPlacementEnabled && !groupPlacementHover)
@@ -11846,7 +12265,7 @@ public sealed partial class Playfield
                             : "SUPERFLICK SOURCE MUST BE ON A LANE";
                         var border = validSource ? OuterSuperFlick : new Color(255, 78, 88);
                         DrawEditorHoverIndicator(previewText, markerCenter, radius, border,
-                            validSource ? Color.White : new Color(255, 137, 143));
+                            validSource ? Color.White : new Color(255, 137, 143), hoverIndicatorStackIndex++);
                     }
                     else if (groupPlacementHover)
                     {
@@ -11866,6 +12285,16 @@ public sealed partial class Playfield
                     }
                 }
             }
+        }
+
+        if (_editorSelectLockAnchorPlanted && !_editorSelectLockAnchorPanelsView &&
+            !_editorPreviewMode && ReferenceEquals(_editorSelectLockAnchorChart, _chart) &&
+            _editorMouseHoverActive)
+        {
+            DrawEditorHoverIndicator(
+                GetEditorSelectLockHoverText(),
+                _editorPointerPosition, 4f, new Color(190, 120, 255, 255), Color.White,
+                hoverIndicatorStackIndex);
         }
 
         _spriteBatch.End();

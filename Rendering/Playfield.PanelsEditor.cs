@@ -1758,10 +1758,88 @@ public sealed partial class Playfield
         RebuildRenderEventCache();
     }
 
-    private void FinishEditorPanelsMarquee(double currentTick, GearState currentState,
+    private int[] GetEditorPanelsDragSelectTracks(bool xSelected, int virtualWidth, int virtualHeight)
+    {
+        if (!xSelected)
+            return Enumerable.Range(17, 4).ToArray();
+
+        var low = Math.Min(_editorPanelsMarqueeStartTrackCoord, _editorPanelsMarqueeCurrentTrackCoord) - 0.0001f;
+        var high = Math.Max(_editorPanelsMarqueeStartTrackCoord, _editorPanelsMarqueeCurrentTrackCoord) + 0.0001f;
+        var tracks = Enumerable.Range(17, 4)
+            .Where(track => track + 0.5f >= low && track + 0.5f <= high)
+            .ToList();
+        if (tracks.Count == 0)
+        {
+            var startTrack = GetEditorPanelsTrackAtX(
+                _editorPanelsMarqueeStart.X, virtualWidth, virtualHeight);
+            if (startTrack is >= 17 and <= 20)
+                tracks.Add(startTrack);
+        }
+        return tracks.ToArray();
+    }
+
+    private bool FinishEditorPanelsDragSelectShortcut(GearState currentState,
         int virtualWidth, int virtualHeight)
     {
+        var shortcutState = GetEditorDragSelectShortcutState();
+        if (!shortcutState.XSelected && !shortcutState.DirectionalY)
+            return false;
+
+        var referenceTick = (int)Math.Clamp(
+            Math.Round(_editorPanelsMarqueeStartTick, MidpointRounding.AwayFromZero), 0.0, int.MaxValue);
+        var verticalDelta = _editorPanelsMarqueeCurrent.Y - _editorPanelsMarqueeStart.Y;
+        var yMode = !shortcutState.DirectionalY || Math.Abs(verticalDelta) < 0.5f
+            ? EditorSelectYMode.All
+            : verticalDelta > 0f
+                ? EditorSelectYMode.Below
+                : EditorSelectYMode.Above;
+
+        _editorPanelsMarqueeArmed = false;
+        _editorPanelsMarqueeSelecting = false;
+        _editorPanelsPendingSelectedMoveNote = null;
+        _editorPanelsPendingSelectedMoveDurationGrip = false;
+        _editorPanelsPendingSelectedMoveTouch = false;
+        _editorPanelsPendingSelectedMoveTrack = -1;
+        _editorPanelsPendingSelectNote = null;
+        _editorPanelsPendingSelectAdditive = false;
+        _editorPanelsPendingConnectorNote = null;
+        _editorPanelsPendingConnectorAdditive = false;
+        _editorPanelsConnectorClickPending = false;
+        _editorPanelsPlacementPending = false;
+        _editorPanelsPendingPlacementTrack = -1;
+        _editorPanelsSelectedEmptyCell = null;
+        _editorSelectReferenceTickOverride = referenceTick;
+        _editorSelectReferenceLineTick = _editorMenuSection == EditorMenuSection.Select ? referenceTick : null;
+        _editorSelectedTempoEvent = null;
+        _editorSelectXSelected = shortcutState.XSelected;
+        _editorSelectYMode = yMode;
+        _selectedEventKey = null;
+        _selectedBeatTick = null;
+        _selectedBeatTrack = null;
+        _editorSelectedLinkRoot = null;
+        _editorSelectedHoldEnd = false;
+        ClearEditorMultiSelection();
+        _editorSelectedGridCells.Clear();
+
+        if (shortcutState.XSelected)
+        {
+            foreach (var track in GetEditorPanelsDragSelectTracks(true, virtualWidth, virtualHeight))
+                _editorSelectedGridCells.Add((referenceTick, track));
+        }
+
+        // The shared mouse-selection wrapper commits one undo snapshot for this
+        // pointer gesture, matching the gameplay-lane shortcut path.
+        ApplyEditorSelectFilters(commitUndo: false);
+        return true;
+    }
+
+    private void FinishEditorPanelsMarquee(double currentTick, GearState currentState,
+        int virtualWidth, int virtualHeight, bool allowDragSelectShortcut = true)
+    {
         if (_chart is null || _tempo is null)
+            return;
+
+        if (allowDragSelectShortcut && FinishEditorPanelsDragSelectShortcut(currentState, virtualWidth, virtualHeight))
             return;
 
         var lowTick = Math.Max(0.0, Math.Min(_editorPanelsMarqueeStartTick, _editorPanelsMarqueeCurrentTick));
@@ -1833,6 +1911,10 @@ public sealed partial class Playfield
         var height = _graphics.Viewport.Height;
         var unit = _projection.ScalePixels(1f);
         var area = GetEditorPanelsTrackAreaBounds(width, height);
+        var selectLockPanelsPreview = _chartEditorMode && !_editorPreviewMode &&
+            _editorSelectLockAnchorPlanted && _editorSelectLockAnchorPanelsView &&
+            ReferenceEquals(_editorSelectLockAnchorChart, _chart);
+        var hoverIndicatorStackIndex = 0;
         _spriteBatch.Begin(samplerState: SamplerState.LinearClamp, blendState: BlendState.AlphaBlend);
         _spriteBatch.Draw(_pixel, area, new Color(10, 10, 11, 54));
 
@@ -1890,7 +1972,7 @@ public sealed partial class Playfield
                     pickColor, Math.Max(2f, unit * 1.5f));
                 var pickLabel = $"PREVIEW {(_editorPreviewPendingChartTickTarget == 0 ? "START" : "END")} • TICK {_hoverBeatTick.Value} • {GetEditorPreviewAudioTimeLabelAtTick(_hoverBeatTick.Value)}";
                 DrawEditorHoverIndicator(pickLabel, _editorPointerPosition, Math.Max(3f, unit * 2f),
-                    pickColor, Color.White);
+                    pickColor, Color.White, hoverIndicatorStackIndex++);
             }
         }
 
@@ -2001,7 +2083,7 @@ public sealed partial class Playfield
             if (selectedSources.Length > 1 && _editorPanelsConnectorAwaitTarget && source is not null)
                 connectorText += $" · {selectedSources.Length} SOURCES";
             DrawEditorHoverIndicator(connectorText, _editorPointerPosition, 4f,
-                new Color(52, 211, 153), Color.White);
+                new Color(52, 211, 153), Color.White, hoverIndicatorStackIndex++);
         }
 
         // Hollow outline follows the mouse at the exact snapped placement cell;
@@ -2096,15 +2178,17 @@ public sealed partial class Playfield
             }
         }
 
-        // The orange in-progress freeform range remains a 3D quad. The committed
-        // selector itself is now the projected cyan tick line above.
+        // Select-Lock draws a separate purple 3D quad from its own persistent
+        // anchor/endpoint state. It does not borrow the orange drag-marquee state
+        // or show the cyan SELECT-modifier reference line.
         var selectionVertexCount = 0;
-        if (_editorPanelsMarqueeSelecting && _editorMenuSection != EditorMenuSection.Select)
+        int AppendPanelsMarqueeQuad(int offset, Vector2 startPoint, Vector2 endPoint,
+            double startTick, double endTick, Color fill, Color outline)
         {
-            var startX = Math.Clamp(_editorPanelsMarqueeStart.X, area.Left, area.Right);
-            var endX = Math.Clamp(_editorPanelsMarqueeCurrent.X, area.Left, area.Right);
-            var startY = Math.Clamp(GetEditorPanelsTickY(_editorPanelsMarqueeStartTick, currentTick, currentState), area.Top, area.Bottom);
-            var endY = Math.Clamp(GetEditorPanelsTickY(_editorPanelsMarqueeCurrentTick, currentTick, currentState), area.Top, area.Bottom);
+            var startX = Math.Clamp(startPoint.X, area.Left, area.Right);
+            var endX = Math.Clamp(endPoint.X, area.Left, area.Right);
+            var startY = Math.Clamp(GetEditorPanelsTickY(startTick, currentTick, currentState), area.Top, area.Bottom);
+            var endY = Math.Clamp(GetEditorPanelsTickY(endTick, currentTick, currentState), area.Top, area.Bottom);
             if (MathF.Abs(endX - startX) < 2f)
             {
                 var centerX = (startX + endX) * 0.5f;
@@ -2123,14 +2207,73 @@ public sealed partial class Playfield
                 var p1 = GetEditorPanelsSelectionPoint3D(endX, startY, width, height);
                 var p2 = GetEditorPanelsSelectionPoint3D(endX, endY, width, height);
                 var p3 = GetEditorPanelsSelectionPoint3D(startX, endY, width, height);
-                selectionVertexCount = AppendEditorSelectionQuad3D(
-                    selectionVertexCount, p0, p1, p2, p3,
-                    new Color(255, 165, 0, 64), new Color(255, 165, 0));
+                offset = AppendEditorSelectionQuad3D(offset, p0, p1, p2, p3, fill, outline);
             }
+            return offset;
+        }
+
+        if (_editorPanelsMarqueeSelecting && _editorMenuSection != EditorMenuSection.Select)
+        {
+            selectionVertexCount = AppendPanelsMarqueeQuad(
+                selectionVertexCount, _editorPanelsMarqueeStart, _editorPanelsMarqueeCurrent,
+                _editorPanelsMarqueeStartTick, _editorPanelsMarqueeCurrentTick,
+                new Color(255, 165, 0, 64), new Color(255, 165, 0));
+        }
+
+        if (selectLockPanelsPreview && _editorMenuSection != EditorMenuSection.Select)
+        {
+            selectionVertexCount = AppendPanelsMarqueeQuad(
+                selectionVertexCount, _editorSelectLockStartPoint, _editorSelectLockPreviewCurrentPoint,
+                _editorSelectLockStartTick, _editorSelectLockPreviewCurrentTick,
+                new Color(128, 0, 255, 78), new Color(190, 120, 255, 255));
         }
 
         _spriteBatch.End();
         DrawEditorSelectionGeometry3D(selectionVertexCount);
+
+        // Shortcut SELECT gestures reuse the panel marquee but keep the cyan
+        // reference line fixed at the original click's tick. Draw it after the
+        // orange 3D rectangle so it remains visible above the marquee.
+        var dragSelectShortcutState = _editorPanelsMarqueeSelecting
+            ? GetEditorDragSelectShortcutState()
+            : (XSelected: false, DirectionalY: false);
+        if (_editorPanelsMarqueeSelecting &&
+            (dragSelectShortcutState.XSelected || dragSelectShortcutState.DirectionalY))
+        {
+            var lineTracks = GetEditorPanelsDragSelectTracks(
+                dragSelectShortcutState.XSelected, width, height);
+            var columns = lineTracks.Select(track => GetEditorPanelsTrackColumnBounds(track, width, height))
+                .Where(column => !column.IsEmpty)
+                .ToArray();
+            var lineY = GetEditorPanelsTickY(_editorPanelsMarqueeStartTick, currentTick, currentState);
+            if (columns.Length > 0 && float.IsFinite(lineY) && lineY >= area.Top && lineY < area.Bottom)
+            {
+                var lineLeft = Math.Clamp(columns.Min(column => column.Left), area.Left, area.Right);
+                var lineRight = Math.Clamp(columns.Max(column => column.Right), area.Left, area.Right);
+                if (lineRight > lineLeft)
+                {
+                    _spriteBatch.Begin(samplerState: SamplerState.LinearClamp, blendState: BlendState.AlphaBlend);
+                    DrawEditorPanelLine(new Vector2(lineLeft, lineY), new Vector2(lineRight, lineY),
+                        new Color(0, 83, 101, 235), Math.Max(7f, unit * 7f));
+                    DrawEditorPanelLine(new Vector2(lineLeft, lineY), new Vector2(lineRight, lineY),
+                        new Color(0, 242, 255, 255), Math.Max(4.5f, unit * 4.5f));
+                    DrawEditorPanelLine(new Vector2(lineLeft, lineY), new Vector2(lineRight, lineY),
+                        new Color(235, 255, 255, 255), Math.Max(1.25f, unit * 1.25f));
+                    _spriteBatch.End();
+                }
+            }
+        }
+
+        if (selectLockPanelsPreview && _editorMouseHoverActive &&
+            area.Contains((int)_editorPointerPosition.X, (int)_editorPointerPosition.Y))
+        {
+            _spriteBatch.Begin(samplerState: SamplerState.LinearClamp, blendState: BlendState.AlphaBlend);
+            DrawEditorHoverIndicator(
+                GetEditorSelectLockHoverText(),
+                _editorPointerPosition, 4f, new Color(190, 120, 255, 255), Color.White,
+                hoverIndicatorStackIndex++);
+            _spriteBatch.End();
+        }
     }
 
     private Vector3 GetEditorPanelsSelectionPoint3D(float screenX, float screenY, int width, int height)
