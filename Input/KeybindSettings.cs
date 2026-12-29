@@ -123,7 +123,7 @@ internal static class KeybindSettings
         ("editor_select_all", "SELECT ALL (X: ALL, Y: ALL)", "editor_selection", new[] { 224, 4 }, Array.Empty<int>()),
         ("editor_select_x_selected_drag", "DRAG SELECT: X SELECTED", "editor_selection", new[] { 225, 4 }, Array.Empty<int>()),
         ("editor_select_y_direction_drag", "DRAG SELECT: Y ABOVE / BELOW", "editor_selection", new[] { 226, 4 }, Array.Empty<int>()),
-        ("editor_select_lock", "SELECT LOCK: CTRL+SHIFT+CLICK TWICE", "editor_selection", new[] { 224, 225 }, Array.Empty<int>()),
+        ("editor_select_lock", "SELECT LOCK START/APPLY", "editor_selection", new[] { 224, 225 }, Array.Empty<int>()),
 
         // BPM and tempo-generator actions (numeric/text editing itself stays outside keybinds).
         ("editor_bpm_focus_input", "FOCUS BPM INPUT", "editor_tempo", Array.Empty<int>(), Array.Empty<int>()),

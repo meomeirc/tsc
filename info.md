@@ -1,5 +1,29 @@
 hi hello for bugs and feedbacks ping me (@phogis)
 
+# 0.0.75
+
+### added SELECT tool shortcuts
+
+default keybinds:
+
+- select all: ctrl+a
+- X selected, Y all: shift+a
+- X all, Y above/below: alt+a
+- X selected, Y above/below: shift+alt+a
+
+actions with specific X/Y modifier uses click+drag to define the selected X range, while Y (above/below) uses the vertical drag position relative to the shown cyan line
+
+### added select-lock (keybind only)
+
+default keybind: ctrl+shift
+
+ctrl+shift+click to start the rectangle selection. you can do other mouse actions while in this mode. apply the selection by doing ctrl+shift+click again, or cancel by pressing the configured cancel key (esc default)
+
+### other changes
+
+- adjusted default panel animations to slightly align more with tst
+- panel note duration no longer defines the animation duration in the default skin, the note duration now only serves as an editor marker. you can still make it use the note duration in a custom skin if you want, i guess
+
 # 0.0.74
 
 - added an option to copy panel animations from other difficulties
